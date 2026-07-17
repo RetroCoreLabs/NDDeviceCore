@@ -1,0 +1,146 @@
+/**************************************************************************
+** ND DMA ENGINE - the single arbitrated bus master                      **
+**                                                                        **
+** There is exactly ONE DMA master on an ND-100 bus at a time (real bus  **
+** arbitration: BREQ / INGRANT grant the bus to one card). So this       **
+** engine is a shared, serialised resource: device cores never touch the **
+** bus (hal->dma_*) themselves - they SUBMIT a request and are MESSAGED  **
+** back on completion. The engine owns a FIFO queue and services exactly **
+** one request at a time, so two devices asking to DMA at once can never **
+** collide on the bus interface; the second simply waits its turn.       **
+**                                                                        **
+** The engine is the ONLY thing that is non-blocking against the seam:   **
+** it drives hal->dma_start / dma_poll one bus word per tick (mirroring  **
+** ND_DMA_MASTER.v's client port and runSim's dma_test_tick). A device   **
+** driver stays close to the C# oracle (RetroCore NDBusDeviceBase): it   **
+** fills or drains a plain word buffer via storage I/O, hands the buffer **
+** to this engine, and does its status write-back + interrupt when the   **
+** completion message arrives. Nothing in a driver ever blocks.          **
+**                                                                        **
+** This mirrors how the real 3112 / SMD cards work: the card's Z80 has a **
+** local buffer and a DMA sequencer; the sequencer is the bus master and **
+** the command logic sits on top of it.                                  **
+**                                                                        **
+** Ronny Hansen                                                          **
+***************************************************************************/
+
+#ifndef ND_DMA_H
+#define ND_DMA_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+#include "nd_bus_hal.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * The DMA block size, in bytes and words. This is the ND page size (2048
+ * bytes) and the largest single DMA transfer any ND card does. Every driver
+ * owns ONE statically-allocated buffer of this size (no malloc/free anywhere)
+ * and CHUNKS a larger transfer into block-at-a-time DMA requests: fill/drain
+ * the block buffer via storage I/O, submit one <= ND_DMA_MAX_WORDS request,
+ * repeat. So the engine never sees a request larger than one block.
+ */
+#define ND_DMA_BLOCK_BYTES 2048u
+#define ND_DMA_MAX_WORDS   (ND_DMA_BLOCK_BYTES / 2u) /* 1024 words */
+
+/*
+ * WHERE THIS RUNS: the engine is ticked on the core that owns the PIO and the
+ * bus interface signals - core 1 on the RP2350 (bare metal), the eval loop in
+ * the sim. The device drivers run on that SAME core, so completion messages
+ * are ordinary same-core calls, not a cross-core hand-off. Core 0 (FreeRTOS,
+ * UI, SD) never touches the engine.
+ */
+
+/** Transfer direction, from the requesting device's point of view. */
+typedef enum
+{
+    ND_DMA_TO_MEMORY   = 0, /**< device buffer -> ND memory  (bus WRITE) */
+    ND_DMA_FROM_MEMORY = 1  /**< ND memory -> device buffer  (bus READ)  */
+} nd_dma_dir;
+
+typedef struct nd_dma_request nd_dma_request;
+
+/**
+ * Completion message. Called from nd_dma_engine_tick() on the tick the
+ * request finishes (or fails), on the same core that ticks the engine - so it
+ * runs in the core-1 bus loop / the sim eval, and must itself never block.
+ * @param requester the request's requester pointer (route back to the device)
+ * @param req       the completed request (req->error tells you if it failed)
+ */
+typedef void (*nd_dma_complete_fn)(void *requester, nd_dma_request *req);
+
+/**
+ * One queued DMA request. The DEVICE owns the storage for this struct and for
+ * the word buffer; the engine borrows both from submit until completion. Do
+ * not touch a request (or its buffer) between submit and completion.
+ */
+struct nd_dma_request
+{
+    /* ---- filled by the device before nd_dma_submit() ---- */
+    nd_dma_dir dir;                 /**< direction                              */
+    uint32_t   mem_addr;            /**< ND WORD address of the first word      */
+    uint16_t  *buffer;             /**< device buffer, >= word_count words     */
+    uint32_t   word_count;          /**< number of words to move (0 is legal)   */
+    void      *requester;           /**< opaque, handed back on completion      */
+    nd_dma_complete_fn on_complete; /**< completion message; may be NULL (poll) */
+
+    /* ---- result, valid once done == true ---- */
+    bool done;                      /**< set true when the transfer finishes    */
+    bool error;                     /**< true on a bus error/timeout            */
+
+    /* ---- engine-private; do not read or write ---- */
+    nd_dma_request *_next;          /**< FIFO link                              */
+    uint32_t        _index;         /**< words moved so far                     */
+    bool            _queued;        /**< owned by an engine right now           */
+};
+
+/**
+ * The engine. One instance per bus (i.e. one per consumer). All the device
+ * cores on that bus share it.
+ */
+typedef struct nd_dma_engine
+{
+    const nd_bus_hal *hal;
+    void             *ctx;          /**< passed to every hal->dma_* call        */
+
+    nd_dma_request *_head;          /**< FIFO front (the active request)        */
+    nd_dma_request *_tail;          /**< FIFO back                              */
+    bool            _inflight;      /**< a dma_start is issued, awaiting poll   */
+} nd_dma_engine;
+
+/**
+ * Initialise the engine.
+ * @return false if hal is NULL or lacks dma_start/dma_poll/dma_busy.
+ */
+bool nd_dma_engine_init(nd_dma_engine *e, const nd_bus_hal *hal, void *ctx);
+
+/**
+ * Submit a request. It is appended to the FIFO and serviced in order. The
+ * request struct and its buffer must stay alive and untouched until the
+ * request completes (done == true, or on_complete fires).
+ *
+ * @return false if e or req is NULL, req->buffer is NULL with word_count > 0,
+ *         or req is already queued somewhere.
+ */
+bool nd_dma_submit(nd_dma_engine *e, nd_dma_request *req);
+
+/**
+ * Advance the engine by at most one bus action (one dma_start OR one dma_poll),
+ * exactly like ND_DMA_MASTER's per-word handshake. NEVER blocks. Call it every
+ * tick from the core-1 bus loop / the sim. Fires on_complete for a request that
+ * finishes on this tick.
+ */
+void nd_dma_engine_tick(nd_dma_engine *e);
+
+/** True when nothing is active or queued. */
+bool nd_dma_engine_idle(const nd_dma_engine *e);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* ND_DMA_H */

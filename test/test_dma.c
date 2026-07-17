@@ -1,0 +1,392 @@
+/**************************************************************************
+** ND DMA ENGINE unit tests                                              **
+**                                                                       **
+** Exercises nd_dma.c against a fake bus with a realistic non-blocking   **
+** DMA model (a transfer takes DMA_LATENCY polls, so the per-word start/ **
+** poll handshake is actually exercised, not short-circuited). Proves:   **
+**   - a memory WRITE lands the buffer in RAM, word for word             **
+**   - a memory READ pulls RAM into the buffer, word for word            **
+**   - the engine is a SINGLE bus master: when two devices submit at     **
+**     once, the second does not advance until the first has finished,   **
+**     and completions fire in strict FIFO order                         **
+**   - a bus error ends its request and does NOT stall the queue         **
+**   - a zero-word request completes with no bus cycle (completion       **
+**     sequencing for a driver phase machine)                            **
+**                                                                       **
+** Prints the machine-checkable verdict TB_RESULT: PASS/FAIL.            **
+**                                                                       **
+** Ronny Hansen                                                          **
+***************************************************************************/
+
+#include <stdio.h>
+#include <string.h>
+
+#include "nd_dma.h"
+
+static int g_failures = 0;
+static int g_checks = 0;
+
+#define CHECK(cond, msg)                                                    \
+    do {                                                                    \
+        g_checks++;                                                         \
+        if (!(cond)) {                                                      \
+            printf("  FAIL: %s  (%s:%d)\n", (msg), __FILE__, __LINE__);     \
+            g_failures++;                                                   \
+        }                                                                   \
+    } while (0)
+
+#define CHECK_EQ(actual, expected, msg)                                     \
+    do {                                                                    \
+        g_checks++;                                                         \
+        if ((unsigned long)(actual) != (unsigned long)(expected)) {         \
+            printf("  FAIL: %s - expected %lu, got %lu  (%s:%d)\n",         \
+                   (msg), (unsigned long)(expected),                        \
+                   (unsigned long)(actual), __FILE__, __LINE__);            \
+            g_failures++;                                                   \
+        }                                                                   \
+    } while (0)
+
+/* --- Fake bus: RAM + a non-blocking DMA master with real latency -------- */
+
+#define RAM_WORDS   4096
+#define DMA_LATENCY 3        /* polls before a word completes (>1 => real polling) */
+
+typedef struct
+{
+    uint16_t ram[RAM_WORDS];
+
+    /* the single in-flight word */
+    bool     pending;
+    uint32_t addr;
+    bool     is_write;
+    uint16_t wdata;
+    int      latency;
+
+    long     force_err_addr;   /* address that faults, or -1 for none */
+
+    /* instrumentation */
+    int      starts;           /* how many dma_start were ACCEPTED */
+} fake_bus;
+
+static bool fk_dma_start(void *ctx, uint32_t address, bool is_write, uint16_t wdata)
+{
+    fake_bus *b = (fake_bus *)ctx;
+    if (b->pending)
+        return false;                 /* master busy - only one word at a time */
+    b->pending  = true;
+    b->addr     = address;
+    b->is_write = is_write;
+    b->wdata    = wdata;
+    b->latency  = DMA_LATENCY;
+    b->starts++;
+    return true;
+}
+
+static bool fk_dma_poll(void *ctx, uint16_t *out_rdata, bool *out_err)
+{
+    fake_bus *b = (fake_bus *)ctx;
+    if (!b->pending)
+        return false;
+    if (--b->latency > 0)
+        return false;                 /* still in flight */
+
+    b->pending = false;
+
+    bool err = (b->force_err_addr >= 0 && (uint32_t)b->force_err_addr == b->addr);
+    if (out_err)
+        *out_err = err;
+
+    if (!err)
+    {
+        if (b->is_write)
+        {
+            if (b->addr < RAM_WORDS)
+                b->ram[b->addr] = b->wdata;
+        }
+        else
+        {
+            if (out_rdata)
+                *out_rdata = (b->addr < RAM_WORDS) ? b->ram[b->addr] : 0u;
+        }
+    }
+    return true;
+}
+
+static bool fk_dma_busy(void *ctx)
+{
+    fake_bus *b = (fake_bus *)ctx;
+    return b->pending;
+}
+
+static const nd_bus_hal FAKE_HAL = {
+    .irq_set   = NULL,
+    .dma_start = fk_dma_start,
+    .dma_poll  = fk_dma_poll,
+    .dma_busy  = fk_dma_busy,
+    .ticks     = NULL
+};
+
+static void fake_bus_reset(fake_bus *b)
+{
+    memset(b, 0, sizeof(*b));
+    b->force_err_addr = -1;
+}
+
+/* --- Completion instrumentation ---------------------------------------- */
+
+/* A requester tag; on_complete appends its id to a global order log so the
+ * test can prove FIFO completion order across two "devices". */
+static int  g_order[8];
+static int  g_order_len = 0;
+static bool g_last_error[8];   /* indexed by requester id */
+
+static void on_complete(void *requester, nd_dma_request *req)
+{
+    int id = (int)(long)requester;
+    if (g_order_len < (int)(sizeof(g_order) / sizeof(g_order[0])))
+        g_order[g_order_len++] = id;
+    g_last_error[id] = req->error;
+}
+
+/* Run the engine until it is idle (bounded, so a hang fails instead of loops) */
+static int drain(nd_dma_engine *e)
+{
+    int ticks = 0;
+    while (!nd_dma_engine_idle(e) && ticks < 100000)
+    {
+        nd_dma_engine_tick(e);
+        ticks++;
+    }
+    return ticks;
+}
+
+/* pattern helper - a predictable word for address a */
+static uint16_t pat(uint32_t a) { return (uint16_t)(0x5A5Au ^ a ^ (a << 3)); }
+
+/* --- Tests ------------------------------------------------------------- */
+
+static void test_write_to_memory(void)
+{
+    fake_bus bus; nd_dma_engine e; nd_dma_request req;
+    uint16_t buf[16];
+
+    printf("test_write_to_memory\n");
+    fake_bus_reset(&bus);
+    CHECK(nd_dma_engine_init(&e, &FAKE_HAL, &bus), "engine init");
+    CHECK(nd_dma_engine_idle(&e), "idle at start");
+
+    for (int i = 0; i < 16; i++)
+        buf[i] = pat(1000u + i);
+
+    memset(&req, 0, sizeof(req));
+    req.dir         = ND_DMA_TO_MEMORY;
+    req.mem_addr    = 1000;
+    req.buffer      = buf;
+    req.word_count  = 16;
+    req.requester   = (void *)(long)0;
+    req.on_complete = on_complete;
+
+    g_order_len = 0;
+    CHECK(nd_dma_submit(&e, &req), "submit write");
+    CHECK(!nd_dma_engine_idle(&e), "busy after submit");
+
+    drain(&e);
+
+    CHECK(req.done, "request done");
+    CHECK(!req.error, "no error");
+    CHECK_EQ(g_order_len, 1, "one completion");
+    CHECK_EQ(bus.starts, 16, "exactly 16 bus words issued");
+
+    int mismatch = 0;
+    for (uint32_t i = 0; i < 16; i++)
+        if (bus.ram[1000 + i] != pat(1000 + i)) mismatch++;
+    CHECK_EQ(mismatch, 0, "RAM matches buffer word-for-word");
+}
+
+static void test_read_from_memory(void)
+{
+    fake_bus bus; nd_dma_engine e; nd_dma_request req;
+    uint16_t buf[16];
+
+    printf("test_read_from_memory\n");
+    fake_bus_reset(&bus);
+    nd_dma_engine_init(&e, &FAKE_HAL, &bus);
+
+    for (uint32_t i = 0; i < 16; i++)
+        bus.ram[2000 + i] = pat(2000 + i);
+    memset(buf, 0, sizeof(buf));
+
+    memset(&req, 0, sizeof(req));
+    req.dir         = ND_DMA_FROM_MEMORY;
+    req.mem_addr    = 2000;
+    req.buffer      = buf;
+    req.word_count  = 16;
+    req.requester   = (void *)(long)0;
+    req.on_complete = on_complete;
+
+    g_order_len = 0;
+    CHECK(nd_dma_submit(&e, &req), "submit read");
+    drain(&e);
+
+    CHECK(req.done && !req.error, "read completed cleanly");
+    int mismatch = 0;
+    for (uint32_t i = 0; i < 16; i++)
+        if (buf[i] != pat(2000 + i)) mismatch++;
+    CHECK_EQ(mismatch, 0, "buffer matches RAM word-for-word");
+}
+
+/* Two devices submit at once: prove single-master arbitration + FIFO order. */
+static void test_arbitration_two_devices(void)
+{
+    fake_bus bus; nd_dma_engine e;
+    nd_dma_request rA, rB;
+    uint16_t bufA[8], bufB[8];
+
+    printf("test_arbitration_two_devices\n");
+    fake_bus_reset(&bus);
+    nd_dma_engine_init(&e, &FAKE_HAL, &bus);
+
+    for (int i = 0; i < 8; i++) bufA[i] = pat(100u + i);
+    for (uint32_t i = 0; i < 8; i++) bus.ram[200 + i] = pat(9000u + i);
+    memset(bufB, 0, sizeof(bufB));
+
+    /* Device A: write RAM[100..107]. Device B: read RAM[200..207]. */
+    memset(&rA, 0, sizeof(rA));
+    rA.dir = ND_DMA_TO_MEMORY;   rA.mem_addr = 100; rA.buffer = bufA;
+    rA.word_count = 8; rA.requester = (void *)(long)0; rA.on_complete = on_complete;
+
+    memset(&rB, 0, sizeof(rB));
+    rB.dir = ND_DMA_FROM_MEMORY; rB.mem_addr = 200; rB.buffer = bufB;
+    rB.word_count = 8; rB.requester = (void *)(long)1; rB.on_complete = on_complete;
+
+    g_order_len = 0;
+    CHECK(nd_dma_submit(&e, &rA), "submit A");
+    CHECK(nd_dma_submit(&e, &rB), "submit B (queued behind A)");
+
+    /* Tick one at a time; until A is done, B must not have advanced at all. */
+    int guard = 0;
+    bool violated = false;
+    while (!nd_dma_engine_idle(&e) && guard < 100000)
+    {
+        nd_dma_engine_tick(&e);
+        guard++;
+        if (!rA.done && (rB._index != 0 || rB.done))
+            violated = true;    /* B moved while A still running -> two masters */
+    }
+
+    CHECK(!violated, "B never advances while A is active (single master)");
+    CHECK(rA.done && rB.done, "both completed");
+    CHECK_EQ(g_order_len, 2, "two completions");
+    CHECK_EQ(g_order[0], 0, "A completed first (FIFO)");
+    CHECK_EQ(g_order[1], 1, "B completed second (FIFO)");
+
+    int mism = 0;
+    for (uint32_t i = 0; i < 8; i++) if (bus.ram[100 + i] != pat(100 + i)) mism++;
+    for (uint32_t i = 0; i < 8; i++) if (bufB[i] != pat(9000 + i)) mism++;
+    CHECK_EQ(mism, 0, "both transfers correct");
+}
+
+static void test_bus_error_does_not_stall_queue(void)
+{
+    fake_bus bus; nd_dma_engine e;
+    nd_dma_request rBad, rGood;
+    uint16_t bufBad[8], bufGood[8];
+
+    printf("test_bus_error_does_not_stall_queue\n");
+    fake_bus_reset(&bus);
+    nd_dma_engine_init(&e, &FAKE_HAL, &bus);
+
+    /* Fault on address 303 (the 4th word of the bad transfer at 300). */
+    bus.force_err_addr = 303;
+
+    for (int i = 0; i < 8; i++) bufBad[i] = pat(300u + i);
+    for (int i = 0; i < 8; i++) bufGood[i] = pat(400u + i);
+
+    memset(&rBad, 0, sizeof(rBad));
+    rBad.dir = ND_DMA_TO_MEMORY; rBad.mem_addr = 300; rBad.buffer = bufBad;
+    rBad.word_count = 8; rBad.requester = (void *)(long)0; rBad.on_complete = on_complete;
+
+    memset(&rGood, 0, sizeof(rGood));
+    rGood.dir = ND_DMA_TO_MEMORY; rGood.mem_addr = 400; rGood.buffer = bufGood;
+    rGood.word_count = 8; rGood.requester = (void *)(long)1; rGood.on_complete = on_complete;
+
+    g_order_len = 0;
+    g_last_error[0] = g_last_error[1] = false;
+    nd_dma_submit(&e, &rBad);
+    nd_dma_submit(&e, &rGood);
+    drain(&e);
+
+    CHECK(rBad.done && rBad.error, "bad request completed WITH error");
+    CHECK(g_last_error[0], "error reported to requester 0");
+    CHECK(rGood.done && !rGood.error, "good request still ran after the error");
+    CHECK(!g_last_error[1], "good request had no error");
+    /* The bad transfer stopped at the faulting word: 100..102 written, 103 not. */
+    CHECK_EQ(bus.ram[300], pat(300), "word before fault was written");
+    CHECK_EQ(bus.ram[303], 0, "faulting word was NOT written");
+    int mism = 0;
+    for (uint32_t i = 0; i < 8; i++) if (bus.ram[400 + i] != pat(400 + i)) mism++;
+    CHECK_EQ(mism, 0, "good transfer fully correct");
+}
+
+static void test_zero_word_request(void)
+{
+    fake_bus bus; nd_dma_engine e; nd_dma_request req;
+
+    printf("test_zero_word_request\n");
+    fake_bus_reset(&bus);
+    nd_dma_engine_init(&e, &FAKE_HAL, &bus);
+
+    memset(&req, 0, sizeof(req));
+    req.dir = ND_DMA_TO_MEMORY; req.mem_addr = 0; req.buffer = NULL;
+    req.word_count = 0; req.requester = (void *)(long)0; req.on_complete = on_complete;
+
+    g_order_len = 0;
+    CHECK(nd_dma_submit(&e, &req), "submit zero-word request");
+    drain(&e);
+    CHECK(req.done && !req.error, "zero-word completed cleanly");
+    CHECK_EQ(bus.starts, 0, "no bus cycle issued for a zero-word request");
+    CHECK_EQ(g_order_len, 1, "completion still fired");
+}
+
+static void test_rejects_bad_submits(void)
+{
+    fake_bus bus; nd_dma_engine e; nd_dma_request req;
+    uint16_t one;
+
+    printf("test_rejects_bad_submits\n");
+    fake_bus_reset(&bus);
+    nd_dma_engine_init(&e, &FAKE_HAL, &bus);
+
+    /* word_count > 0 but NULL buffer */
+    memset(&req, 0, sizeof(req));
+    req.dir = ND_DMA_TO_MEMORY; req.buffer = NULL; req.word_count = 4;
+    CHECK(!nd_dma_submit(&e, &req), "reject non-zero count with NULL buffer");
+
+    /* larger than one block */
+    req.buffer = &one; req.word_count = ND_DMA_MAX_WORDS + 1;
+    CHECK(!nd_dma_submit(&e, &req), "reject > one block (driver must chunk)");
+
+    /* exactly one block is allowed */
+    req.word_count = ND_DMA_MAX_WORDS;
+    CHECK(nd_dma_submit(&e, &req), "accept exactly one block");
+
+    /* double-submit of an already-queued request */
+    CHECK(!nd_dma_submit(&e, &req), "reject re-submit of a queued request");
+}
+
+int main(void)
+{
+    printf("=== NDDeviceCore: DMA ENGINE ===\n");
+
+    test_write_to_memory();
+    test_read_from_memory();
+    test_arbitration_two_devices();
+    test_bus_error_does_not_stall_queue();
+    test_zero_word_request();
+    test_rejects_bad_submits();
+
+    printf("%d checks, %d failures\n", g_checks, g_failures);
+    printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");
+
+    return (g_failures == 0) ? 0 : 1;
+}

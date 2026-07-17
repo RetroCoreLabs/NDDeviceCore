@@ -16,6 +16,7 @@ add_library(nddevicecore STATIC
     src/nd_device.c
     src/nd_tape400.c
     src/nd_demo_dma.c
+    src/nd_dma.c
 )
 
 target_include_directories(nddevicecore PUBLIC
@@ -45,8 +46,12 @@ if(NDDEVICECORE_BUILD_TESTS)
     target_link_libraries(test_demo_dma PRIVATE nddevicecore)
     add_test(NAME demo_dma COMMAND test_demo_dma)
 
+    add_executable(test_dma test/test_dma.c)
+    target_link_libraries(test_dma PRIVATE nddevicecore)
+    add_test(NAME dma COMMAND test_dma)
+
     # A test that can pass silently can fail silently (nd-120 convention).
-    set_tests_properties(tape400 demo_dma PROPERTIES
+    set_tests_properties(tape400 demo_dma dma PROPERTIES
         PASS_REGULAR_EXPRESSION "TB_RESULT: PASS"
         FAIL_REGULAR_EXPRESSION "TB_RESULT: FAIL"
     )
