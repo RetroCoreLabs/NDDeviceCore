@@ -1,11 +1,9 @@
 /**************************************************************************
 ** ND STORAGE QUEUE unit tests                                           **
 **                                                                       **
-** Exercises nd_storage.c against a fake backing store with real poll    **
-** latency and two units. Proves:                                        **
+** Exercises nd_storage.c (BLOCK storage) against a fake backing store   **
+** with real poll latency and two units. Proves:                         **
 **   - block write then read round-trips byte-for-byte                   **
-**   - character read streams bytes and reports EOF as -1 (not an error) **
-**   - character write lands a byte                                      **
 **   - the queue serialises: with two devices submitted at once, the     **
 **     second does not start until the first finishes; completions are   **
 **     FIFO                                                              **
@@ -126,26 +124,6 @@ static bool fs_poll(void *ctx, nd_storage_request *req)
         memcpy(m + req->position, req->buffer, req->byte_count);
         req->result = (int32_t)req->byte_count;
         break;
-
-    case ND_STORAGE_READ_CHAR:
-        if (req->position >= sz)
-        {
-            req->result = -1;              /* EOF is NOT an error */
-            break;
-        }
-        req->result = m[req->position];
-        break;
-
-    case ND_STORAGE_WRITE_CHAR:
-        if (s->read_only[req->unit])
-        {
-            req->error = true;
-            req->result = 0;
-            break;
-        }
-        m[req->position] = req->byte_value;
-        req->result = 1;
-        break;
     }
     return true;
 }
@@ -252,56 +230,6 @@ static void test_block_roundtrip(void)
     CHECK_EQ(memcmp(out, in, 64), 0, "block round-trips byte-for-byte");
 }
 
-static void test_char_stream_and_eof(void)
-{
-    fake_store s; nd_storage_dev dev; nd_storage_queue q;
-    nd_storage_request rc;
-
-    printf("test_char_stream_and_eof\n");
-    fake_store_reset(&s);
-    s.size[0] = 3;
-    s.media[0][0] = 0x12; s.media[0][1] = 0x34; s.media[0][2] = 0xFF;
-    dev = make_dev(&s);
-    nd_storage_queue_init(&q, &dev);
-
-    int expect[3] = { 0x12, 0x34, 0xFF };
-    for (int i = 0; i < 3; i++)
-    {
-        memset(&rc, 0, sizeof(rc));
-        rc.op = ND_STORAGE_READ_CHAR; rc.unit = 0; rc.position = (uint64_t)i;
-        CHECK(nd_storage_submit(&q, &rc), "submit read_char");
-        drain(&q);
-        CHECK(rc.done && !rc.error, "read_char clean");
-        CHECK_EQ(rc.result, expect[i], "char value");
-    }
-
-    /* Past the end -> -1, and that is NOT flagged as an error. */
-    memset(&rc, 0, sizeof(rc));
-    rc.op = ND_STORAGE_READ_CHAR; rc.unit = 0; rc.position = 3;
-    nd_storage_submit(&q, &rc);
-    drain(&q);
-    CHECK_EQ(rc.result, -1, "EOF returns -1");
-    CHECK(!rc.error, "EOF is not an error");
-}
-
-static void test_char_write(void)
-{
-    fake_store s; nd_storage_dev dev; nd_storage_queue q;
-    nd_storage_request wc;
-
-    printf("test_char_write\n");
-    fake_store_reset(&s);
-    dev = make_dev(&s);
-    nd_storage_queue_init(&q, &dev);
-
-    memset(&wc, 0, sizeof(wc));
-    wc.op = ND_STORAGE_WRITE_CHAR; wc.unit = 1; wc.position = 42; wc.byte_value = 0xAB;
-    nd_storage_submit(&q, &wc);
-    drain(&q);
-    CHECK(wc.done && !wc.error, "write_char clean");
-    CHECK_EQ(s.media[1][42], 0xAB, "byte landed in media");
-}
-
 static void test_serialise_two_devices(void)
 {
     fake_store s; nd_storage_dev dev; nd_storage_queue q;
@@ -403,8 +331,6 @@ int main(void)
     printf("=== NDDeviceCore: STORAGE QUEUE ===\n");
 
     test_block_roundtrip();
-    test_char_stream_and_eof();
-    test_char_write();
     test_serialise_two_devices();
     test_error_does_not_stall();
     test_info_and_rejects();

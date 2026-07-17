@@ -55,9 +55,13 @@ typedef struct nd_storage
 } nd_storage;
 
 /* =======================================================================
-** CENTRALIZED ASYNC STORAGE  (block + character, unit + byte-position)   **
+** CENTRALIZED ASYNC BLOCK STORAGE  (disks: floppy, SMD, SCSI)            **
 **                                                                        **
-** The one storage layer shared by every disk/tape/serial device. It is  **
+** The one BLOCK storage layer shared by every disk device. Character     **
+** devices (papertape, terminal, serial, line printer) do NOT use this -  **
+** they are byte-at-a-time with no media-block model and live behind the  **
+** dedicated character seam (nd_char.h).                                  **
+**                                                                        **
 ** ASYNC by design: on the RP2350 the backing store (SD card + FatFs)    **
 ** lives on CORE 0, while the device drivers run on CORE 1; a driver      **
 ** must never block core 1 waiting for an SD/FAT access. So a driver      **
@@ -71,18 +75,16 @@ typedef struct nd_storage
 ** identical driver code runs unchanged. The two-core hand-off exists     **
 ** ONLY inside the RP2350 backend implementation, never in a driver.      **
 **                                                                        **
-** Positions are BYTE positions in a unit's media. For a block device the **
-** driver passes lba*block_size; for a character device the stream        **
-** position. Block size is the DRIVER's business (512/1024 etc.), not the **
-** storage layer's - the layer just moves bytes at a position on a unit.  **
+** Positions are BYTE positions in a unit's media (the driver passes      **
+** lba*block_size). Block size is the DRIVER's business (512/1024 etc.),  **
+** not the storage layer's - the layer just moves bytes at a position on  **
+** a unit.                                                                 **
 ** ======================================================================= */
 
 typedef enum
 {
     ND_STORAGE_READ_BLOCK  = 0, /**< media -> buffer, byte_count bytes        */
-    ND_STORAGE_WRITE_BLOCK = 1, /**< buffer -> media, byte_count bytes        */
-    ND_STORAGE_READ_CHAR   = 2, /**< media -> result (byte, or -1 at EOF)     */
-    ND_STORAGE_WRITE_CHAR  = 3  /**< byte_value -> media                      */
+    ND_STORAGE_WRITE_BLOCK = 1  /**< buffer -> media, byte_count bytes        */
 } nd_storage_op;
 
 typedef struct nd_storage_request nd_storage_request;
@@ -104,9 +106,8 @@ struct nd_storage_request
     nd_storage_op op;
     uint8_t   unit;                 /**< drive / unit number                  */
     uint64_t  position;             /**< BYTE position in the unit's media    */
-    uint8_t  *buffer;              /**< byte buffer for block ops (>= count)  */
-    uint32_t  byte_count;           /**< bytes to move for block ops          */
-    uint8_t   byte_value;           /**< the byte to write for WRITE_CHAR     */
+    uint8_t  *buffer;              /**< byte buffer (>= byte_count bytes)      */
+    uint32_t  byte_count;           /**< bytes to move                        */
 
     void     *requester;            /**< opaque, handed back on completion    */
     nd_storage_complete_fn on_complete; /**< completion message; may be NULL  */
@@ -114,7 +115,7 @@ struct nd_storage_request
     /* ---- result, valid once done == true ---- */
     bool      done;
     bool      error;                /**< no media / out of range / protected  */
-    int32_t   result;              /**< block: bytes moved; READ_CHAR: byte or -1 */
+    int32_t   result;              /**< bytes actually moved                  */
 
     /* ---- queue-private; do not touch ---- */
     nd_storage_request *_next;

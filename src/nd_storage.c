@@ -31,9 +31,8 @@ bool nd_storage_submit(nd_storage_queue *q, nd_storage_request *req)
     if (q == NULL || req == NULL)
         return false;
 
-    /* A block op must have somewhere to move bytes to/from. */
-    if ((req->op == ND_STORAGE_READ_BLOCK || req->op == ND_STORAGE_WRITE_BLOCK) &&
-        req->buffer == NULL)
+    /* Every block op must have somewhere to move bytes to/from. */
+    if (req->buffer == NULL)
         return false;
 
     if (req->_queued)
