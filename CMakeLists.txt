@@ -1,0 +1,49 @@
+# NDDeviceCore - portable ND bus device emulation cores
+#
+# Builds a dependency-free static library plus host unit tests.
+#
+# Consumers do NOT have to use this CMake file. The nd-120 Verilator harness
+# just adds the .c files to its own CPP_SOURCES and -I's include/ - that is
+# the whole point of keeping this library dependency-free.
+
+cmake_minimum_required(VERSION 3.13)
+project(NDDeviceCore C)
+
+set(CMAKE_C_STANDARD 99)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+
+add_library(nddevicecore STATIC
+    src/nd_device.c
+    src/nd_tape400.c
+)
+
+target_include_directories(nddevicecore PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+# Warnings are errors here. This library is compiled into a bare-metal core-1
+# bus loop with 100 ns deadlines; a warning is a defect.
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(nddevicecore PRIVATE
+        -Wall -Wextra -Wpedantic -Werror
+    )
+endif()
+
+# --- Tests ------------------------------------------------------------------
+
+option(NDDEVICECORE_BUILD_TESTS "Build host unit tests" ON)
+
+if(NDDEVICECORE_BUILD_TESTS)
+    enable_testing()
+
+    add_executable(test_tape400 test/test_tape400.c)
+    target_link_libraries(test_tape400 PRIVATE nddevicecore)
+
+    add_test(NAME tape400 COMMAND test_tape400)
+
+    # A test that can pass silently can fail silently (nd-120 convention).
+    set_tests_properties(tape400 PROPERTIES
+        PASS_REGULAR_EXPRESSION "TB_RESULT: PASS"
+        FAIL_REGULAR_EXPRESSION "TB_RESULT: FAIL"
+    )
+endif()

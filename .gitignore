@@ -1,0 +1,14 @@
+# Build output
+build/
+*.o
+*.obj
+*.a
+*.exe
+
+# Verilator (if a consumer builds in-tree)
+obj_dir/
+
+# Editors
+.vscode/
+.idea/
+*.swp
