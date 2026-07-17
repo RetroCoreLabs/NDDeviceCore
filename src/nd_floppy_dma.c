@@ -1,0 +1,706 @@
+/**************************************************************************
+** ND FLOPPY-DMA CONTROLLER, 3112 - see nd_floppy_dma.h for the register  **
+** map, status-word layout and doc references.                           **
+**                                                                        **
+** SHAPE. This is a PHASE MACHINE over two shared, serialised resources:  **
+** the nd_dma_engine (the one arbitrated ND bus master) and the           **
+** nd_storage_queue (the async block backend). The driver NEVER touches   **
+** the DMA HAL or the media directly and NEVER blocks: it submits exactly **
+** ONE request, and from that request's completion callback it submits    **
+** the next phase's request. tick() does no work of its own - all forward **
+** progress happens inside the engine/storage completion callbacks, which **
+** run on the same core during nd_dma_engine_tick / nd_storage_queue_tick **
+** (see how test_dma / test_storage drive it).                            **
+**                                                                        **
+** READ_DATA flow:                                                        **
+**   FETCH_CB (DMA read 12-word command block)                            **
+**     -> for each block: STORAGE_READ (floppy -> block_buf)              **
+**                        DMA_TO_MEM   (block_buf -> ND memory)           **
+**     -> WRITEBACK (DMA write the 6-word status block)                   **
+**     -> ready-for-transfer + interrupt, phase IDLE                      **
+** WRITE_DATA mirrors it: DMA_FROM_MEM then STORAGE_WRITE per block.       **
+**                                                                        **
+** AUTHORITY. Ported from the C# oracle NDBusFloppyDMA.cs; where it and    **
+** the nd100x C reference diverge the C# wins. Divergences are marked      **
+** "DIVERGENCE:" at the point of code.                                    **
+**                                                                        **
+** Ronny Hansen                                                           **
+***************************************************************************/
+
+#include "nd_floppy_dma.h"
+
+/* IOX register offsets from the base address (mirrors FloppyDMARegisters). */
+enum
+{
+    REG_READ_DATA     = 0, /* R  read data (constant 0x1 - documented TODO) */
+    REG_NOT_USED1     = 1,
+    REG_READ_STATUS1  = 2, /* R  hardware status word                       */
+    REG_LOAD_CONTROL  = 3, /* W  control word                               */
+    REG_READ_STATUS2  = 4, /* R  hardware status word (SAME as +2)          */
+    REG_LOAD_PTR_HI   = 5, /* W  command-block address bits 16-23           */
+    REG_NOT_USED6     = 6,
+    REG_LOAD_PTR_LO   = 7  /* W  command-block address bits 15-0            */
+};
+
+/* Control word bit positions (write +3). Mirrors ControlWord.bits. */
+enum
+{
+    CTL_ENABLE_INTERRUPT = 1,
+    CTL_ACTIVATE_AUTOLOAD = 2, /* PRIORITY over execute                     */
+    CTL_TEST_MODE        = 3,
+    CTL_DEVICE_CLEAR     = 4,
+    CTL_ENABLE_STREAMER  = 5,
+    CTL_EXECUTE_COMMAND  = 8    /* GO                                        */
+};
+
+/* Status word 1 bit positions (RSR1). Mirrors StatusRegister1.bits. */
+enum
+{
+    ST_INTERRUPT_ENABLED  = 1,
+    ST_DEVICE_ACTIVE      = 2,
+    ST_READY_FOR_TRANSFER = 3,
+    ST_INCLUSIVE_OR       = 4,
+    ST_DELETED_RECORD     = 5,
+    ST_RETRY_ON_CTRL      = 6,
+    ST_HARD_ERROR         = 7,
+    /* bits 9-14 error code                                                  */
+    ST_DUAL_DENSITY       = 15  /* IOX hardware status word only, always 1   */
+};
+
+static inline bool bit_set(uint16_t value, unsigned bit)
+{
+    return (value & (uint16_t)(1u << bit)) != 0u;
+}
+
+/* Bytes/sector by command-word format field (bits 8-9). ND_floppy_disks:
+ *   0 -> 512 (8" IBM SYS-32-II), 1 -> 256, 2 -> 128, 3 -> 1024 (5.25" DS/DD).
+ *
+ * DIVERGENCE: both references say format 2 -> 123 bytes/sector. That is a
+ * TYPO (123 is not a power of two and no ND floppy format uses it); the
+ * verified value is 128, confirmed against the controller Verilog. We use 128.
+ */
+static uint32_t bytes_per_sector(uint32_t format)
+{
+    switch (format & 0x3u)
+    {
+    case 0: return 512u;
+    case 1: return 256u;
+    case 2: return 128u;   /* NOT 123 - see divergence note above */
+    default: return 1024u; /* case 3 */
+    }
+}
+
+/* --- status word assembly ---------------------------------------------- */
+
+/* Inclusive-OR of error bits (RSR1 bit 4): set whenever ANY error indication
+ * is present - the firmware @06bc sets bit 4 if the numeric code is non-zero,
+ * OR if hard/deleted/retry is set. */
+static bool inclusive_or_bits(const nd_floppy_dma *f)
+{
+    return f->hard_error || f->deleted_record || f->retry_on_controller ||
+           (f->error_code != 0u);
+}
+
+/* The low RSR1 flag bits shared by both status words (bits 1-7). */
+static uint16_t status_flags(const nd_floppy_dma *f)
+{
+    uint16_t s = 0;
+    if (f->int_enabled)         s |= (uint16_t)(1u << ST_INTERRUPT_ENABLED);
+    if (f->device_active)       s |= (uint16_t)(1u << ST_DEVICE_ACTIVE);
+    if (f->ready_for_transfer)  s |= (uint16_t)(1u << ST_READY_FOR_TRANSFER);
+    if (inclusive_or_bits(f))   s |= (uint16_t)(1u << ST_INCLUSIVE_OR);
+    if (f->deleted_record)      s |= (uint16_t)(1u << ST_DELETED_RECORD);
+    if (f->retry_on_controller) s |= (uint16_t)(1u << ST_RETRY_ON_CTRL);
+    if (f->hard_error)          s |= (uint16_t)(1u << ST_HARD_ERROR);
+    return s;
+}
+
+/* Hardware status word (IOX +2 / +4 read): flags + bit 15 dual-density,
+ * NO numeric error code (bits 9-14 are 0). §3.7 / §3.1 Note 1. */
+static uint16_t hardware_status_word(const nd_floppy_dma *f)
+{
+    uint16_t s = status_flags(f);
+    s |= (uint16_t)(1u << ST_DUAL_DENSITY); /* always 1 on the DMA card */
+    return s;
+}
+
+/* Status word 1 (command block +6 write-back): flags + error code in bits
+ * 9-14, bit 15 CLEAR (dual-density belongs only on the IOX word). §3.4. */
+static uint16_t status_word1(const nd_floppy_dma *f)
+{
+    uint16_t s = status_flags(f);
+    s |= (uint16_t)((uint16_t)(f->error_code & 0x3Fu) << 9);
+    return s;
+}
+
+/* Re-evaluate the interrupt line: pending = interruptEnabled AND
+ * readyForTransfer, re-evaluated on every state change (same rule the other
+ * cores follow so it matches the RTL and survives the gate). */
+static void update_interrupt(nd_floppy_dma *f)
+{
+    nd_device_set_interrupt(&f->base, f->int_enabled && f->ready_for_transfer);
+}
+
+/* --- endianness: media bytes <-> ND words ------------------------------ *
+ * The floppy image stores each ND word BIG-ENDIAN: byte[2i] is the HIGH byte,
+ * byte[2i+1] the LOW byte, so ND word i == (byte[2i] << 8) | byte[2i+1]. This
+ * is exactly Device_IO_BufferReadWord in the nd100x reference and the C#
+ * oracle's `(block[o] << 8) | block[o+1]` read / `hi=data>>8, lo=data` write.
+ *
+ * The storage queue moves raw BYTES into/out of block_buf; the DMA engine
+ * moves host-order WORDS. We convert IN PLACE inside the single block_buf,
+ * so no second buffer is needed and the conversion is endianness-independent:
+ * word i occupies bytes 2i,2i+1 in both views, so a forward pass never reads a
+ * byte it has already overwritten.                                            */
+
+static void pack_bytes_to_words(nd_floppy_dma *f, uint32_t words)
+{
+    uint8_t *b = (uint8_t *)f->block_buf;
+    for (uint32_t i = 0; i < words; i++)
+        f->block_buf[i] = (uint16_t)(((uint16_t)b[2u * i] << 8) | b[2u * i + 1u]);
+}
+
+static void unpack_words_to_bytes(nd_floppy_dma *f, uint32_t words)
+{
+    uint8_t *b = (uint8_t *)f->block_buf;
+    for (uint32_t i = 0; i < words; i++)
+    {
+        uint16_t w = f->block_buf[i];
+        b[2u * i]      = (uint8_t)(w >> 8);   /* big-endian high byte */
+        b[2u * i + 1u] = (uint8_t)(w & 0xFFu);/* big-endian low byte  */
+    }
+}
+
+/* The chunk (in words) transferred this block: one ND page at a time. */
+static uint32_t chunk_words(const nd_floppy_dma *f)
+{
+    return (f->words_left < ND_DMA_MAX_WORDS) ? f->words_left : ND_DMA_MAX_WORDS;
+}
+
+/* --- forward decls of the phase submitters ----------------------------- */
+static void floppy_dma_complete(void *requester, nd_dma_request *req);
+static void floppy_storage_complete(void *requester, nd_storage_request *req);
+static void begin_writeback(nd_floppy_dma *f);
+
+/* Submit a STORAGE_READ of the next block (READ_DATA: floppy -> block_buf). */
+static void start_read_chunk(nd_floppy_dma *f)
+{
+    uint32_t n = chunk_words(f);
+
+    f->sreq.op          = ND_STORAGE_READ_BLOCK;
+    f->sreq.unit        = f->unit;
+    f->sreq.position    = f->position;
+    f->sreq.buffer      = (uint8_t *)f->block_buf;
+    f->sreq.byte_count  = n * 2u;
+    f->sreq.requester   = f;
+    f->sreq.on_complete = floppy_storage_complete;
+
+    f->phase = FLOPPY_PHASE_STORAGE_READ;
+    nd_storage_submit(f->store, &f->sreq);
+}
+
+/* Submit a DMA_FROM_MEM of the next block (WRITE_DATA: ND memory -> block_buf). */
+static void start_write_chunk(nd_floppy_dma *f)
+{
+    uint32_t n = chunk_words(f);
+
+    f->dreq.dir         = ND_DMA_FROM_MEMORY;
+    f->dreq.mem_addr    = f->mem_addr;
+    f->dreq.buffer      = f->block_buf;
+    f->dreq.word_count  = n;
+    f->dreq.requester   = f;
+    f->dreq.on_complete = floppy_dma_complete;
+
+    f->phase = FLOPPY_PHASE_DMA_FROM_MEM;
+    nd_dma_submit(f->dma, &f->dreq);
+}
+
+/* Parse the fetched 12-word command block and launch the command. */
+static void parse_command_block(nd_floppy_dma *f)
+{
+    /* w0 command word: func bits 0-5, drive bits 6-7, format bits 8-9,
+     * doubleSided bit 10, doubleDensity bit 11 (last two unused by us). */
+    uint16_t command_word = f->cb[0];
+    uint16_t disk_address = f->cb[1];                 /* w1 LBA (sector)     */
+    uint32_t mem_hi       = (uint32_t)(f->cb[2] & 0xFFu); /* w2 bits 23-16   */
+    uint32_t mem_lo       = f->cb[3];                 /* w3 bits 15-0        */
+    uint16_t options_hi   = f->cb[4];                 /* w4 WC/SC + wc hi    */
+    uint16_t count_lo     = f->cb[5];                 /* w5 word/sector cnt  */
+
+    bool is_word_count = bit_set(options_hi, 15);
+    uint32_t count_hi  = (uint32_t)(options_hi & 0xFFu);
+    uint32_t word_count = (uint32_t)count_lo | (count_hi << 16);
+
+    uint32_t format = (uint32_t)((command_word >> 8) & 0x3u);
+    uint32_t bps    = bytes_per_sector(format);
+
+    f->command       = (nd_floppy_function)(command_word & 0x3Fu);
+    f->selected_drive = (int32_t)((command_word >> 6) & 0x3u);
+    f->unit          = (uint8_t)f->selected_drive;
+
+    f->mem_addr   = mem_lo | (mem_hi << 16);
+    f->position   = (uint64_t)disk_address * bps;
+
+    /* Word count vs sector count: in sector mode multiply by words/sector. */
+    f->words_left = word_count;
+    if (!is_word_count)
+        f->words_left = word_count * (bps >> 1);
+    f->words_done = 0;
+
+    f->status2 = (uint32_t)((uint32_t)f->unit << 8); /* selected unit bits 8-9 */
+
+    /* Command starts clean (a fresh command clears the previous error). */
+    f->error_code          = FLOPPY_ERR_OK;
+    f->hard_error          = false;
+    f->deleted_record      = false;
+    f->retry_on_controller = false;
+
+    /* --- drive attached check (oracle IsDeviceAttached) ---------------- */
+    bool attached  = true;
+    bool read_only = false;
+    if (f->store != NULL && f->store->dev != NULL && f->store->dev->info != NULL)
+    {
+        bool a = false, ro = false;
+        if (!f->store->dev->info(f->store->dev->ctx, f->unit, NULL, &ro, &a))
+            attached = false;   /* unknown unit == not attached */
+        else
+        {
+            attached  = a;
+            read_only = ro;
+        }
+    }
+
+    if (!attached)
+    {
+        /* Not attached -> error 20 oct, ready + interrupt, no data movement. */
+        f->error_code = FLOPPY_ERR_DRIVE_NOT_READY;
+        begin_writeback(f);
+        return;
+    }
+
+    /* --- write-protect check for any write-type command ----------------- */
+    bool is_write_command =
+        f->command == FLOPPY_FUNC_WRITE_DATA    ||
+        f->command == FLOPPY_FUNC_WRITE_EOF     ||
+        f->command == FLOPPY_FUNC_WRITE_DELETED ||
+        f->command == FLOPPY_FUNC_FORMAT_FLOPPY ||
+        f->command == FLOPPY_FUNC_FORMAT_TRACK;
+    if (is_write_command && read_only)
+    {
+        /* Write to a write-protected diskette -> error 16 oct, no data. */
+        f->error_code = FLOPPY_ERR_WRITE_PROTECTED;
+        begin_writeback(f);
+        return;
+    }
+
+    /* --- dispatch: only READ_DATA / WRITE_DATA move real data ----------- */
+    if (f->command == FLOPPY_FUNC_READ_DATA && f->words_left > 0)
+    {
+        start_read_chunk(f);
+    }
+    else if (f->command == FLOPPY_FUNC_WRITE_DATA && f->words_left > 0)
+    {
+        start_write_chunk(f);
+    }
+    else
+    {
+        /* Every other function code (FindEOF, Format, ReadFormat, Identify,
+         * ...) and any zero-length transfer: acknowledge with NO data
+         * movement, exactly like both references' stubbed commands. Never
+         * silently drop one - that would hang the guest awaiting an interrupt.
+         *
+         * TODO: ReadFormat should populate status word 2 format bits, and
+         * autoload/streamer/test are not modelled here. Left as stubs. */
+        begin_writeback(f);
+    }
+}
+
+/* Build and DMA-write the 6-word status block (CB+6 .. CB+11). */
+static void begin_writeback(nd_floppy_dma *f)
+{
+    /* Command finished: no longer busy, ready for transfer. The status word
+     * we are about to write therefore carries ready-for-transfer set (matches
+     * the oracle's ReadEnd, which sets ready THEN writes status word 1). */
+    f->device_active     = false;
+    f->ready_for_transfer = true;
+
+    f->cb[6]  = status_word1(f);                                 /* FSTA1     */
+    f->cb[7]  = (uint16_t)f->status2;                            /* FSTA2     */
+    f->cb[8]  = (uint16_t)((f->mem_addr >> 16) & 0xFFu);         /* LASMH     */
+    f->cb[9]  = (uint16_t)(f->mem_addr & 0xFFFFu);               /* LASML     */
+    f->cb[10] = (uint16_t)((f->words_done >> 16) & 0xFFu);       /* MREMW     */
+    f->cb[11] = (uint16_t)(f->words_done & 0xFFFFu);             /* LREMW     */
+
+    f->dreq.dir         = ND_DMA_TO_MEMORY;
+    f->dreq.mem_addr    = f->cb_addr + 6u;
+    f->dreq.buffer      = &f->cb[6];
+    f->dreq.word_count  = 6u;
+    f->dreq.requester   = f;
+    f->dreq.on_complete = floppy_dma_complete;
+
+    f->phase = FLOPPY_PHASE_WRITEBACK;
+    nd_dma_submit(f->dma, &f->dreq);
+}
+
+/* A DMA request completed. Advance the phase machine. */
+static void floppy_dma_complete(void *requester, nd_dma_request *req)
+{
+    nd_floppy_dma *f = (nd_floppy_dma *)requester;
+
+    /* A bus error on any DMA phase is a hard error: abort into the status
+     * write-back so the guest sees the failure (rather than hanging). */
+    if (req->error && f->phase != FLOPPY_PHASE_WRITEBACK)
+    {
+        f->hard_error = true;
+        f->error_code = FLOPPY_ERR_CRC;
+        begin_writeback(f);
+        return;
+    }
+
+    switch (f->phase)
+    {
+    case FLOPPY_PHASE_FETCH_CB:
+        /* The 12-word command block is in cb[]; decode and launch. */
+        parse_command_block(f);
+        break;
+
+    case FLOPPY_PHASE_DMA_TO_MEM:
+    {
+        /* One READ_DATA block reached ND memory. Advance and loop or finish. */
+        uint32_t n = chunk_words(f);
+        f->mem_addr  += n;
+        f->position  += (uint64_t)n * 2u;
+        f->words_left -= n;
+        f->words_done += n;
+
+        if (f->words_left > 0)
+            start_read_chunk(f);      /* next block: floppy -> block_buf */
+        else
+            begin_writeback(f);
+        break;
+    }
+
+    case FLOPPY_PHASE_DMA_FROM_MEM:
+        /* One WRITE_DATA block came from ND memory into block_buf. Convert to
+         * big-endian media bytes and hand it to storage. */
+        unpack_words_to_bytes(f, chunk_words(f));
+        {
+            uint32_t n = chunk_words(f);
+            f->sreq.op          = ND_STORAGE_WRITE_BLOCK;
+            f->sreq.unit        = f->unit;
+            f->sreq.position    = f->position;
+            f->sreq.buffer      = (uint8_t *)f->block_buf;
+            f->sreq.byte_count  = n * 2u;
+            f->sreq.requester   = f;
+            f->sreq.on_complete = floppy_storage_complete;
+
+            f->phase = FLOPPY_PHASE_STORAGE_WRITE;
+            nd_storage_submit(f->store, &f->sreq);
+        }
+        break;
+
+    case FLOPPY_PHASE_WRITEBACK:
+        /* Status block written. Raise ready-for-transfer's interrupt and idle.
+         * (device_active/ready were already set in begin_writeback.) */
+        update_interrupt(f);
+        f->phase = FLOPPY_PHASE_IDLE;
+        break;
+
+    default:
+        break;
+    }
+}
+
+/* A storage request completed. Advance the phase machine. */
+static void floppy_storage_complete(void *requester, nd_storage_request *req)
+{
+    nd_floppy_dma *f = (nd_floppy_dma *)requester;
+
+    switch (f->phase)
+    {
+    case FLOPPY_PHASE_STORAGE_READ:
+        if (req->error)
+        {
+            /* Media read fault -> CRC error (oracle: block==null => CRC). */
+            f->error_code = FLOPPY_ERR_CRC;
+            begin_writeback(f);
+            break;
+        }
+        /* Raw media bytes are in block_buf; convert to host words, then DMA
+         * them into ND memory. */
+        pack_bytes_to_words(f, chunk_words(f));
+        {
+            uint32_t n = chunk_words(f);
+            f->dreq.dir         = ND_DMA_TO_MEMORY;
+            f->dreq.mem_addr    = f->mem_addr;
+            f->dreq.buffer      = f->block_buf;
+            f->dreq.word_count  = n;
+            f->dreq.requester   = f;
+            f->dreq.on_complete = floppy_dma_complete;
+
+            f->phase = FLOPPY_PHASE_DMA_TO_MEM;
+            nd_dma_submit(f->dma, &f->dreq);
+        }
+        break;
+
+    case FLOPPY_PHASE_STORAGE_WRITE:
+        if (req->error)
+        {
+            /* DIVERGENCE: nd100x C reports DRIVE_NOT_READY on a write fault;
+             * the C# oracle reports CRC_ERROR. Follow the C# oracle. */
+            f->error_code = FLOPPY_ERR_CRC;
+            begin_writeback(f);
+            break;
+        }
+        {
+            /* One block written. Advance and loop or finish. */
+            uint32_t n = chunk_words(f);
+            f->mem_addr  += n;
+            f->position  += (uint64_t)n * 2u;
+            f->words_left -= n;
+            f->words_done += n;
+
+            if (f->words_left > 0)
+                start_write_chunk(f);  /* next block: ND memory -> block_buf */
+            else
+                begin_writeback(f);
+        }
+        break;
+
+    default:
+        break;
+    }
+}
+
+/* --- autoload (stub) --------------------------------------------------- */
+
+/* Control-word autoload (boot from floppy). We do NOT parse a BPUN bootstrap
+ * and do NOT DMA the on-card LOAD-ERROR image (TODO); we replicate the
+ * oracle's FAILURE end state: error 50 oct (no bootstrap), hard error, ready
+ * for transfer, and an interrupt if enabled. */
+static void execute_autoload(nd_floppy_dma *f)
+{
+    f->error_code   = FLOPPY_ERR_NO_BOOTSTRAP; /* oct 50 */
+    f->hard_error   = true;
+    f->selected_drive = -1;
+    f->device_active     = false;
+    f->ready_for_transfer = true;
+    update_interrupt(f);
+}
+
+/* GO: latch the command-block pointer and start the FETCH_CB DMA read. */
+static void execute_floppy_go(nd_floppy_dma *f)
+{
+    /* Single-command controller: ignore a new GO while one is in flight. */
+    if (f->phase != FLOPPY_PHASE_IDLE)
+        return;
+
+    f->cb_addr = f->pointer_lo | (f->pointer_hi << 16);
+
+    /* Fresh command: clear prior result flags and go busy / not-ready. */
+    f->error_code          = FLOPPY_ERR_OK;
+    f->hard_error          = false;
+    f->deleted_record      = false;
+    f->retry_on_controller = false;
+    f->device_active       = true;
+    f->ready_for_transfer  = false;
+    update_interrupt(f);
+
+    f->dreq.dir         = ND_DMA_FROM_MEMORY;
+    f->dreq.mem_addr    = f->cb_addr;
+    f->dreq.buffer      = f->cb;
+    f->dreq.word_count  = 12u;
+    f->dreq.requester   = f;
+    f->dreq.on_complete = floppy_dma_complete;
+
+    f->phase = FLOPPY_PHASE_FETCH_CB;
+    nd_dma_submit(f->dma, &f->dreq);
+}
+
+/* --- device vtable ----------------------------------------------------- */
+
+static void floppy_reset(nd_device *dev)
+{
+    nd_floppy_dma *f = (nd_floppy_dma *)dev;
+
+    /* Master clear leaves the controller NOT ready for transfer (RSR1 = 0):
+     * the driver gets RFT set by a Device Clear or by completing a command,
+     * never by the reset itself. If reset left RFT set, then enabling the
+     * interrupt straight after a master clear would spuriously raise level 11.
+     * Matches the C# oracle Reset() and nd100x FloppyDMA_Reset (where the
+     * `readyForTransfer = true` line is present but commented out). */
+    f->int_enabled          = false;
+    f->device_active        = false;
+    f->ready_for_transfer   = false;
+    f->deleted_record       = false;
+    f->retry_on_controller  = false;
+    f->hard_error           = false;
+    f->error_code           = FLOPPY_ERR_OK;
+
+    f->selected_drive = -1;
+    f->pointer_hi     = 0;
+    f->pointer_lo     = 0;
+
+    f->phase      = FLOPPY_PHASE_IDLE;
+    f->cb_addr    = 0;
+    f->mem_addr   = 0;
+    f->position   = 0;
+    f->words_left = 0;
+    f->words_done = 0;
+    f->status2    = 0;
+
+    nd_device_clear_interrupt(dev, dev->int_level);
+}
+
+static uint16_t floppy_tick(nd_device *dev)
+{
+    /* All phase progress is driven by the DMA/storage completion callbacks
+     * (fired from their own ticks). The device tick is pure bookkeeping, like
+     * the oracle's FloppyDMA_Tick (TickIODelay + return interruptBits). */
+    return dev->interrupt_bits;
+}
+
+static uint16_t floppy_read(nd_device *dev, uint32_t address)
+{
+    nd_floppy_dma *f = (nd_floppy_dma *)dev;
+
+    switch (nd_device_register(dev, address))
+    {
+    case REG_READ_DATA:
+        /* TODO: real read-data semantics unknown. Both references return a
+         * constant 0x1 (at least lets SINTRAN "enter-directory" work). */
+        return 0x1u;
+
+    case REG_READ_STATUS1:
+    case REG_READ_STATUS2:
+        /* §3.1 Note 1: +4 returns the SAME hardware status word as +2
+         * (duplicated for the ND-100 Binary/Mass-Storage-Load microcode). */
+        return hardware_status_word(f);
+
+    default:
+        return 0;
+    }
+}
+
+static void floppy_write(nd_device *dev, uint32_t address, uint16_t value)
+{
+    nd_floppy_dma *f = (nd_floppy_dma *)dev;
+
+    switch (nd_device_register(dev, address))
+    {
+    case REG_LOAD_CONTROL:
+        f->int_enabled = bit_set(value, CTL_ENABLE_INTERRUPT);
+
+        if (bit_set(value, CTL_DEVICE_CLEAR))
+        {
+            /* Weak device clear: deselect the drive and preset ready. */
+            f->selected_drive     = -1;
+            f->ready_for_transfer = true;
+        }
+
+        /* First interrupt evaluation, from the enable + device-clear state. */
+        update_interrupt(f);
+
+        /* Autoload has PRIORITY over execute (checked first in both refs). */
+        if (bit_set(value, CTL_ACTIVATE_AUTOLOAD))
+        {
+            execute_autoload(f);
+        }
+        else if (bit_set(value, CTL_EXECUTE_COMMAND))
+        {
+            if (bit_set(value, CTL_TEST_MODE))
+            {
+                /* TODO: test mode not modelled (see 3027 manual p.16). */
+            }
+            else if (bit_set(value, CTL_ENABLE_STREAMER))
+            {
+                /* TODO: streamer (ND-11.021.1) not modelled. */
+            }
+            else
+            {
+                execute_floppy_go(f);
+            }
+        }
+        break;
+
+    case REG_LOAD_PTR_HI:
+        f->pointer_hi = value;     /* command-block address bits 16-23 */
+        break;
+
+    case REG_LOAD_PTR_LO:
+        f->pointer_lo = value;     /* command-block address bits 15-0  */
+        break;
+
+    default:
+        /* +0, +1, +2, +4, +6 are read-only / unused; ignore writes. */
+        break;
+    }
+}
+
+static uint16_t floppy_ident(nd_device *dev, uint16_t level)
+{
+    nd_floppy_dma *f = (nd_floppy_dma *)dev;
+
+    /* Answer only with a pending interrupt on the queried level; otherwise
+     * return 0 so the daisy chain passes to the next card. */
+    if ((dev->interrupt_bits & (uint16_t)(1u << level)) == 0u)
+        return 0;
+
+    /* Clear the interrupt-enable bit (drops the pending line), same as the
+     * oracle's IDENT override which clears interruptEnabled before the base. */
+    f->int_enabled = false;
+    nd_device_clear_interrupt(dev, level);
+    return dev->ident_code;
+}
+
+static const nd_device_vt FLOPPY_VT = {
+    floppy_reset,
+    floppy_tick,
+    floppy_read,
+    floppy_write,
+    floppy_ident
+};
+
+bool nd_floppy_dma_init(nd_floppy_dma *f,
+                        uint8_t thumbwheel,
+                        const nd_bus_hal *hal,
+                        void *ctx,
+                        nd_dma_engine *dma,
+                        nd_storage_queue *store)
+{
+    if (f == NULL || dma == NULL || store == NULL)
+        return false;
+
+    f->base.vt  = &FLOPPY_VT;
+    f->base.hal = hal;
+    f->base.ctx = ctx;
+    f->base.interrupt_bits = 0;
+    f->base.int_level = 11;
+
+    /* Thumbwheel decode, verbatim from the oracle constructor. The C# version
+     * throws on an invalid value; we return false (this runs on a bare-metal
+     * core-1 bus loop where throwing is not an option). */
+    switch (thumbwheel)
+    {
+    case 0:
+        f->base.ident_code    = 021;   /* octal */
+        f->base.start_address = 01560; /* octal - o1560..o1567 */
+        f->base.end_address   = 01567;
+        break;
+
+    case 1:
+        f->base.ident_code    = 022;   /* octal */
+        f->base.start_address = 01570; /* octal - o1570..o1577 */
+        f->base.end_address   = 01577;
+        break;
+
+    default:
+        return false;
+    }
+
+    f->dma   = dma;
+    f->store = store;
+
+    floppy_reset(&f->base);
+    return true;
+}

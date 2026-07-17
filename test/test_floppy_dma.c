@@ -1,0 +1,622 @@
+/**************************************************************************
+** ND FLOPPY-DMA (3112) core unit tests                                  **
+**                                                                       **
+** Drives nd_floppy_dma.c end-to-end against:                            **
+**   - a fake ND bus (RAM + a NON-BLOCKING per-word DMA master, copied   **
+**     from test_dma.c) wrapped in a REAL nd_dma_engine, and             **
+**   - a fake block backend (an in-RAM "floppy image", copied from       **
+**     test_storage.c) wrapped in a REAL nd_storage_queue.               **
+**                                                                       **
+** Each test places a 12-word command block in fake ND RAM, programs the **
+** command-block pointer + a control GO, then ticks {device, engine,     **
+** storage} together until the phase machine returns to IDLE. It proves: **
+**   - addressing / ident / level for thumbwheel 0 and 1, bad reject     **
+**   - READ_DATA lands the correct big-endian sector words in ND RAM     **
+**     (including a transfer that spans >1 DMA block, so chunking runs)   **
+**   - WRITE_DATA reaches the fake floppy image byte-for-byte            **
+**   - the status write-back (CB+6 ready/error, CB+8/9 last addr,        **
+**     CB+10/11 words transferred)                                       **
+**   - interrupt only when enabled; IDENT returns 021 and clears it;     **
+**     a wrong level returns 0                                           **
+**   - write-protect + device-clear behaviour                            **
+**                                                                       **
+** Byte order (verified against Device_IO_BufferReadWord in the nd100x   **
+** reference and the C# oracle): the floppy image is BIG-ENDIAN, so ND    **
+** word i == (media[2i] << 8) | media[2i+1].                             **
+**                                                                       **
+** Prints TB_RESULT: PASS/FAIL.                                          **
+**                                                                       **
+** Ronny Hansen                                                          **
+***************************************************************************/
+
+#include <stdio.h>
+#include <string.h>
+
+#include "nd_floppy_dma.h"
+
+static int g_failures = 0;
+static int g_checks = 0;
+
+#define CHECK(cond, msg)                                                    \
+    do {                                                                    \
+        g_checks++;                                                         \
+        if (!(cond)) {                                                      \
+            printf("  FAIL: %s  (%s:%d)\n", (msg), __FILE__, __LINE__);     \
+            g_failures++;                                                   \
+        }                                                                   \
+    } while (0)
+
+#define CHECK_EQ(actual, expected, msg)                                     \
+    do {                                                                    \
+        g_checks++;                                                         \
+        if ((unsigned long)(actual) != (unsigned long)(expected)) {         \
+            printf("  FAIL: %s - expected %lu, got %lu  (%s:%d)\n",         \
+                   (msg), (unsigned long)(expected),                        \
+                   (unsigned long)(actual), __FILE__, __LINE__);            \
+            g_failures++;                                                   \
+        }                                                                   \
+    } while (0)
+
+/* --- Fake ND bus: RAM + non-blocking per-word DMA master ---------------- */
+/* (Same model as test_dma.c: a word takes DMA_LATENCY polls, so the engine's
+ * start/poll handshake is really exercised.) */
+
+#define RAM_WORDS   8192
+#define DMA_LATENCY 2
+
+typedef struct
+{
+    uint16_t ram[RAM_WORDS];
+
+    bool     pending;
+    uint32_t addr;
+    bool     is_write;
+    uint16_t wdata;
+    int      latency;
+
+    /* interrupt push instrumentation */
+    int      irq_calls;
+    bool     irq_last_active;
+} fake_bus;
+
+static bool fk_dma_start(void *ctx, uint32_t address, bool is_write, uint16_t wdata)
+{
+    fake_bus *b = (fake_bus *)ctx;
+    if (b->pending)
+        return false;
+    b->pending  = true;
+    b->addr     = address;
+    b->is_write = is_write;
+    b->wdata    = wdata;
+    b->latency  = DMA_LATENCY;
+    return true;
+}
+
+static bool fk_dma_poll(void *ctx, uint16_t *out_rdata, bool *out_err)
+{
+    fake_bus *b = (fake_bus *)ctx;
+    if (!b->pending)
+        return false;
+    if (--b->latency > 0)
+        return false;
+
+    b->pending = false;
+    if (out_err)
+        *out_err = false;
+
+    if (b->is_write)
+    {
+        if (b->addr < RAM_WORDS)
+            b->ram[b->addr] = b->wdata;
+    }
+    else if (out_rdata)
+    {
+        *out_rdata = (b->addr < RAM_WORDS) ? b->ram[b->addr] : 0u;
+    }
+    return true;
+}
+
+static bool fk_dma_busy(void *ctx)
+{
+    return ((fake_bus *)ctx)->pending;
+}
+
+static void fk_irq_set(void *ctx, uint16_t level, bool active)
+{
+    fake_bus *b = (fake_bus *)ctx;
+    (void)level;
+    b->irq_calls++;
+    b->irq_last_active = active;
+}
+
+static const nd_bus_hal FAKE_HAL = {
+    .irq_set   = fk_irq_set,
+    .dma_start = fk_dma_start,
+    .dma_poll  = fk_dma_poll,
+    .dma_busy  = fk_dma_busy,
+    .ticks     = NULL
+};
+
+/* --- Fake floppy image (block backend), from test_storage.c ------------- */
+
+#define MEDIA_BYTES 16384
+#define UNITS       2
+#define ST_LATENCY  2
+
+typedef struct
+{
+    uint8_t  media[UNITS][MEDIA_BYTES];
+    uint64_t size[UNITS];
+    bool     read_only[UNITS];
+    bool     attached[UNITS];
+
+    bool     pending;
+    int      latency;
+} fake_store;
+
+static bool fs_start(void *ctx, nd_storage_request *req)
+{
+    fake_store *s = (fake_store *)ctx;
+    (void)req;
+    if (s->pending)
+        return false;
+    s->pending = true;
+    s->latency = ST_LATENCY;
+    return true;
+}
+
+static bool fs_poll(void *ctx, nd_storage_request *req)
+{
+    fake_store *s = (fake_store *)ctx;
+    if (!s->pending)
+        return false;
+    if (--s->latency > 0)
+        return false;
+
+    s->pending = false;
+
+    if (req->unit >= UNITS || !s->attached[req->unit])
+    {
+        req->error  = true;
+        req->result = -1;
+        return true;
+    }
+
+    uint8_t *m = s->media[req->unit];
+    uint64_t sz = s->size[req->unit];
+
+    switch (req->op)
+    {
+    case ND_STORAGE_READ_BLOCK:
+        if (req->position + req->byte_count > sz)
+        {
+            req->error = true;
+            req->result = 0;
+            break;
+        }
+        memcpy(req->buffer, m + req->position, req->byte_count);
+        req->result = (int32_t)req->byte_count;
+        break;
+
+    case ND_STORAGE_WRITE_BLOCK:
+        if (s->read_only[req->unit])
+        {
+            req->error = true;
+            req->result = 0;
+            break;
+        }
+        if (req->position + req->byte_count > sz)
+        {
+            req->error = true;
+            req->result = 0;
+            break;
+        }
+        memcpy(m + req->position, req->buffer, req->byte_count);
+        req->result = (int32_t)req->byte_count;
+        break;
+    }
+    return true;
+}
+
+static bool fs_busy(void *ctx)
+{
+    return ((fake_store *)ctx)->pending;
+}
+
+static bool fs_info(void *ctx, uint8_t unit, uint64_t *sz, bool *ro, bool *att)
+{
+    fake_store *s = (fake_store *)ctx;
+    if (unit >= UNITS)
+        return false;
+    if (sz)  *sz  = s->size[unit];
+    if (ro)  *ro  = s->read_only[unit];
+    if (att) *att = s->attached[unit];
+    return true;
+}
+
+static void fake_store_reset(fake_store *s)
+{
+    memset(s, 0, sizeof(*s));
+    for (int u = 0; u < UNITS; u++)
+    {
+        s->size[u]     = MEDIA_BYTES;
+        s->attached[u] = true;
+    }
+}
+
+/* --- Test harness scaffolding ------------------------------------------ */
+
+/* Everything a running test needs, wired together. */
+typedef struct
+{
+    fake_bus          bus;
+    fake_store        store;
+    nd_storage_dev    sdev;
+    nd_dma_engine     eng;
+    nd_storage_queue  queue;
+    nd_floppy_dma     flp;
+    nd_device        *dev;
+} rig;
+
+static const uint32_t FBASE = 01560; /* thumbwheel 0 base (octal) */
+
+/* Register offsets. */
+enum { R_READDATA = 0, R_STATUS1 = 2, R_CONTROL = 3, R_STATUS2 = 4,
+       R_PTR_HI = 5, R_PTR_LO = 7 };
+
+/* Control-word bits (as octal masks). */
+#define CW_INT_ENABLE 0002 /* bit 1 */
+#define CW_AUTOLOAD   0004 /* bit 2 */
+#define CW_TEST       0010 /* bit 3 */
+#define CW_DEV_CLEAR  0020 /* bit 4 */
+#define CW_STREAMER   0040 /* bit 5 */
+#define CW_EXECUTE    0400 /* bit 8 */
+
+static void rig_init(rig *r, uint8_t thumbwheel)
+{
+    memset(&r->bus, 0, sizeof(r->bus));
+    fake_store_reset(&r->store);
+
+    r->sdev.start = fs_start;
+    r->sdev.poll  = fs_poll;
+    r->sdev.busy  = fs_busy;
+    r->sdev.info  = fs_info;
+    r->sdev.ctx   = &r->store;
+
+    nd_dma_engine_init(&r->eng, &FAKE_HAL, &r->bus);
+    nd_storage_queue_init(&r->queue, &r->sdev);
+
+    nd_floppy_dma_init(&r->flp, thumbwheel, &FAKE_HAL, &r->bus, &r->eng, &r->queue);
+    r->dev = nd_floppy_dma_device(&r->flp);
+}
+
+/* Tick {device, engine, storage} until the phase machine is idle. */
+static void rig_run(rig *r)
+{
+    int guard = 0;
+    while ((r->flp.phase != FLOPPY_PHASE_IDLE ||
+            !nd_dma_engine_idle(&r->eng) ||
+            !nd_storage_queue_idle(&r->queue)) &&
+           guard < 2000000)
+    {
+        r->dev->vt->tick(r->dev);
+        nd_dma_engine_tick(&r->eng);
+        nd_storage_queue_tick(&r->queue);
+        guard++;
+    }
+}
+
+/* Write a 16-bit word to an absolute IOX register. */
+static void wreg(rig *r, uint32_t off, uint16_t val)
+{
+    r->dev->vt->write(r->dev, FBASE + off, val);
+}
+
+static uint16_t rreg(rig *r, uint32_t off)
+{
+    return r->dev->vt->read(r->dev, FBASE + off);
+}
+
+/* Build a command block in ND RAM at cb_addr. Word-count mode. */
+static void put_command_block(rig *r, uint32_t cb_addr, uint16_t func,
+                              uint8_t unit, uint16_t format, uint16_t disk_addr,
+                              uint32_t mem_addr, uint32_t word_count)
+{
+    uint16_t command_word = (uint16_t)((func & 0x3Fu) |
+                                       ((unit & 0x3u) << 6) |
+                                       ((format & 0x3u) << 8));
+    r->bus.ram[cb_addr + 0] = command_word;
+    r->bus.ram[cb_addr + 1] = disk_addr;
+    r->bus.ram[cb_addr + 2] = (uint16_t)((mem_addr >> 16) & 0xFFu);
+    r->bus.ram[cb_addr + 3] = (uint16_t)(mem_addr & 0xFFFFu);
+    /* bit 15 = 1 => word-count mode; low byte = word-count bits 16-23 (0). */
+    r->bus.ram[cb_addr + 4] = (uint16_t)(0x8000u | ((word_count >> 16) & 0xFFu));
+    r->bus.ram[cb_addr + 5] = (uint16_t)(word_count & 0xFFFFu);
+    r->bus.ram[cb_addr + 6] = 0;  /* status area - controller overwrites */
+    r->bus.ram[cb_addr + 7] = 0;
+}
+
+/* Program the pointer + GO for a command block at cb_addr. */
+static void program_go(rig *r, uint32_t cb_addr, uint16_t control)
+{
+    wreg(r, R_PTR_HI, (uint16_t)((cb_addr >> 16) & 0xFFFFu));
+    wreg(r, R_PTR_LO, (uint16_t)(cb_addr & 0xFFFFu));
+    wreg(r, R_CONTROL, (uint16_t)(control | CW_EXECUTE));
+}
+
+/* Predictable data word for sector position index i. */
+static uint16_t wpat(uint32_t i) { return (uint16_t)(0x1234u + i * 7u); }
+
+/* --- Tests ------------------------------------------------------------- */
+
+static void test_addressing(void)
+{
+    nd_floppy_dma f0, f1, fx;
+    fake_bus bus; fake_store store; nd_storage_dev sdev;
+    nd_dma_engine eng; nd_storage_queue q;
+
+    printf("test_addressing\n");
+    memset(&bus, 0, sizeof(bus));
+    fake_store_reset(&store);
+    sdev.start = fs_start; sdev.poll = fs_poll; sdev.busy = fs_busy; sdev.info = fs_info; sdev.ctx = &store;
+    nd_dma_engine_init(&eng, &FAKE_HAL, &bus);
+    nd_storage_queue_init(&q, &sdev);
+
+    CHECK(nd_floppy_dma_init(&f0, 0, &FAKE_HAL, &bus, &eng, &q), "init thumbwheel 0");
+    nd_device *d0 = nd_floppy_dma_device(&f0);
+    CHECK_EQ(d0->start_address, 01560, "tw0 start 01560");
+    CHECK_EQ(d0->end_address,   01567, "tw0 end 01567");
+    CHECK_EQ(d0->ident_code,    021,   "tw0 ident 021");
+    CHECK_EQ(d0->int_level,     11,    "tw0 level 11");
+    CHECK(nd_device_claims(d0, 01565), "tw0 claims 01565");
+
+    CHECK(nd_floppy_dma_init(&f1, 1, &FAKE_HAL, &bus, &eng, &q), "init thumbwheel 1");
+    nd_device *d1 = nd_floppy_dma_device(&f1);
+    CHECK_EQ(d1->start_address, 01570, "tw1 start 01570");
+    CHECK_EQ(d1->end_address,   01577, "tw1 end 01577");
+    CHECK_EQ(d1->ident_code,    022,   "tw1 ident 022");
+
+    /* Invalid thumbwheel rejected. */
+    CHECK(!nd_floppy_dma_init(&fx, 2, &FAKE_HAL, &bus, &eng, &q), "reject thumbwheel 2");
+    /* NULL engine / store rejected. */
+    CHECK(!nd_floppy_dma_init(&fx, 0, &FAKE_HAL, &bus, NULL, &q), "reject NULL dma");
+    CHECK(!nd_floppy_dma_init(&fx, 0, &FAKE_HAL, &bus, &eng, NULL), "reject NULL store");
+
+    /* Read-data register returns the documented constant 0x1. */
+    CHECK_EQ(d0->vt->read(d0, 01560 + R_READDATA), 0x1u, "read-data returns 0x1 constant");
+}
+
+static void test_read_data(void)
+{
+    static rig r;
+    const uint32_t CB   = 100;
+    const uint32_t MEM  = 2000;
+    const uint32_t WC   = 1500;         /* spans >1 DMA block (1024) -> chunking */
+    const uint8_t  UNIT = 1;
+    const uint16_t DISK = 0;            /* position 0 in media                    */
+    const uint32_t POS  = 0;
+
+    printf("test_read_data\n");
+    rig_init(&r, 0);
+
+    /* Lay a known big-endian pattern into the floppy image. */
+    for (uint32_t i = 0; i < WC; i++)
+    {
+        uint16_t w = wpat(i);
+        r.store.media[UNIT][POS + 2u * i]      = (uint8_t)(w >> 8);
+        r.store.media[UNIT][POS + 2u * i + 1u] = (uint8_t)(w & 0xFFu);
+    }
+
+    put_command_block(&r, CB, FLOPPY_FUNC_READ_DATA, UNIT, 0, DISK, MEM, WC);
+    program_go(&r, CB, CW_INT_ENABLE);
+    rig_run(&r);
+
+    /* Every word landed in ND RAM, big-endian, word for word. */
+    int mism = 0;
+    for (uint32_t i = 0; i < WC; i++)
+        if (r.bus.ram[MEM + i] != wpat(i)) mism++;
+    CHECK_EQ(mism, 0, "READ_DATA words in ND RAM match the floppy image");
+
+    /* Status write-back. */
+    uint16_t st1 = r.bus.ram[CB + 6];
+    CHECK(st1 & (1u << 3), "status1 ready-for-transfer set");
+    CHECK(!(st1 & (1u << 4)), "status1 inclusive-or clear (no error)");
+    CHECK_EQ((st1 >> 9) & 0x3Fu, 0, "status1 error code 0");
+    CHECK_EQ(r.bus.ram[CB + 7] >> 8, UNIT, "status2 reports selected unit");
+    /* Last mem address = start + words. */
+    CHECK_EQ(r.bus.ram[CB + 9], (MEM + WC) & 0xFFFF, "CB+9 last mem addr lo");
+    CHECK_EQ(r.bus.ram[CB + 8], ((MEM + WC) >> 16) & 0xFF, "CB+8 last mem addr hi");
+    /* Words transferred. */
+    CHECK_EQ(r.bus.ram[CB + 11], WC & 0xFFFF, "CB+11 words transferred lo");
+    CHECK_EQ(r.bus.ram[CB + 10], (WC >> 16) & 0xFF, "CB+10 words transferred hi");
+
+    /* Interrupt raised (enabled), IDENT returns 021 and drops it. */
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "interrupt pending on level 11");
+    CHECK(r.bus.irq_last_active, "HAL told to assert the line");
+    CHECK_EQ(r.dev->vt->ident(r.dev, 11), 021, "IDENT returns 021 (octal)");
+    CHECK_EQ(r.dev->interrupt_bits, 0, "interrupt cleared after IDENT");
+
+    /* Hardware status word: dual-density bit 15 always set, ready set. */
+    uint16_t hw = rreg(&r, R_STATUS1);
+    CHECK(hw & (1u << 15), "hardware status bit15 dual-density set");
+    CHECK(hw & (1u << 3),  "hardware status ready set");
+    CHECK_EQ(rreg(&r, R_STATUS2), hw, "+4 returns same hardware status as +2");
+}
+
+static void test_write_data(void)
+{
+    static rig r;
+    const uint32_t CB   = 50;
+    const uint32_t MEM  = 3000;
+    const uint32_t WC   = 500;
+    const uint8_t  UNIT = 0;
+    const uint16_t DISK = 2;            /* format 0 => position 2*512 = 1024      */
+    const uint32_t POS  = 2u * 512u;
+
+    printf("test_write_data\n");
+    rig_init(&r, 0);
+
+    /* Fill ND RAM with the words the controller must push to the image. */
+    for (uint32_t i = 0; i < WC; i++)
+        r.bus.ram[MEM + i] = wpat(1000u + i);
+
+    put_command_block(&r, CB, FLOPPY_FUNC_WRITE_DATA, UNIT, 0, DISK, MEM, WC);
+    program_go(&r, CB, CW_INT_ENABLE);
+    rig_run(&r);
+
+    /* Media holds each word big-endian at POS. */
+    int mism = 0;
+    for (uint32_t i = 0; i < WC; i++)
+    {
+        uint16_t w = wpat(1000u + i);
+        if (r.store.media[UNIT][POS + 2u * i]      != (uint8_t)(w >> 8))  mism++;
+        if (r.store.media[UNIT][POS + 2u * i + 1u] != (uint8_t)(w & 0xFF)) mism++;
+    }
+    CHECK_EQ(mism, 0, "WRITE_DATA reached the floppy image big-endian");
+
+    uint16_t st1 = r.bus.ram[CB + 6];
+    CHECK(st1 & (1u << 3), "status1 ready after write");
+    CHECK_EQ((st1 >> 9) & 0x3Fu, 0, "status1 no error after write");
+    CHECK_EQ(r.bus.ram[CB + 11], WC & 0xFFFF, "CB+11 words written");
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "interrupt raised after write");
+}
+
+static void test_write_protected(void)
+{
+    static rig r;
+    const uint32_t CB = 60, MEM = 4000, WC = 100;
+    const uint8_t UNIT = 0;
+
+    printf("test_write_protected\n");
+    rig_init(&r, 0);
+    r.store.read_only[UNIT] = true;
+
+    for (uint32_t i = 0; i < WC; i++)
+        r.bus.ram[MEM + i] = 0xAAAA;
+    /* Poison media so we can prove nothing was written. */
+    memset(r.store.media[UNIT], 0x5A, 512);
+
+    put_command_block(&r, CB, FLOPPY_FUNC_WRITE_DATA, UNIT, 0, 0, MEM, WC);
+    program_go(&r, CB, CW_INT_ENABLE);
+    rig_run(&r);
+
+    uint16_t st1 = r.bus.ram[CB + 6];
+    CHECK_EQ((st1 >> 9) & 0x3Fu, 14, "error code 14 (oct 16 write-protected)");
+    CHECK(st1 & (1u << 4), "inclusive-or error bit set");
+    CHECK(st1 & (1u << 3), "ready set even on error");
+    /* Media untouched (still poison). */
+    int changed = 0;
+    for (int i = 0; i < 512; i++)
+        if (r.store.media[UNIT][i] != 0x5A) changed++;
+    CHECK_EQ(changed, 0, "no bytes written to a protected disk");
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "interrupt raised on error completion");
+}
+
+static void test_drive_not_attached(void)
+{
+    static rig r;
+    const uint32_t CB = 70, MEM = 5000, WC = 64;
+    const uint8_t UNIT = 1;
+
+    printf("test_drive_not_attached\n");
+    rig_init(&r, 0);
+    r.store.attached[UNIT] = false;    /* pull the diskette / drive */
+
+    put_command_block(&r, CB, FLOPPY_FUNC_READ_DATA, UNIT, 0, 0, MEM, WC);
+    program_go(&r, CB, CW_INT_ENABLE);
+    rig_run(&r);
+
+    uint16_t st1 = r.bus.ram[CB + 6];
+    CHECK_EQ((st1 >> 9) & 0x3Fu, 16, "error code 16 (oct 20 drive not ready)");
+    CHECK(st1 & (1u << 4), "inclusive-or error bit set");
+    CHECK(st1 & (1u << 3), "ready set");
+}
+
+static void test_stub_command_completes(void)
+{
+    static rig r;
+    const uint32_t CB = 80, MEM = 6000, WC = 32;
+
+    printf("test_stub_command_completes\n");
+    rig_init(&r, 0);
+
+    /* A stubbed function (Identify) must still complete: ready + interrupt,
+     * no data movement, no error. */
+    put_command_block(&r, CB, FLOPPY_FUNC_IDENTIFY, 0, 0, 0, MEM, WC);
+    program_go(&r, CB, CW_INT_ENABLE);
+    rig_run(&r);
+
+    uint16_t st1 = r.bus.ram[CB + 6];
+    CHECK(st1 & (1u << 3), "stub command sets ready-for-transfer");
+    CHECK_EQ((st1 >> 9) & 0x3Fu, 0, "stub command no error");
+    CHECK_EQ(r.bus.ram[CB + 11], 0, "stub command transferred 0 words");
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "stub command raises interrupt");
+}
+
+static void test_no_interrupt_when_disabled(void)
+{
+    static rig r;
+    const uint32_t CB = 90, MEM = 6500, WC = 100;
+    const uint8_t UNIT = 0;
+
+    printf("test_no_interrupt_when_disabled\n");
+    rig_init(&r, 0);
+    for (uint32_t i = 0; i < WC; i++)
+    {
+        uint16_t w = wpat(i);
+        r.store.media[UNIT][2u * i]      = (uint8_t)(w >> 8);
+        r.store.media[UNIT][2u * i + 1u] = (uint8_t)(w & 0xFFu);
+    }
+
+    put_command_block(&r, CB, FLOPPY_FUNC_READ_DATA, UNIT, 0, 0, MEM, WC);
+    program_go(&r, CB, 0 /* no interrupt enable */);
+    rig_run(&r);
+
+    /* Data still transferred, but no interrupt asserted. */
+    CHECK_EQ(r.bus.ram[MEM], wpat(0), "data transferred without interrupt enable");
+    CHECK_EQ(r.dev->interrupt_bits, 0, "no interrupt when disabled");
+    CHECK_EQ(r.dev->vt->ident(r.dev, 11), 0, "IDENT does not answer with no pending int");
+    /* Wrong level answers 0 too (after we force a pending interrupt below). */
+    program_go(&r, CB, CW_INT_ENABLE);   /* re-run with interrupt enabled */
+    rig_run(&r);
+    CHECK_EQ(r.dev->vt->ident(r.dev, 12), 0, "IDENT on wrong level returns 0");
+    CHECK_EQ(r.dev->vt->ident(r.dev, 11), 021, "IDENT on level 11 returns 021");
+}
+
+static void test_device_clear(void)
+{
+    static rig r;
+    printf("test_device_clear\n");
+    rig_init(&r, 0);
+
+    /* Device clear presets ready-for-transfer and deselects the drive. With
+     * interrupt disabled it must NOT raise an interrupt. */
+    wreg(&r, R_CONTROL, CW_DEV_CLEAR);
+    CHECK_EQ(r.dev->interrupt_bits, 0, "device clear alone raises no interrupt");
+    uint16_t hw = rreg(&r, R_STATUS1);
+    CHECK(hw & (1u << 3), "device clear sets ready-for-transfer");
+    CHECK_EQ(r.flp.selected_drive, -1, "device clear deselects the drive");
+
+    /* With interrupt enable + device clear, ready is preset => interrupt. */
+    wreg(&r, R_CONTROL, CW_INT_ENABLE | CW_DEV_CLEAR);
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "int-enable + device clear raises interrupt");
+}
+
+int main(void)
+{
+    printf("=== NDDeviceCore: FLOPPY DMA (3112) ===\n");
+
+    test_addressing();
+    test_read_data();
+    test_write_data();
+    test_write_protected();
+    test_drive_not_attached();
+    test_stub_command_completes();
+    test_no_interrupt_when_disabled();
+    test_device_clear();
+
+    printf("%d checks, %d failures\n", g_checks, g_failures);
+    printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");
+
+    return (g_failures == 0) ? 0 : 1;
+}
