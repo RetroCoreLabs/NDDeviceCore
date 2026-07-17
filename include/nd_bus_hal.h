@@ -1,14 +1,25 @@
 /**************************************************************************
-** ND BUS HAL                                                             **
+** ND BUS HAL - the seam                                                  **
 **                                                                        **
 ** What a device core is allowed to call OUT to. Every consumer supplies  **
 ** its own implementation:                                                **
 **                                                                        **
-**   nd-120 sim  -> simDevices/NDCoreShim.cpp   (irq via interruptBits)   **
-**   NDModulE    -> src/hal/rp2350/             (irq via /BINT open-drain)**
-**   unit tests  -> test/fake_hal.c             (records calls)           **
+**   nd-120 sim  -> simDevices/NDCoreShim.cpp   (drives ND120_TOP ports)  **
+**   NDModulE    -> src/hal/{rp2350-card,rig-tang}/  (PIO / pins)         **
+**   unit tests  -> a fake HAL that records calls                         **
 **                                                                        **
-** A core NEVER learns which one it got. That is the whole point.         **
+** A core NEVER learns which one it got. That is the whole point: the     **
+** identical .c compiles into the Verilator sim and the RP2350 firmware.  **
+**                                                                        **
+** THE SEAM IS NON-BLOCKING. This is FORCED, not a style choice. A device **
+** core runs inside a Verilator eval() step on the sim side and inside a  **
+** bare-metal core-1 bus loop on hardware; NEITHER may block. So DMA is a **
+** start/poll state machine, mirroring ND_DMA_MASTER.v's client port      **
+** (dma_req/dma_wr/dma_addr/dma_wdata -> dma_rdata/dma_ack/dma_err/        **
+** dma_busy) exactly - which is also proven behaviour: runSim's           **
+** dma_test_tick() already drives that port this way (pulse req, return,  **
+** poll ack on a later tick). A core that wants a word therefore becomes  **
+** a small state machine, which is what a real ND DMA controller IS.      **
 **                                                                        **
 ** Ronny Hansen                                                           **
 ***************************************************************************/
@@ -27,38 +38,52 @@ extern "C" {
  * Bus services available to a device core.
  *
  * Optional members may be NULL - a core MUST check before calling. TAPE-400
- * is not a DMA device, so it is constructed with dma_read/dma_write NULL.
+ * is not a DMA device, so it is built with all the dma_* members NULL.
  */
 typedef struct nd_bus_hal
 {
     /**
      * Assert or release an interrupt line (level 10..13).
      *
-     * OPTIONAL - may be NULL. When NULL, the consumer is polling
-     * nd_device.interrupt_bits via tick() instead of being pushed to.
-     * The nd-120 shim does exactly that (NDBus.cpp drives BINT10-13 from
-     * DeviceManager::Tick()'s return), so it passes NULL here.
+     * OPTIONAL - may be NULL. When NULL, the consumer polls
+     * nd_device.interrupt_bits via tick() instead of being pushed to. The
+     * nd-120 shim can do exactly that (drive BINT10-13 from the tick()
+     * return), so it may pass NULL here.
      */
     void (*irq_set)(void *ctx, uint16_t level, bool active);
 
+    /* --- DMA master: non-blocking, mirrors ND_DMA_MASTER's client port --- *
+     * Usage per transfer, all from inside tick()/read()/write(), never
+     * blocking:
+     *   1. when !dma_busy(): dma_start(addr, is_write, wdata)   [one word]
+     *   2. on later ticks: poll dma_poll(&rdata, &err) until it returns true
+     *   3. true  => transfer complete; rdata valid on a read, err set on a
+     *               bus error/timeout. Block transfers re-issue per word.
+     * All OPTIONAL - NULL for non-DMA devices.                             */
+
     /**
-     * DMA read of one word from ND memory, as bus master.
-     *
-     * OPTIONAL - NULL for non-DMA devices, and CURRENTLY NULL EVERYWHERE:
-     * the Verilator harness has no DMA at all (the BMEM_n handler in
-     * simDevices/NDBus.cpp is commented out), so FloppyDMA and SMD cannot be
-     * gated through the C seam until that is written. See plan phase 4.
-     *
-     * @return true on success, false on bus error/timeout.
+     * Begin one word transfer. Accepted only when the master is idle.
+     * @param is_write false = memory read (rdata comes back), true = memory write.
+     * @return true if the request was accepted (was idle), false if busy.
      */
-    bool (*dma_read)(void *ctx, uint32_t address, uint16_t *out_value);
-
-    /** DMA write of one word to ND memory, as bus master. OPTIONAL - see above. */
-    bool (*dma_write)(void *ctx, uint32_t address, uint16_t value);
+    bool (*dma_start)(void *ctx, uint32_t address, bool is_write, uint16_t wdata);
 
     /**
-     * Free-running tick counter, for cores that need to measure elapsed time
-     * (seek delays, timeouts). OPTIONAL - may be NULL.
+     * Poll the in-flight transfer. Non-blocking: returns immediately.
+     * @param out_rdata read data, valid only when the return is true and the
+     *                  transfer was a read. May be NULL.
+     * @param out_err   set true on bus error/timeout, valid with a true return.
+     *                  May be NULL.
+     * @return true exactly once, on the tick the transfer completes (ack).
+     */
+    bool (*dma_poll)(void *ctx, uint16_t *out_rdata, bool *out_err);
+
+    /** True while a transfer is in flight (between dma_start and its ack). */
+    bool (*dma_busy)(void *ctx);
+
+    /**
+     * Free-running tick counter, for cores that measure elapsed time (seek
+     * delays, timeouts). OPTIONAL - may be NULL.
      *
      * Units are consumer-defined and NOT wall-clock: CPU ticks in the sim,
      * whatever core 1 counts on hardware. Cores must only ever compare

@@ -83,11 +83,14 @@ static void fake_irq_set(void *ctx, uint16_t level, bool active)
     h->last_active = active;
 }
 
+/* TAPE-400 has no DMA, so every dma_* member is NULL. Designated initialisers
+ * so this cannot silently break if the struct gains members. */
 static const nd_bus_hal FAKE_HAL = {
-    fake_irq_set,
-    NULL,   /* dma_read  - TAPE-400 is not a DMA device */
-    NULL,   /* dma_write */
-    NULL    /* ticks     */
+    .irq_set   = fake_irq_set,
+    .dma_start = NULL,
+    .dma_poll  = NULL,
+    .dma_busy  = NULL,
+    .ticks     = NULL
 };
 
 /* --- Fixture ------------------------------------------------------------ */
