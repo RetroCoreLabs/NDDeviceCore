@@ -22,6 +22,7 @@ add_library(nddevicecore STATIC
     src/nd_floppy_dma.c
     src/nd_smd.c
     src/nd_terminal.c
+    src/nd_lineprinter.c
 )
 
 target_include_directories(nddevicecore PUBLIC
@@ -75,8 +76,12 @@ if(NDDEVICECORE_BUILD_TESTS)
     target_link_libraries(test_terminal PRIVATE nddevicecore)
     add_test(NAME terminal COMMAND test_terminal)
 
+    add_executable(test_lineprinter test/test_lineprinter.c)
+    target_link_libraries(test_lineprinter PRIVATE nddevicecore)
+    add_test(NAME lineprinter COMMAND test_lineprinter)
+
     # A test that can pass silently can fail silently (nd-120 convention).
-    set_tests_properties(tape400 demo_dma dma storage char floppy smd terminal PROPERTIES
+    set_tests_properties(tape400 demo_dma dma storage char floppy smd terminal lineprinter PROPERTIES
         PASS_REGULAR_EXPRESSION "TB_RESULT: PASS"
         FAIL_REGULAR_EXPRESSION "TB_RESULT: FAIL"
     )
