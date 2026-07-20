@@ -12,3 +12,6 @@ obj_dir/
 .vscode/
 .idea/
 *.swp
+
+# local test build dir
+build-t/

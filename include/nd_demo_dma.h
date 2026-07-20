@@ -27,14 +27,25 @@
 **   bit 3  error (last transfer hit a bus error)                        **
 **                                                                       **
 ** GO sequence (how the CPU drives it):                                  **
-**   1. write +0 = addr low, +1 = addr high    (24-bit memory address)   **
-**   2. write +2 = word count, with bit 15 = GO, to start                **
+**   1. write +1 = addr low, +5 = addr high    (24-bit memory address)   **
+**   2. write +7 = word count, with bit 15 = GO, to start                **
 **   3. the device DMA-transfers <count> words starting at <addr>:       **
 **        READ  mode: reads memory, accumulates a checksum (verify RAM)   **
 **        WRITE mode: writes a known pattern (052525 ^ addr) to memory    **
 **   4. on the last word it raises its interrupt (if enabled)            **
 **   5. IDENT returns the ident code and drops the interrupt             **
-**   6. CPU reads +2 (checksum), +3 (count), +1 (error) to check         **
+**   6. CPU reads +2 (checksum), +4 (count), +6 (error) to check         **
+**                                                                       **
+** REGISTER MAP - reads on EVEN offsets, writes on ODD, because ADDRESS  **
+** PARITY IS THE BUS'S DIRECTION BIT (even = read, odd = write). A       **
+** read/write pair can never share an offset. Corrected 20-JUL-2026: the **
+** original map had "write addr low" at +0 and "write count+GO" at +2,   **
+** both even, so a real ND-100 could never start this device at all.     **
+**                                                                       **
+**   R +0 status     W +1 addr low                                       **
+**   R +2 checksum   W +3 control                                        **
+**   R +4 xfered     W +5 addr high                                      **
+**   R +6 error      W +7 count + GO                                     **
 **                                                                       **
 ** Ident code 077 (octal), interrupt level 11, IOX base 0500 (octal) -   **
 ** an unused corner of the IOX map, chosen not to collide with TAPE-400  **

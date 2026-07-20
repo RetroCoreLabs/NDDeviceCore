@@ -13,13 +13,35 @@
 
 #include "nd_demo_dma.h"
 
-/* IOX register offsets from the base address. */
+/* IOX register offsets from the base address.
+ *
+ * ADDRESS PARITY IS THE BUS'S DIRECTION BIT - this is not a style choice.
+ * On the ND-100 bus an IOX to an EVEN address is a READ and an ODD address is
+ * a WRITE. So a register can only ever be one or the other, and read/write
+ * pairs must live at DIFFERENT offsets. Every real device obeys this; compare
+ * nd_floppy_dma.c (R +0/+2/+4, W +3/+5/+7) and TAPE-400 (R 400/402,
+ * W 401/403).
+ *
+ * FIXED 20-JUL-2026. The original map put "W: addr low" at offset 0 and
+ * "W: count + GO" at offset 2 - both EVEN, i.e. addresses a real CPU can only
+ * ever READ. A real ND-100 could therefore never load the address nor set the
+ * GO bit, making this core impossible to start from an actual IOX sequence.
+ * It went unnoticed because the virtual bus harness injects a decoded
+ * "iox write <addr>" directly and never consults parity; no gate had ever
+ * driven this core from the CPU. */
 enum
 {
-    REG_ADDR_LO_STATUS = 0, /* W: addr low 16   R: status       */
-    REG_ADDR_HI_ERR    = 1, /* W: addr high 8   R: last error   */
-    REG_COUNT_GO_SUM   = 2, /* W: count + GO    R: checksum      */
-    REG_CONTROL_XFERED = 3  /* W: control       R: words done    */
+    /* READ - even offsets */
+    REG_R_STATUS   = 0, /* R: status bits                       */
+    REG_R_CHECKSUM = 2, /* R: running checksum (low 16)         */
+    REG_R_XFERED   = 4, /* R: words transferred so far          */
+    REG_R_ERROR    = 6, /* R: last error                        */
+
+    /* WRITE - odd offsets */
+    REG_W_ADDR_LO  = 1, /* W: memory address bits 15..0         */
+    REG_W_CONTROL  = 3, /* W: control word                      */
+    REG_W_ADDR_HI  = 5, /* W: memory address bits 23..16        */
+    REG_W_COUNT_GO = 7  /* W: word count, bit 15 = GO           */
 };
 
 /* Control word bits (write +3). */
@@ -147,7 +169,7 @@ static uint16_t demo_read(nd_device *dev, uint32_t address)
 
     switch (nd_device_register(dev, address))
     {
-    case REG_ADDR_LO_STATUS:
+    case REG_R_STATUS:
     {
         uint16_t s = 0;
         if (d->int_enabled) s |= (uint16_t)(1u << ST_INT_ENABLED);
@@ -157,14 +179,14 @@ static uint16_t demo_read(nd_device *dev, uint32_t address)
         return s;
     }
 
-    case REG_ADDR_HI_ERR:
+    case REG_R_ERROR:
         return d->error ? 1u : 0u;
 
-    case REG_COUNT_GO_SUM:
+    case REG_R_CHECKSUM:
         /* Report the low 16 bits of the checksum. */
         return (uint16_t)(d->checksum & 0xFFFFu);
 
-    case REG_CONTROL_XFERED:
+    case REG_R_XFERED:
         return d->index;
 
     default:
@@ -178,17 +200,17 @@ static void demo_write(nd_device *dev, uint32_t address, uint16_t value)
 
     switch (nd_device_register(dev, address))
     {
-    case REG_ADDR_LO_STATUS:
+    case REG_W_ADDR_LO:
         /* Address low 16 bits. */
         d->addr = (d->addr & 0x00FF0000u) | value;
         break;
 
-    case REG_ADDR_HI_ERR:
+    case REG_W_ADDR_HI:
         /* Address high 8 bits (bits 16..23). */
         d->addr = (d->addr & 0x0000FFFFu) | (((uint32_t)(value & 0x00FFu)) << 16);
         break;
 
-    case REG_COUNT_GO_SUM:
+    case REG_W_COUNT_GO:
         /* Count + optional GO. Starting a transfer clears the previous
          * result and kicks the state machine; tick() does the work. */
         d->count = (uint16_t)(value & 0x7FFFu);
@@ -204,7 +226,7 @@ static void demo_write(nd_device *dev, uint32_t address, uint16_t value)
         }
         break;
 
-    case REG_CONTROL_XFERED:
+    case REG_W_CONTROL:
         d->int_enabled = bit_set(value, CTL_INT_ENABLE);
         d->dir = bit_set(value, CTL_DIRECTION) ? NDDEMO_DIR_WRITE : NDDEMO_DIR_READ;
 
@@ -259,7 +281,11 @@ bool nd_demo_dma_init(nd_demo_dma *d, const nd_bus_hal *hal, void *ctx)
     d->base.ident_code    = 077;    /* octal */
     d->base.int_level     = 11;
     d->base.start_address = 0500;   /* octal */
-    d->base.end_address   = 0503;   /* octal - four registers */
+    /* EIGHT addresses, not four: read/write pairs must sit at different
+     * offsets because address parity IS the direction bit (see the register
+     * enum). Widened 20-JUL-2026 together with the map fix - with 0500-0503
+     * the write registers at +5 and +7 would not even be decoded. */
+    d->base.end_address   = 0507;   /* octal - eight registers */
 
     demo_reset(&d->base);
     return true;

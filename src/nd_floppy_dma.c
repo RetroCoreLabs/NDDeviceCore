@@ -203,6 +203,12 @@ static void start_read_chunk(nd_floppy_dma *f)
     f->sreq.requester   = f;
     f->sreq.on_complete = floppy_storage_complete;
 
+    /* The actual media/FAT read: position + bytes. This is the line that tells
+     * you the core really reached storage (and how far) - a boot that never
+     * emits STORAGE-submit is stuck BEFORE the read. */
+    FTRACE(f, ND_TRACE_STORAGE_SUBMIT, (uint32_t)f->position, n * 2u,
+           (uint32_t)ND_STORAGE_READ_BLOCK);
+
     f->phase = FLOPPY_PHASE_STORAGE_READ;
     nd_storage_submit(f->store, &f->sreq);
 }
@@ -254,6 +260,17 @@ static void parse_command_block(nd_floppy_dma *f)
     if (!is_word_count)
         f->words_left = word_count * (bps >> 1);
     f->words_done = 0;
+
+    /* Trace the DECODED command so a gate/log can see EXACTLY what the CPU
+     * asked for. Until now only FLP-GO (the command-block address) was logged,
+     * so the whole command/data path - which function, which sector, how many
+     * words, whether it ever reached storage - was invisible.
+     *   FLP-COMMAND: a=raw command word (func 0-5, drive 6-7, format 8-9),
+     *                b=disk address (LBA / sector), c=words to move.
+     *   FLP-PHASE  : a=target ND memory word address, b=media byte position
+     *                (LBA*bps), c=bytes/sector. */
+    FTRACE(f, ND_TRACE_FLP_COMMAND, command_word, disk_address, f->words_left);
+    FTRACE(f, ND_TRACE_FLP_PHASE, f->mem_addr, (uint32_t)f->position, bps);
 
     f->status2 = (uint32_t)((uint32_t)f->unit << 8); /* selected unit bits 8-9 */
 
@@ -423,6 +440,11 @@ static void floppy_dma_complete(void *requester, nd_dma_request *req)
 static void floppy_storage_complete(void *requester, nd_storage_request *req)
 {
     nd_floppy_dma *f = (nd_floppy_dma *)requester;
+
+    /* Result of the media/FAT access: how many bytes actually came back, and
+     * whether it errored. Pairs with the STORAGE-submit above. */
+    FTRACE(f, ND_TRACE_STORAGE_DONE, (uint32_t)req->position,
+           (uint32_t)req->result, (uint32_t)req->error);
 
     switch (f->phase)
     {

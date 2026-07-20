@@ -166,6 +166,36 @@ static void test_init_and_addressing(void)
     CHECK_EQ(dev->ident_code,    077,  "ident code");
     CHECK_EQ(dev->int_level,     11,   "interrupt level");
     CHECK(nd_device_claims(dev, 0502), "claims 502");
+    CHECK_EQ(dev->end_address,   0507, "claims the full 8-register window");
+    CHECK(nd_device_claims(dev, 0507), "claims 507 (count+GO lives here)");
+
+    /* REGRESSION GUARD - address parity IS the bus direction bit.
+     *
+     * The original map put "write addr low" at +0 and "write count+GO" at +2,
+     * both EVEN, i.e. addresses a real ND-100 issues as READ cycles - so the
+     * device could never be given an address or started at all from real IOX.
+     * The virtual harness injects decoded writes and never consults parity,
+     * which is why no existing test caught it.
+     *
+     * These checks pin the invariant itself, not just today's numbers: every
+     * register that CHANGES STATE must sit at an ODD offset. */
+    {
+        uint32_t off;
+        for (off = 0; off <= 6; off += 2)
+        {
+            /* Writing an EVEN offset must be inert: even addresses are reads
+             * on the real bus, so a write there can only be a decode bug. */
+            uint32_t before_addr  = d.addr;
+            uint16_t before_count = d.count;
+            bool     before_busy  = d.busy;
+
+            dev->vt->write(dev, 0500 + off, 0xFFFF);
+
+            CHECK(d.addr  == before_addr,  "write to even offset does not change addr");
+            CHECK(d.count == before_count, "write to even offset does not change count");
+            CHECK(d.busy  == before_busy,  "write to even offset does not start a transfer");
+        }
+    }
 
     /* A hal missing the DMA members must be rejected - this IS the DMA demo. */
     nd_bus_hal no_dma = FAKE_HAL;
@@ -186,9 +216,9 @@ static void test_dma_write(void)
 
     /* Program: control = write + int enable, address, then count+GO. */
     dev->vt->write(dev, 0503, CTL_DIR_WRITE | CTL_INT_ENABLE);
-    dev->vt->write(dev, 0500, (uint16_t)(ADDR & 0xFFFF));
-    dev->vt->write(dev, 0501, (uint16_t)(ADDR >> 16));
-    dev->vt->write(dev, 0502, COUNT | GO);
+    dev->vt->write(dev, 0501, (uint16_t)(ADDR & 0xFFFF));
+    dev->vt->write(dev, 0505, (uint16_t)(ADDR >> 16));
+    dev->vt->write(dev, 0507, COUNT | GO);
 
     CHECK(d.busy, "busy after GO");
     CHECK_EQ(dev->vt->read(dev, 0500) & 0x02, 0x02, "status shows busy");
@@ -198,7 +228,7 @@ static void test_dma_write(void)
     CHECK(!d.busy, "idle after transfer");
     CHECK(d.done, "done flag set");
     CHECK(!d.error, "no error");
-    CHECK_EQ(dev->vt->read(dev, 0503), COUNT, "words transferred == count");
+    CHECK_EQ(dev->vt->read(dev, 0504), COUNT, "words transferred == count");
 
     /* Verify the device actually wrote the predictable pattern into RAM. */
     int mismatches = 0;
@@ -214,7 +244,7 @@ static void test_dma_write(void)
     /* IDENT answers and drops the line; checksum/count still readable. */
     CHECK_EQ(dev->vt->ident(dev, 11), 077, "IDENT returns ident code");
     CHECK_EQ(dev->interrupt_bits, 0, "interrupt cleared after IDENT");
-    CHECK_EQ(dev->vt->read(dev, 0503), COUNT, "count still readable after IDENT");
+    CHECK_EQ(dev->vt->read(dev, 0504), COUNT, "count still readable after IDENT");
 }
 
 static void test_dma_read_checksum(void)
@@ -243,9 +273,9 @@ static void test_dma_read_checksum(void)
     dev = nd_demo_dma_device(&d);
 
     dev->vt->write(dev, 0503, CTL_INT_ENABLE);              /* read mode */
-    dev->vt->write(dev, 0500, (uint16_t)(ADDR & 0xFFFF));
-    dev->vt->write(dev, 0501, 0);
-    dev->vt->write(dev, 0502, COUNT | GO);
+    dev->vt->write(dev, 0501, (uint16_t)(ADDR & 0xFFFF));
+    dev->vt->write(dev, 0505, 0);
+    dev->vt->write(dev, 0507, COUNT | GO);
 
     run_until_idle(dev, &d, 1000);
 
@@ -267,15 +297,15 @@ static void test_dma_error(void)
     dev = nd_demo_dma_device(&d);
 
     dev->vt->write(dev, 0503, CTL_INT_ENABLE);
-    dev->vt->write(dev, 0500, 0);
     dev->vt->write(dev, 0501, 0);
-    dev->vt->write(dev, 0502, 5 | GO);
+    dev->vt->write(dev, 0505, 0);
+    dev->vt->write(dev, 0507, 5 | GO);
 
     run_until_idle(dev, &d, 1000);
 
     CHECK(!d.busy, "stopped after error");
     CHECK(d.error, "error flag set");
-    CHECK_EQ(dev->vt->read(dev, 0501), 1, "error register reads 1");
+    CHECK_EQ(dev->vt->read(dev, 0506), 1, "error register reads 1");
     CHECK_EQ(dev->vt->read(dev, 0500) & 0x08, 0x08, "status error bit set");
     /* An interrupt still fires on completion (error is a completion). */
     CHECK_EQ(dev->interrupt_bits, (1u << 11), "interrupt raised on error completion");
@@ -292,9 +322,9 @@ static void test_no_interrupt_when_disabled(void)
 
     /* Control = 0: interrupt disabled, read mode. */
     dev->vt->write(dev, 0503, 0);
-    dev->vt->write(dev, 0500, 0);
     dev->vt->write(dev, 0501, 0);
-    dev->vt->write(dev, 0502, 4 | GO);
+    dev->vt->write(dev, 0505, 0);
+    dev->vt->write(dev, 0507, 4 | GO);
     run_until_idle(dev, &d, 1000);
 
     CHECK(d.done, "done");
@@ -312,8 +342,8 @@ static void test_device_clear(void)
     dev = nd_demo_dma_device(&d);
 
     dev->vt->write(dev, 0503, CTL_INT_ENABLE);
-    dev->vt->write(dev, 0500, 0);
-    dev->vt->write(dev, 0502, 4 | GO);
+    dev->vt->write(dev, 0501, 0);
+    dev->vt->write(dev, 0507, 4 | GO);
     run_until_idle(dev, &d, 1000);
     CHECK_EQ(dev->interrupt_bits, (1u << 11), "interrupt pending before clear");
 
