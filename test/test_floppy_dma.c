@@ -602,6 +602,185 @@ static void test_device_clear(void)
     CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "int-enable + device clear raises interrupt");
 }
 
+/* ======================================================================= **
+** AUTOLOAD (`1560&`) - the PIO byte server                                **
+**                                                                        **
+** These tests drive the EXACT sequence the ND-120 microcode executes, as  **
+** read from nd-120/Code/Microcode/nd-120-delilah-K.uc. See                **
+** docs/floppy-autoload-microcode-contract.md.                             **
+**                                                                        **
+**   per stream word:  write +3 = 004005 (DVACT)                          **
+**                     poll  +2 until bit 3 (RFT, mask 010) is SET (INCH)  **
+**                     read  +0, mask with STS                            **
+**                                                                        **
+** No DMA, no command block, no pointer registers are involved at all.     **
+** ======================================================================= */
+
+/* The activate word the microcode really writes (DVACT :6291). NOT "bit 2
+ * alone" - bits 0, 2 and 11 are all set. Our decode must tolerate that. */
+#define CW_DVACT      0004005
+
+/* Status bit the microcode polls (INCH :6262) - bit 3, NOT bit 2. */
+#define ST_RFT_MASK   0010
+
+/* One microcode iteration: activate, poll to ready, read the word.
+ * @param sts  the mask the microcode applies (0177 in the leader, 0377 after
+ *             '!') - passing it through proves only the LOW byte matters.
+ * @return the masked stream byte, or -1 if RFT never set (= the CPU would
+ *         have HUNG here: there is no timeout in the microcode). */
+static int boot_get_byte(rig *r, uint16_t sts)
+{
+    int guard = 0;
+
+    wreg(r, R_CONTROL, CW_DVACT);
+
+    while ((rreg(r, R_STATUS1) & ST_RFT_MASK) == 0 && guard < 100000)
+    {
+        /* The CPU is spinning on +2; meanwhile the card's media access runs. */
+        r->dev->vt->tick(r->dev);
+        nd_dma_engine_tick(&r->eng);
+        nd_storage_queue_tick(&r->queue);
+        guard++;
+    }
+
+    if ((rreg(r, R_STATUS1) & ST_RFT_MASK) == 0)
+        return -1;                       /* would hang the real machine */
+
+    return (int)(rreg(r, R_READDATA) & sts);
+}
+
+/* Lay a BPUN stream into the media the way a real diskette holds it: ONE
+ * stream byte per 16-bit BIG-ENDIAN word, high byte 0. (Byte-verified on both
+ * of Ronny's real diskettes.) */
+static void put_boot_stream(rig *r, uint8_t unit, const uint8_t *stream, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++)
+    {
+        r->store.media[unit][2u * i]      = 0x00u;              /* high byte */
+        r->store.media[unit][2u * i + 1u] = stream[i];           /* low byte  */
+    }
+}
+
+static void test_autoload_byte_server(void)
+{
+    static rig r;
+    /* The real leader from Ronny's diskettes, then a tiny binary body:
+     * load address 0, word count 2, two data words, checksum, action byte 0. */
+    static const uint8_t STREAM[] = {
+        '0', '/', '2', '\r', '\n', '2', '!',   /* leader: "0/2\r\n2!"        */
+        0x00, 0x00,                            /* load address 0 (BE)        */
+        0x00, 0x02,                            /* word count 2               */
+        0x12, 0x34, 0x56, 0x78,                /* two data words             */
+        0x68, 0xAC,                            /* checksum (16-bit ADD)      */
+        0x00                                   /* action byte 0 => autostart */
+    };
+    const uint32_t N = (uint32_t)sizeof(STREAM);
+
+    printf("test_autoload_byte_server\n");
+    rig_init(&r, 0);
+    put_boot_stream(&r, 0, STREAM, N);
+
+    /* Every byte comes back, in order, through the real microcode handshake. */
+    for (uint32_t i = 0; i < N; i++)
+    {
+        /* 7-bit mask in the leader, 8-bit after '!' - exactly like STS. */
+        uint16_t sts = (i < 7u) ? 0177u : 0377u;
+        int b = boot_get_byte(&r, sts);
+        CHECK(b >= 0, "autoload: RFT set (CPU would hang otherwise)");
+        CHECK_EQ((unsigned)b, STREAM[i], "autoload: stream byte in order");
+    }
+
+    /* The card served the stream without ever being given a command block or
+     * a pointer register - the whole point of the PIO path. */
+    CHECK_EQ(r.flp.cb_addr, 0, "autoload uses no command block");
+    CHECK(r.flp.boot_active, "still in boot mode after the stream");
+}
+
+static void test_autoload_no_ready_before_activate(void)
+{
+    static rig r;
+    static const uint8_t STREAM[] = { 'A', 'B' };
+
+    printf("test_autoload_no_ready_before_activate\n");
+    rig_init(&r, 0);
+    put_boot_stream(&r, 0, STREAM, 2);
+
+    /* Master clear leaves RFT clear: an un-activated card must not claim to
+     * have data, or the microcode would read garbage as the first byte. */
+    CHECK_EQ(rreg(&r, R_STATUS1) & ST_RFT_MASK, 0, "not ready before activate");
+
+    CHECK_EQ(boot_get_byte(&r, 0377), 'A', "first byte after first activate");
+
+    /* Reading +0 must DROP ready: one activate serves exactly one word. If it
+     * stayed set the microcode would re-read the same byte forever. */
+    CHECK_EQ(rreg(&r, R_STATUS1) & ST_RFT_MASK, 0, "read clears ready");
+
+    CHECK_EQ(boot_get_byte(&r, 0377), 'B', "second byte after second activate");
+}
+
+static void test_autoload_spans_chunks(void)
+{
+    static rig r;
+    static uint8_t stream[FLOPPY_BOOT_CHUNK_WORDS + 8u];
+    uint32_t i;
+
+    printf("test_autoload_spans_chunks\n");
+    rig_init(&r, 0);
+
+    /* A stream longer than one 512-word chunk, so the refill path runs and the
+     * boundary is crossed with no lost or duplicated byte. */
+    for (i = 0; i < sizeof(stream); i++)
+        stream[i] = (uint8_t)(i * 3u + 1u);
+    put_boot_stream(&r, 0, stream, (uint32_t)sizeof(stream));
+
+    for (i = 0; i < sizeof(stream); i++)
+    {
+        int b = boot_get_byte(&r, 0377);
+        if (b != (int)stream[i])
+        {
+            CHECK_EQ((unsigned)b, stream[i], "autoload: byte across chunk refill");
+            break;      /* one failure message is enough */
+        }
+    }
+    CHECK_EQ(i, sizeof(stream), "autoload: whole multi-chunk stream served");
+}
+
+static void test_autoload_no_media(void)
+{
+    static rig r;
+    printf("test_autoload_no_media\n");
+    rig_init(&r, 0);
+    r.store.attached[0] = false;
+
+    /* No diskette: the ONE failure the card can detect up front. It must still
+     * release the poll (set RFT) - a card that stays not-ready hangs the CPU
+     * with no message at all. */
+    wreg(&r, R_CONTROL, CW_DVACT);
+    CHECK(rreg(&r, R_STATUS1) & ST_RFT_MASK, "no-media autoload still sets ready");
+    CHECK(!r.flp.boot_active, "no-media autoload leaves boot mode");
+    CHECK_EQ(r.flp.error_code, FLOPPY_ERR_NO_BOOTSTRAP, "no-media => error 50 oct");
+    CHECK(rreg(&r, R_STATUS1) & (1u << 7), "no-media sets hard error");
+}
+
+static void test_autoload_device_clear_exits(void)
+{
+    static rig r;
+    static const uint8_t STREAM[] = { 'X', 'Y' };
+
+    printf("test_autoload_device_clear_exits\n");
+    rig_init(&r, 0);
+    put_boot_stream(&r, 0, STREAM, 2);
+
+    CHECK_EQ(boot_get_byte(&r, 0377), 'X', "byte served before device clear");
+    CHECK(r.flp.boot_active, "in boot mode");
+
+    /* Device clear ends the boot mode (how a driver takes the card over after
+     * the bootstrap has run). +0 goes back to its ordinary reading. */
+    wreg(&r, R_CONTROL, CW_DEV_CLEAR);
+    CHECK(!r.flp.boot_active, "device clear exits boot mode");
+    CHECK_EQ(rreg(&r, R_READDATA), 0x1u, "read data reverts to the normal value");
+}
+
 int main(void)
 {
     printf("=== NDDeviceCore: FLOPPY DMA (3112) ===\n");
@@ -614,6 +793,13 @@ int main(void)
     test_stub_command_completes();
     test_no_interrupt_when_disabled();
     test_device_clear();
+
+    /* Autoload (`1560&`) - the PIO byte server, against the microcode. */
+    test_autoload_byte_server();
+    test_autoload_no_ready_before_activate();
+    test_autoload_spans_chunks();
+    test_autoload_no_media();
+    test_autoload_device_clear_exits();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");

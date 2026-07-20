@@ -181,6 +181,8 @@ static uint32_t chunk_words(const nd_floppy_dma *f)
 static void floppy_dma_complete(void *requester, nd_dma_request *req);
 static void floppy_storage_complete(void *requester, nd_storage_request *req);
 static void begin_writeback(nd_floppy_dma *f);
+static void boot_fail(nd_floppy_dma *f);
+static void boot_present_word(nd_floppy_dma *f);
 
 /* Submit a STORAGE_READ of the next block (READ_DATA: floppy -> block_buf). */
 static void start_read_chunk(nd_floppy_dma *f)
@@ -443,6 +445,32 @@ static void floppy_storage_complete(void *requester, nd_storage_request *req)
         }
         break;
 
+    case FLOPPY_PHASE_BOOT_READ:
+        /* Autoload refill landed. A short read is not fatal in itself - the
+         * boot stream is normally far shorter than the media - so we serve
+         * whatever words did arrive and only fail once nothing at all comes. */
+        {
+            uint32_t got = 0;
+
+            if (!req->error && req->result > 0)
+                got = (uint32_t)req->result / 2u;
+
+            if (got == 0u)
+            {
+                boot_fail(f);      /* end of media / unreadable */
+                break;
+            }
+
+            pack_bytes_to_words(f, got);   /* media is big-endian per word */
+            f->boot_words = got;
+            f->boot_ptr   = 0;
+            f->boot_pos  += (uint64_t)got * 2u;
+            f->phase      = FLOPPY_PHASE_IDLE;
+
+            boot_present_word(f);
+        }
+        break;
+
     case FLOPPY_PHASE_STORAGE_WRITE:
         if (req->error)
         {
@@ -472,20 +500,156 @@ static void floppy_storage_complete(void *requester, nd_storage_request *req)
     }
 }
 
-/* --- autoload (stub) --------------------------------------------------- */
+/* --- autoload: the `1560&` PIO byte server ------------------------------ *
+ *
+ * AUTHORITY: the ND-120 CPU MICROCODE, which is autoload's only client.
+ * Full contract + line references: docs/floppy-autoload-microcode-contract.md.
+ * Neither of our usual oracles can be used here - the C# RetroCore oracle AND
+ * nd100x's deviceFloppyDMA.c BOTH stub ExecuteAutoload() (unconditional error
+ * 50 oct), and ND_FLOPPY_DMA.v is under investigation because it rejects a
+ * real bootable diskette. So this is written against the consumer instead.
+ *
+ * What the microcode does per stream word (ETLO1 path, load code bit 13 = 0):
+ *   1. write +3 = 004005 octal   (DVACT) - activate
+ *   2. read  +2, poll until bit 3 (RFT, mask 010) is SET   (INCH)
+ *   3. read  +0 - the data; the microcode masks it itself with STS
+ *      (0177 = 7-bit during the leader, 0377 = 8-bit after '!'), so only the
+ *      LOW byte is ever significant. That is exactly why a real diskette
+ *      stores one stream byte per 16-bit word.
+ *   4. repeat.
+ * NO DMA, no command block, no pointer registers, no seek, no track/sector
+ * select: the controller is a dumb sequential word server and never parses the
+ * BPUN - the microcode does, and jumps to the leader's address itself.
+ *
+ * >> THERE IS NO TIMEOUT AND NO ERROR PATH IN THE MICROCODE. <<
+ * If RFT never sets, the CPU hangs forever with no message. So every activate
+ * must eventually set RFT, including at end of media (see boot_fail).
+ *
+ * `21560&` (load code bit 13 = 1) is the SEPARATE mass-storage DMA loader and
+ * is NOT implemented here.                                                   */
 
-/* Control-word autoload (boot from floppy). We do NOT parse a BPUN bootstrap
- * and do NOT DMA the on-card LOAD-ERROR image (TODO); we replicate the
- * oracle's FAILURE end state: error 50 oct (no bootstrap), hard error, ready
- * for transfer, and an interrupt if enabled. */
-static void execute_autoload(nd_floppy_dma *f)
+/* End autoload with the classic failure end state: error 50 oct (no
+ * bootstrap), hard error, RFT set so the polling microcode is released rather
+ * than hanging. This is also the pre-existing stub behaviour, now reached only
+ * when the media genuinely cannot serve the stream.
+ *
+ * UNVERIFIED: no reference documents what the real controller does when the
+ * stream runs off the end of the media. Releasing the poll with an error is
+ * OUR choice, made because the alternative (never setting RFT) wedges the CPU
+ * silently. In a healthy boot this is unreachable - the microcode has already
+ * seen the checksum and jumped long before the media ends. */
+static void boot_fail(nd_floppy_dma *f)
 {
-    f->error_code   = FLOPPY_ERR_NO_BOOTSTRAP; /* oct 50 */
-    f->hard_error   = true;
-    f->selected_drive = -1;
-    f->device_active     = false;
+    f->boot_active        = false;
+    f->boot_ptr           = 0;
+    f->boot_words         = 0;
+    f->phase              = FLOPPY_PHASE_IDLE;
+    f->error_code         = FLOPPY_ERR_NO_BOOTSTRAP; /* oct 50 */
+    f->hard_error         = true;
+    f->selected_drive     = -1;
+    f->device_active      = false;
     f->ready_for_transfer = true;
     update_interrupt(f);
+}
+
+/* Present block_buf[boot_ptr] as the next word and release the CPU's poll. */
+static void boot_present_word(nd_floppy_dma *f)
+{
+    f->boot_data          = f->block_buf[f->boot_ptr++];
+    f->device_active      = false;
+    f->ready_for_transfer = true;   /* status bit 3 - what INCH polls for */
+    update_interrupt(f);
+}
+
+/* Refill block_buf with the next chunk of the boot stream. */
+static void boot_start_read(nd_floppy_dma *f)
+{
+    f->sreq.op          = ND_STORAGE_READ_BLOCK;
+    f->sreq.unit        = f->unit;
+    f->sreq.position    = f->boot_pos;
+    f->sreq.buffer      = (uint8_t *)f->block_buf;
+    f->sreq.byte_count  = FLOPPY_BOOT_CHUNK_WORDS * 2u;
+    f->sreq.requester   = f;
+    f->sreq.on_complete = floppy_storage_complete;
+
+    /* Busy and NOT ready: the microcode simply keeps polling +2 until the
+     * chunk lands. Reaching the media is allowed to take as long as it takes. */
+    f->device_active      = true;
+    f->ready_for_transfer = false;
+    update_interrupt(f);
+
+    f->phase = FLOPPY_PHASE_BOOT_READ;
+    nd_storage_submit(f->store, &f->sreq);
+}
+
+/* Control-word bit 2 (activate autoload). Called once per stream word. */
+static void execute_autoload(nd_floppy_dma *f)
+{
+    /* A refill is already in flight - the CPU is just polling. Do nothing;
+     * the storage completion will set RFT. */
+    if (f->phase == FLOPPY_PHASE_BOOT_READ)
+        return;
+
+    if (!f->boot_active)
+    {
+        /* First activate: enter boot mode at logical sector 0 of drive 0.
+         * Autoload always boots unit 0 - there is no unit field anywhere in
+         * the sequence for the CPU to have selected one with. */
+        bool attached = false;
+
+        f->boot_active    = true;
+        f->boot_ptr       = 0;
+        f->boot_words     = 0;
+        f->boot_pos       = 0;
+        f->unit           = 0;
+        f->selected_drive = 0;
+
+        /* Fresh start: clear any error left by an earlier command, so a boot
+         * that works does not report a stale code in the status word. */
+        f->error_code          = FLOPPY_ERR_OK;
+        f->hard_error          = false;
+        f->deleted_record      = false;
+        f->retry_on_controller = false;
+
+        /* No diskette in the drive is the one failure we CAN detect up front. */
+        if (f->store != NULL && f->store->dev != NULL &&
+            f->store->dev->info != NULL)
+        {
+            if (!f->store->dev->info(f->store->dev->ctx, f->unit,
+                                     NULL, NULL, &attached))
+                attached = false;
+        }
+        else
+        {
+            attached = true;   /* no info() available - assume media present */
+        }
+
+        if (!attached)
+        {
+            boot_fail(f);
+            return;
+        }
+    }
+
+    if (f->boot_ptr < f->boot_words)
+        boot_present_word(f);      /* still inside the buffered chunk */
+    else
+        boot_start_read(f);        /* need the next chunk from the media */
+}
+
+/* Leave boot mode (device clear, or an ordinary command taking over). */
+static void boot_exit(nd_floppy_dma *f)
+{
+    if (!f->boot_active)
+        return;
+
+    f->boot_active = false;
+    f->boot_ptr    = 0;
+    f->boot_words  = 0;
+
+    /* Only drop the phase if it is OURS - never cancel a real command. */
+    if (f->phase == FLOPPY_PHASE_BOOT_READ)
+        f->phase = FLOPPY_PHASE_IDLE;
 }
 
 /* GO: latch the command-block pointer and start the FETCH_CB DMA read. */
@@ -549,6 +713,14 @@ static void floppy_reset(nd_device *dev)
     f->words_done = 0;
     f->status2    = 0;
 
+    /* Autoload byte server (see execute_autoload) is fully off after a master
+     * clear - the CPU re-enters it with a control-word bit 2. */
+    f->boot_active = false;
+    f->boot_data   = 0;
+    f->boot_ptr    = 0;
+    f->boot_words  = 0;
+    f->boot_pos    = 0;
+
     nd_device_clear_interrupt(dev, dev->int_level);
 }
 
@@ -567,6 +739,20 @@ static uint16_t floppy_read(nd_device *dev, uint32_t address)
     switch (nd_device_register(dev, address))
     {
     case REG_READ_DATA:
+        if (f->boot_active)
+        {
+            /* Autoload byte server: hand over the latched word and drop RFT.
+             * The microcode re-arms with the next DVACT (control 004005), so
+             * clearing here is what makes "one activate = one word" hold.
+             * Only the LOW byte matters to the microcode (it masks with STS),
+             * but we return the whole word: that is what the media holds and
+             * masking is the CPU's job, not ours. */
+            uint16_t w = f->boot_data;
+            f->ready_for_transfer = false;
+            update_interrupt(f);
+            return w;
+        }
+
         /* TODO: real read-data semantics unknown. Both references return a
          * constant 0x1 (at least lets SINTRAN "enter-directory" work). */
         return 0x1u;
@@ -593,7 +779,11 @@ static void floppy_write(nd_device *dev, uint32_t address, uint16_t value)
 
         if (bit_set(value, CTL_DEVICE_CLEAR))
         {
-            /* Weak device clear: deselect the drive and preset ready. */
+            /* Weak device clear: deselect the drive and preset ready. It also
+             * ABORTS autoload - the boot byte server is a mode, and device
+             * clear is how the CPU (or a driver taking the card over after a
+             * boot) gets out of it. Same rule as the controller Verilog. */
+            boot_exit(f);
             f->selected_drive     = -1;
             f->ready_for_transfer = true;
         }
@@ -618,6 +808,8 @@ static void floppy_write(nd_device *dev, uint32_t address, uint16_t value)
             }
             else
             {
+                /* An ordinary command takes the card out of boot mode too. */
+                boot_exit(f);
                 execute_floppy_go(f);
             }
         }

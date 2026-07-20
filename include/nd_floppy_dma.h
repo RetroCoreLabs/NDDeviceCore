@@ -136,8 +136,20 @@ typedef enum
     FLOPPY_PHASE_DMA_TO_MEM,     /**< writing one block: block_buf -> ND mem */
     FLOPPY_PHASE_DMA_FROM_MEM,   /**< reading one block: ND mem -> block_buf */
     FLOPPY_PHASE_STORAGE_WRITE,  /**< writing one block: block_buf -> floppy */
-    FLOPPY_PHASE_WRITEBACK       /**< DMA-writing the 6-word status block    */
+    FLOPPY_PHASE_WRITEBACK,      /**< DMA-writing the 6-word status block    */
+    FLOPPY_PHASE_BOOT_READ       /**< autoload: refilling the byte-server buf */
 } nd_floppy_phase;
+
+/**
+ * Autoload (`1560&`) chunk size, in ND words.
+ *
+ * The boot byte-server reads the diskette as a flat stream starting at logical
+ * sector 0, in fixed 512-word (1024-byte) chunks - i.e. format 3 (1024 B/sector)
+ * is FORCED for the duration of autoload, regardless of any format field a
+ * previous ordinary command may have left behind. Same rule as the controller
+ * Verilog's boot path. 512 words fits inside block_buf (1024 words).
+ */
+#define FLOPPY_BOOT_CHUNK_WORDS 512u
 
 /**
  * Instance state. Allocate it yourself; this library never allocates.
@@ -179,6 +191,16 @@ typedef struct nd_floppy_dma
     uint32_t words_left;          /**< words still to move                  */
     uint32_t words_done;          /**< words moved so far (status write-back)*/
     uint32_t status2;             /**< status word 2 (CB+7)                 */
+
+    /* --- autoload byte-server state (`1560&`, see execute_autoload) ------ *
+     * NOT a DMA path and NOT a command: the CPU microcode drives a pure PIO
+     * poll loop over +3/+2/+0 and does all BPUN parsing itself. See
+     * docs/floppy-autoload-microcode-contract.md. */
+    bool     boot_active;         /**< in autoload byte-server mode          */
+    uint16_t boot_data;           /**< word latched for the next +0 read     */
+    uint32_t boot_ptr;            /**< next word index inside block_buf      */
+    uint32_t boot_words;          /**< valid words currently in block_buf    */
+    uint64_t boot_pos;            /**< BYTE position of the next chunk       */
 
     /* --- buffers -------------------------------------------------------- */
     uint16_t cb[12];              /**< command-block fetch + status scratch  */
