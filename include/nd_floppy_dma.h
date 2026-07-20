@@ -201,6 +201,7 @@ typedef struct nd_floppy_dma
     uint32_t boot_ptr;            /**< next word index inside block_buf      */
     uint32_t boot_words;          /**< valid words currently in block_buf    */
     uint64_t boot_pos;            /**< BYTE position of the next chunk       */
+    uint32_t boot_served;         /**< total words served (trace/diagnostics)*/
 
     /* --- buffers -------------------------------------------------------- */
     uint16_t cb[12];              /**< command-block fetch + status scratch  */

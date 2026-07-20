@@ -30,6 +30,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "nd_trace.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -90,6 +92,17 @@ typedef struct nd_bus_hal
      * differences, never assume a rate.
      */
     uint64_t (*ticks)(void *ctx);
+
+    /**
+     * Structured trace sink. OPTIONAL - NULL disables tracing entirely, at
+     * the cost of one NULL test per would-be record.
+     *
+     * Cores emit fixed-size NUMERIC records (never strings, never printf -
+     * see nd_trace.h for why); the consumer formats them. This is what makes
+     * a run observable in the Verilator gate and over the Pico's debug pipe
+     * without either one leaking into the portable code.
+     */
+    nd_trace_fn trace;
 } nd_bus_hal;
 
 #ifdef __cplusplus

@@ -33,6 +33,7 @@
 #include <string.h>
 
 #include "nd_floppy_dma.h"
+#include "nd_trace.h"
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -781,6 +782,121 @@ static void test_autoload_device_clear_exits(void)
     CHECK_EQ(rreg(&r, R_READDATA), 0x1u, "read data reverts to the normal value");
 }
 
+/* --- the trace seam ----------------------------------------------------- *
+ * Proves a consumer really can observe a run. This is not decoration: the
+ * Verilator gate and the Pico both watch a run ONLY through these records, so
+ * a missing/mis-ordered record is a real defect. Recording them in a test also
+ * makes them machine-checkable facts rather than log prose. */
+
+#define TRACE_CAP 4096
+
+typedef struct { uint16_t evt; uint32_t a, b, c; } trace_rec;
+
+static trace_rec g_trace[TRACE_CAP];
+static uint32_t  g_trace_n;
+
+static void capture_trace(void *ctx, uint16_t evt, uint32_t a, uint32_t b, uint32_t c)
+{
+    (void)ctx;
+    if (g_trace_n < TRACE_CAP)
+    {
+        g_trace[g_trace_n].evt = evt;
+        g_trace[g_trace_n].a   = a;
+        g_trace[g_trace_n].b   = b;
+        g_trace[g_trace_n].c   = c;
+        g_trace_n++;
+    }
+}
+
+/* How many records of this event id were emitted. */
+static uint32_t trace_count(uint16_t evt)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < g_trace_n; i++)
+        if (g_trace[i].evt == evt)
+            n++;
+    return n;
+}
+
+/* The first record of this event id, or NULL. */
+static const trace_rec *trace_first(uint16_t evt)
+{
+    for (uint32_t i = 0; i < g_trace_n; i++)
+        if (g_trace[i].evt == evt)
+            return &g_trace[i];
+    return NULL;
+}
+
+static void test_trace_seam(void)
+{
+    static rig r;
+    static const uint8_t STREAM[] = { '0', '/', '2', '\r', '\n', '2', '!' };
+    static nd_bus_hal TRACING_HAL;   /* FAKE_HAL + a trace sink */
+    const trace_rec *rec;
+
+    printf("test_trace_seam\n");
+
+    TRACING_HAL       = FAKE_HAL;
+    TRACING_HAL.trace = capture_trace;
+
+    g_trace_n = 0;
+    rig_init(&r, 0);
+    /* Re-init with the tracing HAL (rig_init installs the plain FAKE_HAL). */
+    nd_floppy_dma_init(&r.flp, 0, &TRACING_HAL, &r.bus, &r.eng, &r.queue);
+    r.dev = nd_floppy_dma_device(&r.flp);
+    put_boot_stream(&r, 0, STREAM, (uint32_t)sizeof(STREAM));
+
+    for (uint32_t i = 0; i < sizeof(STREAM); i++)
+        (void)boot_get_byte(&r, 0377);
+
+    CHECK(g_trace_n > 0, "trace: records were emitted");
+
+    /* Entering boot mode happens EXACTLY once, however many activates arrive. */
+    CHECK_EQ(trace_count(ND_TRACE_FLP_BOOT_ENTER), 1, "trace: one BOOT-ENTER");
+
+    /* One activate per stream byte. */
+    CHECK_EQ(trace_count(ND_TRACE_FLP_BOOT_ACTIVATE), sizeof(STREAM),
+             "trace: one BOOT-ACTIVATE per byte");
+
+    /* The whole 7-byte leader came out of a SINGLE media refill - proof the
+     * card is not re-reading the diskette per byte. */
+    CHECK_EQ(trace_count(ND_TRACE_FLP_BOOT_REFILL), 1, "trace: one media refill");
+
+    /* One word served per byte, and the first one is the leader's '0'. */
+    CHECK_EQ(trace_count(ND_TRACE_FLP_BOOT_WORD), sizeof(STREAM),
+             "trace: one BOOT-WORD per byte");
+    rec = trace_first(ND_TRACE_FLP_BOOT_WORD);
+    CHECK(rec != NULL, "trace: a BOOT-WORD record exists");
+    if (rec != NULL)
+    {
+        CHECK_EQ(rec->a, 0, "trace: first word is stream index 0");
+        CHECK_EQ(rec->b, '0', "trace: first word is the leader's '0'");
+    }
+
+    /* The IOX surface is traced too: the activate write is visible with the
+     * real microcode control word, so a captured log can be read directly
+     * against docs/floppy-autoload-microcode-contract.md. */
+    rec = trace_first(ND_TRACE_FLP_CONTROL);
+    CHECK(rec != NULL, "trace: a control-word record exists");
+    if (rec != NULL)
+        CHECK_EQ(rec->a, CW_DVACT, "trace: control word is 004005 (DVACT)");
+
+    CHECK(trace_count(ND_TRACE_IOX_WRITE) > 0, "trace: IOX writes recorded");
+    CHECK(trace_count(ND_TRACE_IOX_READ) > 0, "trace: IOX reads recorded");
+
+    /* No failure anywhere in a healthy run. */
+    CHECK_EQ(trace_count(ND_TRACE_FLP_BOOT_FAIL), 0, "trace: no BOOT-FAIL");
+
+    /* Names exist for everything we emitted (the consumer formats with these). */
+    for (uint32_t i = 0; i < g_trace_n; i++)
+        if (nd_trace_event_name(g_trace[i].evt)[0] == '?')
+        {
+            CHECK(0, "trace: every emitted event has a name");
+            break;
+        }
+    g_checks++;   /* the loop above is one assertion */
+}
+
 int main(void)
 {
     printf("=== NDDeviceCore: FLOPPY DMA (3112) ===\n");
@@ -800,6 +916,7 @@ int main(void)
     test_autoload_spans_chunks();
     test_autoload_no_media();
     test_autoload_device_clear_exits();
+    test_trace_seam();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");

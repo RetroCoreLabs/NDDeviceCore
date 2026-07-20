@@ -13,6 +13,7 @@ set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
 add_library(nddevicecore STATIC
+    src/nd_trace.c
     src/nd_device.c
     src/nd_tape400.c
     src/nd_demo_dma.c

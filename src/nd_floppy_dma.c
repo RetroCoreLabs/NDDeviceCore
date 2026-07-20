@@ -28,6 +28,7 @@
 ***************************************************************************/
 
 #include "nd_floppy_dma.h"
+#include "nd_trace.h"
 
 /* IOX register offsets from the base address (mirrors FloppyDMARegisters). */
 enum
@@ -66,6 +67,11 @@ enum
     /* bits 9-14 error code                                                  */
     ST_DUAL_DENSITY       = 15  /* IOX hardware status word only, always 1   */
 };
+
+/* Trace shorthand: every core carries its hal+ctx on nd_device, so a device
+ * function can emit a record without threading anything extra through. With
+ * no sink installed (hal->trace == NULL) this costs one NULL test. */
+#define FTRACE(f_, evt_, a_, b_, c_)     ND_TRACE3((f_)->base.hal, (f_)->base.ctx, (evt_), (a_), (b_), (c_))
 
 static inline bool bit_set(uint16_t value, unsigned bit)
 {
@@ -181,7 +187,7 @@ static uint32_t chunk_words(const nd_floppy_dma *f)
 static void floppy_dma_complete(void *requester, nd_dma_request *req);
 static void floppy_storage_complete(void *requester, nd_storage_request *req);
 static void begin_writeback(nd_floppy_dma *f);
-static void boot_fail(nd_floppy_dma *f);
+static void boot_fail(nd_floppy_dma *f, uint32_t reason);
 static void boot_present_word(nd_floppy_dma *f);
 
 /* Submit a STORAGE_READ of the next block (READ_DATA: floppy -> block_buf). */
@@ -457,7 +463,8 @@ static void floppy_storage_complete(void *requester, nd_storage_request *req)
 
             if (got == 0u)
             {
-                boot_fail(f);      /* end of media / unreadable */
+                boot_fail(f, req->error ? ND_TRACE_REASON_IO_ERROR
+                                        : ND_TRACE_REASON_END_MEDIA);
                 break;
             }
 
@@ -538,8 +545,10 @@ static void floppy_storage_complete(void *requester, nd_storage_request *req)
  * OUR choice, made because the alternative (never setting RFT) wedges the CPU
  * silently. In a healthy boot this is unreachable - the microcode has already
  * seen the checksum and jumped long before the media ends. */
-static void boot_fail(nd_floppy_dma *f)
+static void boot_fail(nd_floppy_dma *f, uint32_t reason)
 {
+    FTRACE(f, ND_TRACE_FLP_BOOT_FAIL, reason, f->boot_pos, 0);
+
     f->boot_active        = false;
     f->boot_ptr           = 0;
     f->boot_words         = 0;
@@ -556,6 +565,7 @@ static void boot_fail(nd_floppy_dma *f)
 static void boot_present_word(nd_floppy_dma *f)
 {
     f->boot_data          = f->block_buf[f->boot_ptr++];
+    FTRACE(f, ND_TRACE_FLP_BOOT_WORD, f->boot_served++, f->boot_data, 0);
     f->device_active      = false;
     f->ready_for_transfer = true;   /* status bit 3 - what INCH polls for */
     update_interrupt(f);
@@ -578,6 +588,8 @@ static void boot_start_read(nd_floppy_dma *f)
     f->ready_for_transfer = false;
     update_interrupt(f);
 
+    FTRACE(f, ND_TRACE_FLP_BOOT_REFILL, f->boot_pos, FLOPPY_BOOT_CHUNK_WORDS, f->unit);
+
     f->phase = FLOPPY_PHASE_BOOT_READ;
     nd_storage_submit(f->store, &f->sreq);
 }
@@ -587,6 +599,8 @@ static void execute_autoload(nd_floppy_dma *f)
 {
     /* A refill is already in flight - the CPU is just polling. Do nothing;
      * the storage completion will set RFT. */
+    FTRACE(f, ND_TRACE_FLP_BOOT_ACTIVATE, f->boot_ptr, f->boot_words, f->boot_active);
+
     if (f->phase == FLOPPY_PHASE_BOOT_READ)
         return;
 
@@ -603,6 +617,9 @@ static void execute_autoload(nd_floppy_dma *f)
         f->boot_pos       = 0;
         f->unit           = 0;
         f->selected_drive = 0;
+        f->boot_served    = 0;
+
+        FTRACE(f, ND_TRACE_FLP_BOOT_ENTER, f->unit, 0, 0);
 
         /* Fresh start: clear any error left by an earlier command, so a boot
          * that works does not report a stale code in the status word. */
@@ -626,7 +643,7 @@ static void execute_autoload(nd_floppy_dma *f)
 
         if (!attached)
         {
-            boot_fail(f);
+            boot_fail(f, ND_TRACE_REASON_NO_MEDIA);
             return;
         }
     }
@@ -642,6 +659,8 @@ static void boot_exit(nd_floppy_dma *f)
 {
     if (!f->boot_active)
         return;
+
+    FTRACE(f, ND_TRACE_FLP_BOOT_EXIT, f->boot_served, f->boot_pos, 0);
 
     f->boot_active = false;
     f->boot_ptr    = 0;
@@ -660,6 +679,7 @@ static void execute_floppy_go(nd_floppy_dma *f)
         return;
 
     f->cb_addr = f->pointer_lo | (f->pointer_hi << 16);
+    FTRACE(f, ND_TRACE_FLP_GO, f->cb_addr, 0, 0);
 
     /* Fresh command: clear prior result flags and go busy / not-ready. */
     f->error_code          = FLOPPY_ERR_OK;
@@ -720,6 +740,7 @@ static void floppy_reset(nd_device *dev)
     f->boot_ptr    = 0;
     f->boot_words  = 0;
     f->boot_pos    = 0;
+    f->boot_served = 0;
 
     nd_device_clear_interrupt(dev, dev->int_level);
 }
@@ -732,10 +753,10 @@ static uint16_t floppy_tick(nd_device *dev)
     return dev->interrupt_bits;
 }
 
-static uint16_t floppy_read(nd_device *dev, uint32_t address)
+/* The register read itself; floppy_read() wraps it so EVERY IOX read is
+ * traced from one place (an OPCOM `IO/` session is then fully readable). */
+static uint16_t floppy_read_reg(nd_floppy_dma *f, nd_device *dev, uint32_t address)
 {
-    nd_floppy_dma *f = (nd_floppy_dma *)dev;
-
     switch (nd_device_register(dev, address))
     {
     case REG_READ_DATA:
@@ -768,13 +789,32 @@ static uint16_t floppy_read(nd_device *dev, uint32_t address)
     }
 }
 
+static uint16_t floppy_read(nd_device *dev, uint32_t address)
+{
+    nd_floppy_dma *f = (nd_floppy_dma *)dev;
+    uint16_t v = floppy_read_reg(f, dev, address);
+
+    ND_TRACE2(dev->hal, dev->ctx, ND_TRACE_IOX_READ, address, v);
+
+    /* A status read is the microcode's poll loop - call it out separately so
+     * a trace shows WHY the CPU is spinning (RFT set or not). */
+    if (nd_device_register(dev, address) == REG_READ_STATUS1 ||
+        nd_device_register(dev, address) == REG_READ_STATUS2)
+        FTRACE(f, ND_TRACE_FLP_STATUS, v, f->ready_for_transfer, f->device_active);
+
+    return v;
+}
+
 static void floppy_write(nd_device *dev, uint32_t address, uint16_t value)
 {
     nd_floppy_dma *f = (nd_floppy_dma *)dev;
 
+    ND_TRACE2(dev->hal, dev->ctx, ND_TRACE_IOX_WRITE, address, value);
+
     switch (nd_device_register(dev, address))
     {
     case REG_LOAD_CONTROL:
+        FTRACE(f, ND_TRACE_FLP_CONTROL, value, 0, 0);
         f->int_enabled = bit_set(value, CTL_ENABLE_INTERRUPT);
 
         if (bit_set(value, CTL_DEVICE_CLEAR))
@@ -836,7 +876,12 @@ static uint16_t floppy_ident(nd_device *dev, uint16_t level)
     /* Answer only with a pending interrupt on the queried level; otherwise
      * return 0 so the daisy chain passes to the next card. */
     if ((dev->interrupt_bits & (uint16_t)(1u << level)) == 0u)
+    {
+        ND_TRACE2(dev->hal, dev->ctx, ND_TRACE_IDENT, level, 0);
         return 0;
+    }
+
+    ND_TRACE2(dev->hal, dev->ctx, ND_TRACE_IDENT, level, dev->ident_code);
 
     /* Clear the interrupt-enable bit (drops the pending line), same as the
      * oracle's IDENT override which clears interruptEnabled before the base. */
