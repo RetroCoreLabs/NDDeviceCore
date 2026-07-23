@@ -554,6 +554,47 @@ static void test_stub_command_completes(void)
     CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "stub command raises interrupt");
 }
 
+static void test_read_format(void)
+{
+    static rig r;
+    const uint32_t CB = 120, MEM = 7000;
+    const uint8_t  UNIT = 0;
+
+    printf("test_read_format\n");
+
+    /* --- 1024 B/sector diskette (>= 1261568 bytes, e.g. FLOPPY1.IMG): status2
+     * must report bits 0-1 = 11 (1024), bit 2 double-sided, bit 3 double-
+     * density. This is the case that fixes TPE's "OUTSIDE DEVICE LIMITS": the
+     * guest reads status2 to learn the geometry. READ_FORMAT reads NO media, so
+     * we only bump the reported SIZE (the media array stays tiny). --- */
+    rig_init(&r, 0);
+    r.store.size[UNIT] = 1261568;
+
+    put_command_block(&r, CB, FLOPPY_FUNC_READ_FORMAT, UNIT, 0, 0, MEM, 0);
+    program_go(&r, CB, CW_INT_ENABLE);
+    rig_run(&r);
+
+    uint16_t st2 = r.bus.ram[CB + 7];
+    CHECK_EQ(st2 & 0x3u, 0x3u,  "READ_FORMAT 1024: bytes/sector bits = 11");
+    CHECK(st2 & (1u << 2),      "READ_FORMAT 1024: double-sided bit set");
+    CHECK(st2 & (1u << 3),      "READ_FORMAT 1024: double-density bit set");
+    CHECK_EQ(st2 >> 8, UNIT,    "READ_FORMAT: unit reported in bits 8-9");
+
+    uint16_t st1 = r.bus.ram[CB + 6];
+    CHECK(st1 & (1u << 3),          "READ_FORMAT sets ready-for-transfer");
+    CHECK_EQ((st1 >> 9) & 0x3Fu, 0, "READ_FORMAT completes with no error");
+    CHECK_EQ(r.bus.ram[CB + 11], 0, "READ_FORMAT moves 0 words");
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "READ_FORMAT raises interrupt");
+
+    /* --- 8" 512 B/sector diskette (315392 bytes): status2 format bits clear. --- */
+    rig_init(&r, 0);
+    r.store.size[UNIT] = 315392;
+    put_command_block(&r, CB, FLOPPY_FUNC_READ_FORMAT, UNIT, 0, 0, MEM, 0);
+    program_go(&r, CB, CW_INT_ENABLE);
+    rig_run(&r);
+    CHECK_EQ(r.bus.ram[CB + 7] & 0xFu, 0x0u, "READ_FORMAT 512: format bits 0-3 clear");
+}
+
 static void test_no_interrupt_when_disabled(void)
 {
     static rig r;
@@ -907,6 +948,7 @@ int main(void)
     test_write_protected();
     test_drive_not_attached();
     test_stub_command_completes();
+    test_read_format();
     test_no_interrupt_when_disabled();
     test_device_clear();
 

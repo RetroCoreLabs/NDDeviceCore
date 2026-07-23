@@ -96,6 +96,28 @@ static uint32_t bytes_per_sector(uint32_t format)
     }
 }
 
+/* READ_FORMAT (func 0x22) status-word-2 format bits, derived from the diskette
+ * IMAGE SIZE exactly like the C# oracle (NDBusFloppyDMA.cs - the authority) and
+ * nd100x deviceFloppyDMA.c:
+ *   315392 bytes -> 8" IBM SYS-32-II: 512 B/sector, SS/SD      -> bits = 0
+ *   >= 1261568 B -> 5.25" 1.2 MB    : 1024 B/sector, DS/DD     -> 0x3|DS|DD = 0x0F
+ * Status word 2 low bits: 0-1 = bytes/sector (00=512, 01=256, 10=128, 11=1024),
+ * bit 2 = double sided, bit 3 = double density. Both oracles pick 512 vs 1024
+ * purely from the file size, so we do too. Unknown size falls back to 512
+ * (bits = 0): the C# oracle asserts here, but a bare-metal core cannot crash, so
+ * the safe default is the plain 8" geometry.
+ *
+ * WHY THIS MATTERS: without a real READ_FORMAT the driver used to write
+ * status2 = 0 for every format query, so a guest (e.g. TPE's file system)
+ * reading a 1024 B/sector diskette believed it was 512 B/sector, misaligned the
+ * directory, and rejected every file op with "OUTSIDE DEVICE LIMITS". */
+static uint16_t read_format_bits(uint64_t disk_size)
+{
+    if (disk_size >= 1261568u)
+        return (uint16_t)(0x3u | (1u << 2) | (1u << 3)); /* 1024 B/s, DS, DD */
+    return 0x0u;                                          /* 512 B/s (8" / unknown) */
+}
+
 /* --- status word assembly ---------------------------------------------- */
 
 /* Inclusive-OR of error bits (RSR1 bit 4): set whenever ANY error indication
@@ -283,10 +305,11 @@ static void parse_command_block(nd_floppy_dma *f)
     /* --- drive attached check (oracle IsDeviceAttached) ---------------- */
     bool attached  = true;
     bool read_only = false;
+    uint64_t disk_size = 0;   /* image size in bytes - READ_FORMAT geometry source */
     if (f->store != NULL && f->store->dev != NULL && f->store->dev->info != NULL)
     {
         bool a = false, ro = false;
-        if (!f->store->dev->info(f->store->dev->ctx, f->unit, NULL, &ro, &a))
+        if (!f->store->dev->info(f->store->dev->ctx, f->unit, &disk_size, &ro, &a))
             attached = false;   /* unknown unit == not attached */
         else
         {
@@ -327,15 +350,25 @@ static void parse_command_block(nd_floppy_dma *f)
     {
         start_write_chunk(f);
     }
+    else if (f->command == FLOPPY_FUNC_READ_FORMAT)
+    {
+        /* READ_FORMAT: report the diskette geometry in STATUS WORD 2 (bits 0-3)
+         * so the guest can learn the device limits. begin_writeback already
+         * DMAs f->status2 out as cb[7]. Derived from the image size, matching
+         * the C# oracle NDBusFloppyDMA.cs (authority) + nd100x. See
+         * read_format_bits() for the encoding and the "OUTSIDE DEVICE LIMITS"
+         * failure this fixes. status2 already holds the unit in bits 8-9. */
+        f->status2 |= read_format_bits(disk_size);
+        begin_writeback(f);
+    }
     else
     {
-        /* Every other function code (FindEOF, Format, ReadFormat, Identify,
-         * ...) and any zero-length transfer: acknowledge with NO data
-         * movement, exactly like both references' stubbed commands. Never
-         * silently drop one - that would hang the guest awaiting an interrupt.
+        /* Every other function code (FindEOF, Format, Identify, ...) and any
+         * zero-length transfer: acknowledge with NO data movement, exactly like
+         * both references' stubbed commands. Never silently drop one - that
+         * would hang the guest awaiting an interrupt.
          *
-         * TODO: ReadFormat should populate status word 2 format bits, and
-         * autoload/streamer/test are not modelled here. Left as stubs. */
+         * TODO: autoload/streamer/test are not modelled here. Left as stubs. */
         begin_writeback(f);
     }
 }
