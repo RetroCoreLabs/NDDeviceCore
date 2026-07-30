@@ -604,24 +604,30 @@ static void test_seek_ops(void)
     static rig r;
     printf("test_seek_ops\n");
 
-    /* M4 initiate-seek: completes, sets this unit's seek-complete bit. */
+    /* M4 initiate-seek: completes, sets this unit's seek-complete bit, and
+     * CLEARS a pending seek error (the oracle clears it on M4/M6/M7 alike). */
     rig_init(&r, 0);
+    r.smd.seek_error = true;                  /* pre-load a seek error */
     smd_program(&r, 0, 0, 0, 0, 0, 0);
     smd_go(&r, 0, ND_SMD_OP_INITIATE_SEEK, CW_INT_EN);
     rig_run(&r);
     CHECK(r.smd.seek_complete_bits & (1 << 0), "M4 sets seek-complete for the unit");
+    CHECK(!r.smd.seek_error, "M4 clears the seek error (oracle: M4/M6/M7 all do)");
     CHECK(!r.smd.active, "M4 completes (not active)");
     CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "M4 raises interrupt when enabled");
 
-    /* M6 seek-complete-search: onCylinder + seek-complete for the unit. */
+    /* M6 seek-complete-search: onCylinder + seek-complete, ALSO clears a pending
+     * seek error (oracle SEEK_COMPLETE sets seekError=0). */
     rig_init(&r, 0);
+    r.smd.seek_error = true;
     smd_program(&r, 1, 0, 0, 0, 0, 0);
     smd_go(&r, 1, ND_SMD_OP_SEEK_COMPLETE, 0);
     rig_run(&r);
     CHECK(r.smd.on_cylinder[1], "M6 sets on-cylinder");
     CHECK(r.smd.seek_complete_bits & (1 << 1), "M6 sets seek-complete for the unit");
+    CHECK(!r.smd.seek_error, "M6 clears the seek error (oracle: M4/M6/M7 all do)");
 
-    /* M7 return-to-zero: clears the seek error (only M7 does). */
+    /* M7 return-to-zero: clears the seek error (as do M4/M6, per the oracle). */
     rig_init(&r, 0);
     r.smd.seek_error = true;                 /* pre-load a seek error */
     smd_program(&r, 0, 0, 0, 0, 0, 0);

@@ -475,7 +475,10 @@ static void smd_execute_go(nd_smd *s)
         break;
 
     case ND_SMD_OP_RETURN_TO_ZERO:
-        /* M7: seek to cylinder 0 and CLEAR the seek error (only M7 does). */
+        /* M7: seek to cylinder 0 and clear the seek error. NB: M4 and M6 clear
+         * it too - the oracle (nd100x deviceSMD.c) sets seekError=0 in all of
+         * INITIATE_SEEK / SEEK_COMPLETE / RETURN_TO_ZERO. (An earlier comment
+         * here wrongly said "only M7 does"; the code was always right.) */
         s->seek_error = false;
         s->on_cylinder[s->selected_unit] = true;
         s->seek_complete_bits |= 1 << s->selected_unit;
