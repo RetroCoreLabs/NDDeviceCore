@@ -61,6 +61,10 @@ if(NDDEVICECORE_BUILD_TESTS)
     target_link_libraries(test_storage PRIVATE nddevicecore)
     add_test(NAME storage COMMAND test_storage)
 
+    add_executable(test_multicontroller test/test_multicontroller.c)
+    target_link_libraries(test_multicontroller PRIVATE nddevicecore)
+    add_test(NAME multicontroller COMMAND test_multicontroller)
+
     add_executable(test_char test/test_char.c)
     target_link_libraries(test_char PRIVATE nddevicecore)
     add_test(NAME char COMMAND test_char)
