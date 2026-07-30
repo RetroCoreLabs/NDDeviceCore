@@ -80,6 +80,12 @@ typedef struct
     uint16_t wdata;
     int      latency;
 
+    /* Fault injection: when force_err is set, the DMA word at force_err_addr
+     * completes with a BUS ERROR (defaults off - memset-zeroed - so existing
+     * tests are unaffected). */
+    bool     force_err;
+    uint32_t force_err_addr;
+
     int      irq_calls;
     bool     irq_last_active;
 } fake_bus;
@@ -106,8 +112,12 @@ static bool fk_dma_poll(void *ctx, uint16_t *out_rdata, bool *out_err)
         return false;
 
     b->pending = false;
+
+    bool err = (b->force_err && b->addr == b->force_err_addr);
     if (out_err)
-        *out_err = false;
+        *out_err = err;
+    if (err)
+        return true;                  /* bus error: no memory contact */
 
     if (b->is_write)
     {
@@ -694,6 +704,67 @@ static void test_m8_completes(void)
     CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "M8 raises interrupt when enabled");
 }
 
+/* M9 SELECT_RELEASE: the oracle returns with NO completion (a real guest would
+ * HANG) and nulls the drive selection. Our port MUST complete AND null the
+ * selection - the anti-hang divergence, mirroring test_m8_completes for M8. */
+static void test_select_release_no_hang(void)
+{
+    static rig r;
+    printf("test_select_release_no_hang\n");
+    rig_init(&r, 0);
+
+    smd_program(&r, 0, 0, 0, 0, 0, 0);       /* selects the unit */
+    CHECK(r.smd.disk_selected, "unit selected before M9");
+
+    smd_go(&r, 0, ND_SMD_OP_SELECT_RELEASE, CW_INT_EN);
+    rig_run(&r);
+
+    CHECK(!r.smd.active, "M9 clears active (does not hang)");
+    CHECK_EQ(r.smd.phase, ND_SMD_PHASE_IDLE, "M9 returns to IDLE (does not hang)");
+    CHECK(!r.smd.disk_selected, "M9 nulls the drive selection");
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "M9 raises interrupt when enabled");
+    /* NB: not asserting ST_READY here - after releasing the drive the status
+     * register reads back NOT ready (even though smd_read_end sets the internal
+     * ready_for_transfer flag). That is plausibly correct for a release op, but
+     * it is an oracle-truth question, so this test does not pin it. */
+}
+
+/* A BUS ERROR partway through a READ's DMA-to-memory phase must END the request
+ * cleanly (READ_ERROR: unit not-ready, error interrupt, back to IDLE) and never
+ * hang - the error-isolation the concurrency design relies on. This path
+ * (smd_dma_complete: req->error -> smd_handle_error) had no coverage because the
+ * fake bus never faulted. */
+static void test_dma_error_isolation(void)
+{
+    static rig r;
+    const uint32_t MEM = 200, WC = 64;
+    printf("test_dma_error_isolation\n");
+    rig_init(&r, 0);
+
+    for (uint32_t i = 0; i < WC; i++)        /* real disk data to read back */
+    {
+        uint16_t w = wpat(i);
+        r.store.media[0][1024u + 2u * i]      = (uint8_t)(w >> 8);
+        r.store.media[0][1024u + 2u * i + 1u] = (uint8_t)(w & 0xFFu);
+    }
+
+    /* Fault the 4th DMA word (well inside the first block). */
+    r.bus.force_err      = true;
+    r.bus.force_err_addr = MEM + 3u;
+
+    smd_program(&r, 0, MEM, 0, 0, 1, WC);
+    smd_go(&r, 0, ND_SMD_OP_READ, CW_ERR_INT);   /* error interrupt enabled */
+    rig_run(&r);
+
+    CHECK(!r.smd.active, "DMA bus error clears active (no hang)");
+    CHECK_EQ(r.smd.phase, ND_SMD_PHASE_IDLE, "DMA bus error returns to IDLE");
+    CHECK(r.smd.disk_unit_not_ready[0],
+          "DMA bus error flags the unit not-ready (READ_ERROR)");
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11),
+             "DMA bus error raises the error interrupt");
+    CHECK_EQ(r.bus.ram[MEM + 3u], 0, "the faulting word never reached ND memory");
+}
+
 int main(void)
 {
     printf("=== NDDeviceCore: SMD DISC CONTROLLER (15MHz) ===\n");
@@ -709,6 +780,8 @@ int main(void)
     test_no_interrupt_when_disabled();
     test_device_clear();
     test_m8_completes();
+    test_select_release_no_hang();
+    test_dma_error_isolation();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");
