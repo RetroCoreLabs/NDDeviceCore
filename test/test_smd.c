@@ -28,6 +28,8 @@
 **   - interrupt only when enabled; IDENT returns 017 and clears it      **
 **   - device clear resets state                                         **
 **   - M8 run-ECC COMPLETES (does not hang) - the anti-hang divergence   **
+**   - MASS autoload (boot): the microcode block-0 -> memory-0 M0 read is  **
+**     served end-to-end (no SMD hardware autoload exists)                 **
 **                                                                       **
 ** Byte order (verified against the oracle): the image is BIG-ENDIAN, so **
 ** ND word i == (media[2i] << 8) | media[2i+1].                          **
@@ -771,6 +773,85 @@ static void test_dma_error_isolation(void)
     CHECK_EQ(r.bus.ram[MEM + 3u], 0, "the faulting word never reached ND memory");
 }
 
+/* MASS-storage AUTOLOAD (boot) contract.
+ *
+ * There is NO special hardware autoload on the SMD - unlike the floppy's
+ * `1560&` PIO byte server, booting from an SMD is driven entirely by the
+ * ND-120 CPU microcode ("MASS storage load" path), which just programs the
+ * ORDINARY registers to do a single M0-Read of block 0 into physical memory
+ * address 0, then starts the CPU at 0. So the controller only has to serve a
+ * normal M0 read - which the tests above already exercise. This test pins the
+ * SPECIFIC boot parameters end-to-end so a regression that broke booting (e.g.
+ * block-0 addressing, the zero core address, or the 1024-word/2-sector count)
+ * would be caught here rather than only on real hardware.
+ *
+ * The register sequence mirrors the microcode MASS path
+ *   (nd-120/Code/Microcode/nd-120-delilah-L-from-K.uc, label MASS: 5870-5957):
+ *     IOX N+1 = 0  (core address, HI then LO)  -> DMA target = phys addr 0
+ *     IOX N+3 = 0  (block address I: head/sector 0; cylinder defaults 0) -> LBA 0
+ *     IOX N+7 = 2000 oct = 1024 (word counter)  -> one ND page = two sectors
+ *     IOX N+5 = 4  (control word: Active + M0)   -> GO, read transfer
+ *     poll IOX N+4 bit 2 (Active) until clear, then START at 0.
+ *
+ * OPEN QUESTION (documented, deliberately NOT resolved here):
+ *   The delilah MASS microcode issues the WORD COUNTER write to N+7 only ONCE
+ *   (a single IOXG at :5909), whereas the SMD word counter is a documented
+ *   two-write HI8-then-LO16 flip-flop register (SMD-CONTROLLER-PROGRAMMING-GUIDE
+ *   sec.5.2, "critical for correct operation") which nd_smd models faithfully.
+ *   A single write of 2000 oct would land in the HI byte (2000 oct & 0xFF == 0)
+ *   and leave the count at 0 -> a zero-length boot. Whether the real 15MHz card
+ *   loads the counter in one write on this path, or the microcode is read wrong,
+ *   is an oracle/RTL truth question left for Ronny. To keep this test on solid
+ *   ground it uses the DOCUMENTED two-write contract (the SINTRAN driver
+ *   sequence), which is what a correctly-modelled controller must serve. */
+static void test_mass_autoload(void)
+{
+    static rig r;
+    const unsigned UNIT = 0;
+    const uint32_t MEM  = 0;      /* boot block lands at physical address 0    */
+    const uint32_t WC   = 1024;   /* 2000 oct = one ND page = two 512w sectors */
+    /* CHS(0,0,0) -> LBA 0, byte position 0 (return-to-zero boot block). */
+    const uint32_t POS  = 0;
+
+    printf("test_mass_autoload\n");
+    rig_init(&r, 0);
+
+    /* Lay a distinctive big-endian "boot block" at block 0 of unit 0. */
+    for (uint32_t i = 0; i < WC; i++)
+    {
+        uint16_t w = wpat(0xB007u + i);
+        r.store.media[UNIT][POS + 2u * i]      = (uint8_t)(w >> 8);
+        r.store.media[UNIT][POS + 2u * i + 1u] = (uint8_t)(w & 0xFFu);
+    }
+
+    /* Program exactly the boot parameters (documented two-write contract) and
+     * GO with M0 read - no interrupt enable, the microcode polls status bit 2. */
+    smd_program(&r, UNIT, MEM, 0 /*cyl*/, 0 /*head*/, 0 /*sector*/, WC);
+    smd_go(&r, UNIT, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+
+    /* The whole boot block reached ND memory starting at address 0, word for
+     * word, big-endian - this is what the CPU then autostarts into at 0. */
+    int mism = 0;
+    for (uint32_t i = 0; i < WC; i++)
+        if (r.bus.ram[MEM + i] != wpat(0xB007u + i)) mism++;
+    CHECK_EQ(mism, 0, "MASS autoload: 1024-word boot block lands at ND memory 0");
+
+    /* The very first boot word is at physical address 0 (the CPU's start). */
+    CHECK_EQ(r.bus.ram[0], wpat(0xB007u), "boot word 0 is at physical address 0");
+
+    /* Core address advanced by exactly the words moved (0 -> 1024): confirms a
+     * full-length transfer ran, not a truncated/zero-length one. */
+    CHECK_EQ(r.smd.core_address, WC, "core address advanced by the 1024 words read");
+
+    /* The controller polls clean: ready set, active clear, no error - which is
+     * exactly what the microcode's status-bit-2 poll waits for before START. */
+    uint16_t st = rreg(&r, R_STATUS);
+    CHECK(st & ST_READY, "status ready after boot read (microcode poll released)");
+    CHECK(!(st & ST_ACTIVE), "status active clear after boot read");
+    CHECK(!(st & ST_INCL_OR), "status no error after boot read");
+}
+
 int main(void)
 {
     printf("=== NDDeviceCore: SMD DISC CONTROLLER (15MHz) ===\n");
@@ -788,6 +869,7 @@ int main(void)
     test_m8_completes();
     test_select_release_no_hang();
     test_dma_error_isolation();
+    test_mass_autoload();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");
