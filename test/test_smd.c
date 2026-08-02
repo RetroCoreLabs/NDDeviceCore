@@ -793,17 +793,27 @@ static void test_dma_error_isolation(void)
  *     IOX N+5 = 4  (control word: Active + M0)   -> GO, read transfer
  *     poll IOX N+4 bit 2 (Active) until clear, then START at 0.
  *
- * OPEN QUESTION (documented, deliberately NOT resolved here):
+ * WORD-COUNTER WRITE COUNT - resolved against the nd100x oracle:
  *   The delilah MASS microcode issues the WORD COUNTER write to N+7 only ONCE
  *   (a single IOXG at :5909), whereas the SMD word counter is a documented
  *   two-write HI8-then-LO16 flip-flop register (SMD-CONTROLLER-PROGRAMMING-GUIDE
- *   sec.5.2, "critical for correct operation") which nd_smd models faithfully.
- *   A single write of 2000 oct would land in the HI byte (2000 oct & 0xFF == 0)
- *   and leave the count at 0 -> a zero-length boot. Whether the real 15MHz card
- *   loads the counter in one write on this path, or the microcode is read wrong,
- *   is an oracle/RTL truth question left for Ronny. To keep this test on solid
- *   ground it uses the DOCUMENTED two-write contract (the SINTRAN driver
- *   sequence), which is what a correctly-modelled controller must serve. */
+ *   sec.5.2, "critical for correct operation"). A single write of 2000 oct would
+ *   land in the HI byte (2000 oct & 0xFF == 0) and leave the count at 0.
+ *
+ *   The nd100x oracle (nd100x/src/devices/smd/deviceSMD.c) settles which side is
+ *   right: LoadWordCounter (:620-628) gates on `hasFlipFlops` - a card WITH
+ *   flip-flops needs two writes (1st -> wordCounterHI, 2nd -> wordCounter, byte
+ *   for byte the same as nd_smd's smd_write_word_counter), while a card WITHOUT
+ *   them loads the full value in one write. The SMD defaults to CONTR_SMD_15MHZ
+ *   => hasFlipFlops = true (:1286-1289). So nd_smd's two-write model is CORRECT
+ *   for the 15MHz card and is NOT a bug.
+ *
+ *   The microcode's single write therefore means the delilah MASS path assumes
+ *   the OLD no-flip-flop controller convention for the word counter (or is a
+ *   microcode/hardware-era mismatch when booting a 15MHz card) - an nd-120 /
+ *   microcode matter, not a firmware defect. This test uses the DOCUMENTED
+ *   two-write contract (the SINTRAN driver sequence), which is what a correctly
+ *   modelled 15MHz controller must serve. */
 static void test_mass_autoload(void)
 {
     static rig r;
