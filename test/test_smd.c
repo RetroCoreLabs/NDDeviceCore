@@ -30,6 +30,8 @@
 **   - M8 run-ECC COMPLETES (does not hang) - the anti-hang divergence   **
 **   - MASS autoload (boot): the microcode block-0 -> memory-0 M0 read is  **
 **     served end-to-end (no SMD hardware autoload exists)                 **
+**   - controller model: ECC (single-write) vs 15MHz SMD (two-write flip-  **
+**     flop) word counter; the real single +7 boot write loads 1024 on ECC **
 **                                                                       **
 ** Byte order (verified against the oracle): the image is BIG-ENDIAN, so **
 ** ND word i == (media[2i] << 8) | media[2i+1].                          **
@@ -793,27 +795,25 @@ static void test_dma_error_isolation(void)
  *     IOX N+5 = 4  (control word: Active + M0)   -> GO, read transfer
  *     poll IOX N+4 bit 2 (Active) until clear, then START at 0.
  *
- * WORD-COUNTER WRITE COUNT - resolved against the nd100x oracle:
- *   The delilah MASS microcode issues the WORD COUNTER write to N+7 only ONCE
- *   (a single IOXG at :5909), whereas the SMD word counter is a documented
- *   two-write HI8-then-LO16 flip-flop register (SMD-CONTROLLER-PROGRAMMING-GUIDE
- *   sec.5.2, "critical for correct operation"). A single write of 2000 oct would
- *   land in the HI byte (2000 oct & 0xFF == 0) and leave the count at 0.
+ * WORD-COUNTER WRITE COUNT - resolved from primary sources:
+ *   The delilah MASS boot microcode writes the WORD COUNTER (N+7) only ONCE with
+ *   002000 oct. The 15MHz SMD word counter is a two-write HI8-then-LO16 flip-flop
+ *   (ND-11.020.01 sec.2.8: "increased from 16 to 24 bits ... loaded by two
+ *   successive instructions"), so a single write there loads only the HI byte
+ *   (002000 & 0xFF == 0) -> a zero-length boot. But the OLDER ECC disk controller
+ *   loads both the core address and the word counter in a SINGLE write: its own
+ *   IOX examples (ND-11.013.01A EN sec.8.1) show "LDA WC / IOX WC" and "IOX LCA"
+ *   as single loads, with the word count range 1-2000B (16-bit). The ECC card
+ *   answers the SAME IOX base/ident as the 15MHz SMD (that manual's sec: IOX
+ *   1550, ident 20), i.e. 1540/1550 is one slot served by either generation.
  *
- *   The nd100x oracle (nd100x/src/devices/smd/deviceSMD.c) settles which side is
- *   right: LoadWordCounter (:620-628) gates on `hasFlipFlops` - a card WITH
- *   flip-flops needs two writes (1st -> wordCounterHI, 2nd -> wordCounter, byte
- *   for byte the same as nd_smd's smd_write_word_counter), while a card WITHOUT
- *   them loads the full value in one write. The SMD defaults to CONTR_SMD_15MHZ
- *   => hasFlipFlops = true (:1286-1289). So nd_smd's two-write model is CORRECT
- *   for the 15MHz card and is NOT a bug.
- *
- *   The microcode's single write therefore means the delilah MASS path assumes
- *   the OLD no-flip-flop controller convention for the word counter (or is a
- *   microcode/hardware-era mismatch when booting a 15MHz card) - an nd-120 /
- *   microcode matter, not a firmware defect. This test uses the DOCUMENTED
- *   two-write contract (the SINTRAN driver sequence), which is what a correctly
- *   modelled 15MHz controller must serve. */
+ *   So the mass-storage boot works on the SINGLE-WRITE (non-flip-flop) controller
+ *   - which is what nd_smd now models via nd_smd_set_controller / has_flipflops
+ *   (default 15MHz two-write; ND_SMD_CTRL_ECC_DISC = single-write). This
+ *   test keeps the DEFAULT 15MHz model and uses the documented two-write contract
+ *   (the SINTRAN driver sequence); test_mass_autoload_ecc below proves the
+ *   REAL single +7 boot write against the ECC model. The nd100x oracle agrees
+ *   (deviceSMD.c:620 gates LoadWordCounter on hasFlipFlops). */
 static void test_mass_autoload(void)
 {
     static rig r;
@@ -862,6 +862,114 @@ static void test_mass_autoload(void)
     CHECK(!(st & ST_INCL_OR), "status no error after boot read");
 }
 
+/* MASS autoload on the ECC (single-write, no-flip-flop) controller.
+ *
+ * This replays the ND-120 delilah MASS boot microcode VERBATIM - including the
+ * word counter written to N+7 exactly ONCE - against the ECC controller model
+ * (nd_smd_set_controller(ND_SMD_CTRL_ECC_DISC)). On this card the single +7
+ * write loads the full 16-bit count, so the boot transfers 1024 words. This is
+ * the faithful boot-contract test (test_mass_autoload above uses the two-write
+ * SINTRAN driver sequence on the default 15MHz model). Primary sources:
+ * ND-11.013.01A EN sec.8.1 (ECC single-write LDA WC/IOX WC, IOX LCA);
+ * nd-120-delilah-L-from-K.uc MASS: 5870-5957 (the single +7 IOXG at :5909). */
+static void test_mass_autoload_ecc(void)
+{
+    static rig r;
+    const unsigned UNIT = 0;
+    const uint32_t WC   = 1024;   /* 2000 oct = one ND page = two 512w sectors */
+
+    printf("test_mass_autoload_ecc\n");
+    rig_init(&r, 0);
+
+    /* Select the ECC controller model: no register-load flip-flops. */
+    nd_smd_set_controller(&r.smd, ND_SMD_CTRL_ECC_DISC);
+    CHECK(!nd_smd_has_flipflops(&r.smd), "ECC controller reports no flip-flops");
+
+    /* Distinctive big-endian boot block at block 0 (LBA 0, byte position 0). */
+    for (uint32_t i = 0; i < WC; i++)
+    {
+        uint16_t w = wpat(0xEC00u + i);
+        r.store.media[UNIT][2u * i]      = (uint8_t)(w >> 8);
+        r.store.media[UNIT][2u * i + 1u] = (uint8_t)(w & 0xFFu);
+    }
+
+    /* The microcode MASS register writes, VERBATIM (each IOX exactly as issued):
+     *   N+1 = 0, N+1 = 0   (core address; two writes, both 0 -> addr 0)
+     *   N+3 = 0            (block address I: head/sector 0; cylinder II stays 0)
+     *   N+7 = 002000       (word counter: ONE write = 1024 on this single-write card)
+     *   N+5 = GO, M0 read
+     * No smd_program() here - that helper does the two-write driver sequence; the
+     * whole point is to prove the SINGLE +7 write loads the full count. */
+    wreg(&r, R_CONTROL, cw(UNIT, 0, 0));     /* select unit 0, CWR=0            */
+    wreg(&r, R_LOAD_MEM, 0);                 /* core address (single write)     */
+    wreg(&r, R_LOAD_MEM, 0);                 /* microcode writes N+1 twice      */
+    wreg(&r, R_LOAD_BLOCK, 0);               /* block address I = 0             */
+    wreg(&r, R_LOAD_WC, 02000);              /* WORD COUNTER: ONE write = 1024  */
+
+    /* The single write really loaded the full count (the crux of the whole boot). */
+    CHECK_EQ(r.smd.word_counter, WC, "ECC: single +7 write loads full 1024-word count");
+    CHECK_EQ(r.smd.word_counter_hi, 0, "ECC: word count HI stays 0 (16-bit count)");
+
+    smd_go(&r, UNIT, ND_SMD_OP_READ, 0);     /* N+5 = GO, M0 read               */
+    rig_run(&r);
+
+    /* The whole boot block reached ND memory 0, word for word - so the single
+     * +7 write really booted (not a zero-length transfer). */
+    int mism = 0;
+    for (uint32_t i = 0; i < WC; i++)
+        if (r.bus.ram[i] != wpat(0xEC00u + i)) mism++;
+    CHECK_EQ(mism, 0, "ECC MASS boot: 1024-word block lands at ND memory 0");
+    CHECK_EQ(r.smd.core_address, WC, "ECC: core address advanced by the 1024 words");
+
+    uint16_t st = rreg(&r, R_STATUS);
+    CHECK(st & ST_READY, "ECC boot: status ready after read");
+    CHECK(!(st & ST_ACTIVE), "ECC boot: status active clear after read");
+    CHECK(!(st & ST_INCL_OR), "ECC boot: status no error after read");
+}
+
+/* The default (15MHz) model still REQUIRES two writes: a single +7 write must
+ * leave the count at 0 (HI byte only). This pins the divergence the boot hinges
+ * on - the exact behavior that makes the ECC model necessary. */
+static void test_15mhz_single_write_is_zero(void)
+{
+    static rig r;
+    printf("test_15mhz_single_write_is_zero\n");
+    rig_init(&r, 0);
+    CHECK(nd_smd_has_flipflops(&r.smd), "default model is 15MHz (has flip-flops)");
+
+    wreg(&r, R_CONTROL, cw(0, 0, 0));        /* select unit 0, CWR=0            */
+    wreg(&r, R_LOAD_WC, 02000);              /* ONE write -> HI byte only       */
+    CHECK_EQ(r.smd.word_counter, 0, "15MHz: single +7 write leaves LO count 0");
+    CHECK_EQ(r.smd.word_counter_hi, 0, "15MHz: 002000 & 0xFF == 0 in the HI byte");
+}
+
+/* Seek-condition bit 12 is the card-generation discriminator SINTRAN and the
+ * disk test programs read to tell an SMD apart from an ECC controller: 1 on the
+ * 10/15MHz SMD, 0 on the ECC/BIG-DISC card (ND-11.020.01 sec.2.3 "always 1" vs
+ * ND-11.013.01A EN Read Seek Condition bit 12 "not defined"). It must track the
+ * selected controller model, not be hard-coded. */
+static void test_controller_discriminator_bit(void)
+{
+    static rig r;
+    printf("test_controller_discriminator_bit\n");
+
+    /* 15MHz SMD (default): seek-condition bit 12 set, ECC-pattern bit 14 clear. */
+    rig_init(&r, 0);
+    wreg(&r, R_CONTROL, cw(0, 0, 0));   /* select unit 0 so reads report */
+    CHECK(rreg(&r, R_SEEK) & (1u << 12), "15MHz SMD: seek-condition bit 12 SET (is-SMD)");
+    wreg(&r, R_CONTROL, cw(0, 0, CW_CWR));           /* CWR=1 -> +4 = ECC pattern */
+    CHECK(!(rreg(&r, R_STATUS) & (1u << 14)), "15MHz SMD: ECC-pattern bit 14 CLEAR");
+
+    /* ECC controller: bit 12 clear + ECC-pattern bit 14 set - the two bits a
+     * driver reads to detect ECC vs SMD. */
+    rig_init(&r, 0);
+    nd_smd_set_controller(&r.smd, ND_SMD_CTRL_ECC_DISC);
+    wreg(&r, R_CONTROL, cw(0, 0, 0));
+    CHECK(!(rreg(&r, R_SEEK) & (1u << 12)), "ECC: seek-condition bit 12 CLEAR (is-ECC)");
+    wreg(&r, R_CONTROL, cw(0, 0, CW_CWR));
+    CHECK(rreg(&r, R_STATUS) & (1u << 14), "ECC: ECC-pattern bit 14 SET (is-ECC)");
+}
+
 int main(void)
 {
     printf("=== NDDeviceCore: SMD DISC CONTROLLER (15MHz) ===\n");
@@ -880,6 +988,9 @@ int main(void)
     test_select_release_no_hang();
     test_dma_error_isolation();
     test_mass_autoload();
+    test_mass_autoload_ecc();
+    test_15mhz_single_write_is_zero();
+    test_controller_discriminator_bit();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");

@@ -143,6 +143,39 @@ typedef enum
 } nd_smd_op;
 
 /**
+ * Controller model. Selects the 24-bit register loading protocol, mirroring the
+ * nd100x oracle's controllerType / hasFlipFlops:
+ *
+ *  - The 15MHz SMD (ND632) and the 10MHz SMD load the 24-bit core address and
+ *    word counter through a HI8-then-LO16 **flip-flop** (two successive writes;
+ *    the first after reset loads the HI byte). Full 24-bit counts are possible.
+ *  - The older ECC / BIG-DISC controllers have **no flip-flops**: each of those
+ *    registers loads its full value in a SINGLE write, and core-address bits
+ *    16-17 come from **control-word bits 5-6** instead of a second write.
+ *
+ * This is exactly what reconciles the mass-storage BOOT: the ND-120 microcode
+ * writes the word counter register ONCE (value 002000 = 1024). On a flip-flop
+ * controller that single write lands in the HI byte (002000 & 0xFF == 0) and the
+ * count stays 0 -> a zero-length boot. On a non-flip-flop controller the single
+ * write loads the full 16-bit count and the boot transfers 1024 words. So a card
+ * that answers the mass-storage boot must be a single-write (non-flip-flop) type.
+ *
+ * NOTE (open, pending primary source): whether the real 1540 boot device is a
+ * dedicated non-flip-flop ECC card, or a 15MHz card whose word-count flip-flop
+ * resets "LO-first" after MASTER CLEAR (single-write only at boot), is being
+ * confirmed from the ECC controller schematics (ND-11.013.01A, Appendix A). This
+ * enum lets a build/runtime select the behavior either way without a #ifdef in
+ * the equivalence-gated portable core.
+ */
+typedef enum
+{
+    ND_SMD_CTRL_SMD_15MHZ = 0, /**< ND632: HI/LO flip-flop, 24-bit regs (default) */
+    ND_SMD_CTRL_SMD_10MHZ,     /**< 10MHz SMD: also flip-flops (per the oracle)   */
+    ND_SMD_CTRL_ECC_DISC,      /**< ECC disk controller: single-write, no flip-flops */
+    ND_SMD_CTRL_BIG_DISC       /**< BIG DISC controller: single-write, no flip-flops */
+} nd_smd_controller;
+
+/**
  * The device's phase machine. Exactly one nd_dma_request OR nd_storage_request
  * is outstanding at a time; each phase submits the next from the previous one's
  * completion callback. Non-data operations (seek / stubs) complete synchronously
@@ -172,6 +205,16 @@ typedef struct nd_smd
     /* Shared engines the driver submits to (never touched directly). */
     nd_dma_engine    *dma;        /**< the single arbitrated bus master       */
     nd_storage_queue *store;      /**< the shared async block backend         */
+
+    /* --- controller model: register-load protocol (see nd_smd_controller) - *
+     * has_flipflops is DERIVED from controller and is the single hot-path
+     * predicate the register handlers test. It is a hardware property (which
+     * card), so it is set at init / via nd_smd_set_controller and is NOT
+     * cleared by reset (MASTER CLEAR). Default: 15MHz (has_flipflops = true),
+     * i.e. exactly the pre-existing behavior. The equivalent RTL knob is the
+     * ND_SMD.v `has_wc_flipflop` strap input; the two MUST agree per instance. */
+    nd_smd_controller controller;    /**< selected card model (default 15MHz)  */
+    bool              has_flipflops; /**< 15/10MHz -> true; ECC/BIG -> false    */
 
     /* --- status register flags (status word bits) --------------------- */
     bool     int_enabled;         /**< bit 0  - interrupt enable (not-active) */
@@ -257,6 +300,26 @@ bool nd_smd_init(nd_smd *s,
                  void *ctx,
                  nd_dma_engine *dma,
                  nd_storage_queue *store);
+
+/**
+ * Select the controller model at runtime (default after nd_smd_init is
+ * ND_SMD_CTRL_SMD_15MHZ). Sets s->controller and derives s->has_flipflops.
+ * Call after nd_smd_init. Safe to call again; a NULL s is ignored.
+ *
+ * This is deliberately a post-init setter rather than an nd_smd_init argument:
+ * nd_smd_init's signature is shared by every consumer of the portable core
+ * (this firmware, the host tests, AND the ND-120 Verilator sim), so changing it
+ * would break those call sites - including the equivalence-gate build we must
+ * not touch. The RTL counterpart is the ND_SMD.v `has_wc_flipflop` strap input;
+ * a gate run must drive the strap to match the controller set here.
+ */
+void nd_smd_set_controller(nd_smd *s, nd_smd_controller controller);
+
+/** True if the selected controller uses the HI/LO register-load flip-flops. */
+static inline bool nd_smd_has_flipflops(const nd_smd *s)
+{
+    return s->has_flipflops;
+}
 
 /** Convenience: the nd_device view of this core. */
 static inline nd_device *nd_smd_device(nd_smd *s)
