@@ -486,6 +486,18 @@ static void smd_execute_go(nd_smd *s)
             smd_read_end(s);
         break;
 
+    /* SEEK TIMING MODEL (M4/M6/M7): we do NOT model the physical drive timing
+     * (CDC 976x / Fujitsu Eagle: 3600 RPM = 16.67 ms/rev, ~30 ms avg seek, 500 ms
+     * seek-timeout) - a fast emulated seek is fine. What matters for conformance
+     * is the on-cylinder (status b14) STATE TRANSITION, not the duration:
+     * DISC-TEMA requires b14 to be 0 WHILE seeking and return to 1 when the heads
+     * are positioned (its failures are "b14 remained 1" / "became 1 immediately").
+     * TODO(DISC-TEMA item 2): today the seek "completes" instantly (and b14 is set
+     * on unit-select), so b14 never drops - non-conformant. The fix is to drop
+     * on_cylinder at M4/M7 start and restore it on the completion event; WHICH
+     * event DISC-TEMA polls for (M6 seek-complete-search vs a fixed poll count vs
+     * the seek-complete interrupt) is being pinned from a captured DISC-TEMA
+     * trace before implementing. See docs/design/DISC-TEMA-CONFORMANCE.md. */
     case ND_SMD_OP_INITIATE_SEEK:
         /* M4: state change only. Seek accepted immediately. */
         s->seek_error = false;
