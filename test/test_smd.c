@@ -433,6 +433,9 @@ static void test_register_multiplex(void)
     static rig r;
     printf("test_register_multiplex\n");
     rig_init(&r, 0);
+    /* Exercises the 15MHz seek-condition discriminator (bit 12), so select the
+     * 15MHz card (the default is now the single-write ECC card). */
+    nd_smd_set_controller(&r.smd, ND_SMD_CTRL_SMD_15MHZ);
 
     /* Reads return 0 until a unit is selected. */
     CHECK_EQ(rreg(&r, R_STATUS), 0, "no read before a unit is selected");
@@ -471,6 +474,9 @@ static void test_flipflop_loading(void)
     static rig r;
     printf("test_flipflop_loading\n");
     rig_init(&r, 0);
+    /* This test is about the 15MHz card's HI/LO register flip-flops; the default
+     * model is now the single-write ECC card, so select the 15MHz card. */
+    nd_smd_set_controller(&r.smd, ND_SMD_CTRL_SMD_15MHZ);
 
     wreg(&r, R_CONTROL, cw(0, 0, 0));  /* select unit 0, CWR=0 */
 
@@ -855,6 +861,10 @@ static void test_mass_autoload(void)
 
     printf("test_mass_autoload\n");
     rig_init(&r, 0);
+    /* This test drives the documented TWO-write SINTRAN driver sequence, so it
+     * selects the 15MHz card (the default is now the single-write ECC card;
+     * test_mass_autoload_ecc covers the single +7 boot write on that model). */
+    nd_smd_set_controller(&r.smd, ND_SMD_CTRL_SMD_15MHZ);
 
     /* Lay a distinctive big-endian "boot block" at block 0 of unit 0. */
     for (uint32_t i = 0; i < WC; i++)
@@ -957,7 +967,27 @@ static void test_mass_autoload_ecc(void)
     CHECK(!(st & ST_INCL_OR), "ECC boot: status no error after read");
 }
 
-/* The default (15MHz) model still REQUIRES two writes: a single +7 write must
+/* The PRODUCTION default after nd_smd_init is the ECC / single-write card (no
+ * register flip-flops), matching ND_SMD.v's HAS_WC_FLIPFLOP=0 default, so a
+ * plain build boots the SMD image. Checked straight after init, before any
+ * nd_smd_set_controller override. */
+static void test_default_is_ecc(void)
+{
+    static rig r;
+    printf("test_default_is_ecc\n");
+    rig_init(&r, 0);
+    CHECK(!nd_smd_has_flipflops(&r.smd), "default model is ECC (single-write, no flip-flops)");
+    CHECK_EQ(r.smd.controller, ND_SMD_CTRL_ECC_DISC, "default controller is ND_SMD_CTRL_ECC_DISC");
+
+    /* And the boot primitive works on the default: a single +7 write of 002000
+     * loads the full 1024 count (not 0 as it would on a flip-flop card). */
+    wreg(&r, R_CONTROL, cw(0, 0, 0));   /* select unit 0, CWR=0 */
+    wreg(&r, R_LOAD_WC, 02000);         /* ONE write */
+    CHECK_EQ(r.smd.word_counter, 02000, "default ECC: single +7 write loads full 1024 count");
+    CHECK_EQ(r.smd.word_counter_hi, 0, "default ECC: HI count byte stays 0");
+}
+
+/* The 15MHz model still REQUIRES two writes: a single +7 write must
  * leave the count at 0 (HI byte only). This pins the divergence the boot hinges
  * on - the exact behavior that makes the ECC model necessary. */
 static void test_15mhz_single_write_is_zero(void)
@@ -965,7 +995,10 @@ static void test_15mhz_single_write_is_zero(void)
     static rig r;
     printf("test_15mhz_single_write_is_zero\n");
     rig_init(&r, 0);
-    CHECK(nd_smd_has_flipflops(&r.smd), "default model is 15MHz (has flip-flops)");
+    /* Select the 15MHz card explicitly (the default is now the single-write ECC
+     * card); this test pins the two-write requirement that model still has. */
+    nd_smd_set_controller(&r.smd, ND_SMD_CTRL_SMD_15MHZ);
+    CHECK(nd_smd_has_flipflops(&r.smd), "15MHz model has flip-flops");
 
     wreg(&r, R_CONTROL, cw(0, 0, 0));        /* select unit 0, CWR=0            */
     wreg(&r, R_LOAD_WC, 02000);              /* ONE write -> HI byte only       */
@@ -983,8 +1016,10 @@ static void test_controller_discriminator_bit(void)
     static rig r;
     printf("test_controller_discriminator_bit\n");
 
-    /* 15MHz SMD (default): seek-condition bit 12 set, ECC-pattern bit 14 clear. */
+    /* 15MHz SMD: seek-condition bit 12 set, ECC-pattern bit 14 clear. (Default
+     * is now the ECC card, so select the 15MHz card explicitly.) */
     rig_init(&r, 0);
+    nd_smd_set_controller(&r.smd, ND_SMD_CTRL_SMD_15MHZ);
     wreg(&r, R_CONTROL, cw(0, 0, 0));   /* select unit 0 so reads report */
     CHECK(rreg(&r, R_SEEK) & (1u << 12), "15MHz SMD: seek-condition bit 12 SET (is-SMD)");
     wreg(&r, R_CONTROL, cw(0, 0, CW_CWR));           /* CWR=1 -> +4 = ECC pattern */
@@ -1020,6 +1055,7 @@ int main(void)
     test_dma_error_isolation();
     test_mass_autoload();
     test_mass_autoload_ecc();
+    test_default_is_ecc();
     test_15mhz_single_write_is_zero();
     test_controller_discriminator_bit();
 

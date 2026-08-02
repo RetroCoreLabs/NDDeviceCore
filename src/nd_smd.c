@@ -1166,14 +1166,16 @@ bool nd_smd_init(nd_smd *s,
     s->dma   = dma;
     s->store = store;
 
-    /* Default controller model: 15MHz SMD (register-load flip-flops ON) - this
-     * is exactly the pre-existing behavior, so no existing caller or the
-     * equivalence gate changes. Override with nd_smd_set_controller (e.g. to
-     * ND_SMD_CTRL_ECC_DISC for the single-write boot device). Set here, not in
-     * smd_reset: the controller model is a hardware property (which card), so it
-     * must survive MASTER CLEAR / device clear. */
-    s->controller    = ND_SMD_CTRL_SMD_15MHZ;
-    s->has_flipflops = true;
+    /* Default controller model: ECC / BIG-DISC (register-load flip-flops OFF,
+     * SINGLE-write registers). This is the card that BOOTS - the mass-storage
+     * microcode writes the word counter ONCE with 002000, which loads 1024 only
+     * on a single-write card. The RTL (ND_SMD.v HAS_WC_FLIPFLOP) defaults to the
+     * same 0, so C and Verilog agree by default. Override with
+     * nd_smd_set_controller(..., ND_SMD_CTRL_SMD_15MHZ) for the two-write 15MHz
+     * card. Set here, not in smd_reset: the controller model is a hardware
+     * property (which card), so it must survive MASTER CLEAR / device clear. */
+    s->controller    = ND_SMD_CTRL_ECC_DISC;
+    s->has_flipflops = false;
 
     smd_reset(&s->base);
     return true;

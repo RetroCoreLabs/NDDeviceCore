@@ -169,9 +169,9 @@ typedef enum
  */
 typedef enum
 {
-    ND_SMD_CTRL_SMD_15MHZ = 0, /**< ND632: HI/LO flip-flop, 24-bit regs (default) */
+    ND_SMD_CTRL_SMD_15MHZ = 0, /**< ND632: HI/LO flip-flop, 24-bit regs           */
     ND_SMD_CTRL_SMD_10MHZ,     /**< 10MHz SMD: also flip-flops (per the oracle)   */
-    ND_SMD_CTRL_ECC_DISC,      /**< ECC disk controller: single-write, no flip-flops */
+    ND_SMD_CTRL_ECC_DISC,      /**< ECC disk controller: single-write, no flip-flops (DEFAULT) */
     ND_SMD_CTRL_BIG_DISC       /**< BIG DISC controller: single-write, no flip-flops */
 } nd_smd_controller;
 
@@ -210,10 +210,11 @@ typedef struct nd_smd
      * has_flipflops is DERIVED from controller and is the single hot-path
      * predicate the register handlers test. It is a hardware property (which
      * card), so it is set at init / via nd_smd_set_controller and is NOT
-     * cleared by reset (MASTER CLEAR). Default: 15MHz (has_flipflops = true),
-     * i.e. exactly the pre-existing behavior. The equivalent RTL knob is the
-     * ND_SMD.v `has_wc_flipflop` strap input; the two MUST agree per instance. */
-    nd_smd_controller controller;    /**< selected card model (default 15MHz)  */
+     * cleared by reset (MASTER CLEAR). Default: ECC single-write
+     * (has_flipflops = false) - the card that boots the SMD image. The
+     * equivalent RTL knob is the ND_SMD.v HAS_WC_FLIPFLOP parameter (also
+     * defaulting to 0); the two MUST agree per instance. */
+    nd_smd_controller controller;    /**< selected card model (default ECC)    */
     bool              has_flipflops; /**< 15/10MHz -> true; ECC/BIG -> false    */
 
     /* --- status register flags (status word bits) --------------------- */
@@ -282,7 +283,9 @@ typedef struct nd_smd
 } nd_smd;
 
 /**
- * Initialise an SMD controller core (always the 15MHz / flip-flop variant).
+ * Initialise an SMD controller core. Defaults to the ECC / single-write model
+ * (no register flip-flops) - the card that boots the SMD image. Call
+ * nd_smd_set_controller(..., ND_SMD_CTRL_SMD_15MHZ) for the two-write 15MHz card.
  *
  * @param s          instance to initialise (not allocated by this call)
  * @param thumbwheel 0 -> base 01540 ident 017; 1 -> base 01550 ident 020;
@@ -303,7 +306,7 @@ bool nd_smd_init(nd_smd *s,
 
 /**
  * Select the controller model at runtime (default after nd_smd_init is
- * ND_SMD_CTRL_SMD_15MHZ). Sets s->controller and derives s->has_flipflops.
+ * ND_SMD_CTRL_ECC_DISC). Sets s->controller and derives s->has_flipflops.
  * Call after nd_smd_init. Safe to call again; a NULL s is ignored.
  *
  * This is deliberately a post-init setter rather than an nd_smd_init argument:
