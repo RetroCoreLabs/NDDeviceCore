@@ -391,6 +391,12 @@ static void smd_execute_go(nd_smd *s)
     if (!s->disk_selected)
         return;
 
+    /* illegal-load (b5) is PER-OPERATION: clear it at the start of each GO so a
+     * prior operation's illegal load does not contaminate this one's status.
+     * DISC-TEMA item 5 (the nd100x/RetroCore oracles wrongly latch it until
+     * device-clear). */
+    s->illegal_load = false;
+
     /* --- attach check (oracle: HandleError(NO_DISK_ATTACHED)) ----------- */
     if (!smd_unit_info(s, s->selected_unit, &image_bytes, &read_only, &attached) ||
         !attached)
@@ -431,6 +437,12 @@ static void smd_execute_go(nd_smd *s)
          (uint32_t)sector >= s->geo_spt))
     {
         s->address_mismatch = true;
+        /* DISC-TEMA (Read-Seek-Condition test): an illegal block address must
+         * also raise seek-error (seek-condition b11) - "address greater than the
+         * maximum number of tracks" is a seek-error condition (ND-11.020.01
+         * sec.2.3). Cleared only by M7 return-to-zero. See
+         * docs/design/DISC-TEMA-CONFORMANCE.md item 6. */
+        s->seek_error = true;
         smd_handle_error(s);
         return;
     }
@@ -548,20 +560,22 @@ static void smd_read_end(nd_smd *s)
     smd_set_interrupt(s, s->int_enabled);
 }
 
-/* HandleError: end an operation in error.
- * DIVERGENCE from the oracle (do NOT "correct" this back): the nd100x
- * HandleError (deviceSMD.c:1195-1241) sets ONLY the single status bit for the
- * error code and leaves active(bit2)/ready(bit3)/onCylinder(bit14)/the flip-flops
- * untouched and raises NO interrupt - on a real guest that HANGS (ExecuteGO
- * returns with no completion to release the poll). We instead clear ready +
- * active, clear the flip-flops, force the selected disk not-ready(bit13) /
- * off-cylinder(bit14), and raise the level-11 interrupt IFF error interrupts are
- * enabled, so the guest always makes progress. The specific error status bit
+/* HandleError: end an operation in error. This MIRRORS the primary oracle -
+ * RetroCore's NDBusDiscControllerSMD.cs HandleError (lines 1668-1686), which
+ * nd_smd was ported from: clear ready + active, ClearFlipFlops, force the
+ * selected disk not-ready(bit13) / off-cylinder(bit14), and raise the level-11
+ * interrupt IFF error interrupts are enabled. The specific error status bit
  * (illegalLoad / addressMismatch / ...) is set by the caller before this runs.
- * NOTE this therefore also sets bit13 / clears bit14 on error types where the
- * oracle would not (e.g. illegal-load, address-mismatch) - a deliberate part of
- * the anti-hang behavior, NOT oracle-faithful. See ISSUE-1 in the register
- * audit; whether to narrow these side effects per the TPE log is an open item. */
+ *
+ * The nd100x C reference's HandleError (deviceSMD.c:1195-1241) is DIFFERENT - it
+ * sets only the one status bit and leaves active/ready untouched. Where the two
+ * oracles diverge the C# (RetroCore) wins, so nd_smd follows RetroCore here.
+ *
+ * CONFORMANCE GAP (DISC-TEMA, see docs/design/DISC-TEMA-CONFORMANCE.md ISSUE 1):
+ * for an ILLEGAL LOAD (load a register while active), DISC-TEMA requires active
+ * to STAY SET (set only bit5, discard the write). BOTH RetroCore AND nd_smd
+ * clear active here - a 4-way alignment fix to apply to both, validated on
+ * nd100x-green, NOT a change to make in nd_smd alone. */
 static void smd_handle_error(nd_smd *s)
 {
     s->ready_for_transfer = false;
@@ -701,8 +715,15 @@ static void smd_write_core_address(nd_smd *s, uint16_t value)
 {
     if (s->active)
     {
+        /* DISC-TEMA (Status Register bits test): an illegal load (loading a
+         * transfer register while active) sets illegal-load (b5) + OR (b4) and
+         * DISCARDS the write, but the controller stays ACTIVE (b2) - the in-flight
+         * transfer must not be aborted. So NOT smd_handle_error here (which would
+         * clear active). b5 is per-operation - cleared at the next GO
+         * (smd_execute_go). See docs/design/DISC-TEMA-CONFORMANCE.md item 5.
+         * NOTE: the RetroCore oracle currently calls HandleError here too and must
+         * take the same fix to stay aligned. */
         s->illegal_load = true;
-        smd_handle_error(s);
         return;
     }
 
@@ -1010,11 +1031,12 @@ static void smd_write(nd_device *dev, uint32_t address, uint16_t value)
         break;
 
     case REG_LOAD_BLOCK:
-        /* Loading a register while active is an illegal load (status bit 5). */
+        /* Illegal load (see smd_write_core_address): set b5, discard the write,
+         * keep the controller ACTIVE - do NOT smd_handle_error. Per DISC-TEMA
+         * item 5. */
         if (s->active)
         {
             s->illegal_load = true;
-            smd_handle_error(s);
             return;
         }
         if (s->cwr_bit)

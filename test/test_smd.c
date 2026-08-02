@@ -599,8 +599,38 @@ static void test_illegal_load(void)
     uint16_t st = rreg(&r, R_STATUS);
     CHECK(st & ST_ILLEGAL, "illegalLoad set when loading a register while active");
     CHECK(st & ST_INCL_OR, "inclusive-or error bit set on illegal load");
+    /* DISC-TEMA item 5: the illegal load must NOT abort the transfer - active
+     * (b2) stays set and the in-flight read continues. */
+    CHECK(st & ST_ACTIVE, "illegal load keeps the controller ACTIVE (DISC-TEMA)");
+    CHECK(r.smd.active, "illegal load does not abort the in-flight transfer");
 
-    rig_run(&r); /* drain the aborted transfer's outstanding request */
+    rig_run(&r); /* the (still-running) transfer completes normally */
+
+    /* illegal-load is per-operation: a fresh GO clears b5. */
+    CHECK(r.smd.illegal_load, "illegal_load still latched before the next GO");
+    smd_program(&r, 0, 2000, 0, 0, 1, 512);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    CHECK(!r.smd.illegal_load, "illegal_load cleared at the start of the next GO");
+    rig_run(&r);
+}
+
+/* DISC-TEMA item 6: an illegal (out-of-range) block address must raise BOTH
+ * address-mismatch (status b8) and seek-error (seek-condition b11). */
+static void test_seek_error_on_illegal_address(void)
+{
+    static rig r;
+    printf("test_seek_error_on_illegal_address\n");
+    rig_init(&r, 0);
+
+    /* Cylinder 9999 is well beyond the 38MB geometry (max 411). */
+    smd_program(&r, 0, 2000, 9999 /*cyl*/, 0, 0, 512);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+
+    uint16_t seek = rreg(&r, R_SEEK);
+    CHECK(seek & (1u << 11), "seek-error (seek-cond b11) set on illegal block address");
+    uint16_t st = rreg(&r, R_STATUS);
+    CHECK(st & (1u << 8), "address-mismatch (status b8) set on illegal block address");
 }
 
 static void test_seek_ops(void)
@@ -981,6 +1011,7 @@ int main(void)
     test_write_transfer();
     test_disk_not_ready();
     test_illegal_load();
+    test_seek_error_on_illegal_address();
     test_seek_ops();
     test_no_interrupt_when_disabled();
     test_device_clear();
