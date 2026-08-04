@@ -429,12 +429,281 @@ static void test_detectors_have_teeth(void)
     CHECK(!drv_canaries_ok(&d), "canary check detects a stomp (teeth)");
 }
 
+/* ====================================================================== *
+ *  REAL controllers: SMD and Winchester on the SAME interrupt level      *
+ * ====================================================================== *
+ * The two synthetic drivers above deliberately have no identity, so they
+ * cannot catch the failure mode that matters once TWO REAL disc cores are
+ * installed in one machine: both answer INTERRUPT LEVEL 11.
+ *
+ *   floppy DMA   1560-1567  ident 021
+ *   SMD 15MHz    1540-1547  ident 017
+ *   Winchester    500-507   ident 001
+ *
+ * If either core answers an IDENT PL11 that it did not raise, it steals the
+ * other's interrupt and the guest services the wrong device. That is a
+ * one-line mistake (comparing the LEVEL NUMBER instead of testing the
+ * pending-interrupt bit) and nothing else in this suite would see it.
+ *
+ * This section installs both REAL cores on ONE shared nd_dma_engine and ONE
+ * shared nd_storage_queue and checks identity, IDENT arbitration, and that
+ * concurrent transfers keep the single-bus-master invariant with no
+ * cross-contamination.
+ */
+
+#include "nd_smd.h"
+#include "nd_winchester.h"
+
+#define RC_UNITS        2u
+#define RC_SMD_BYTES    37877760u   /* 5 * 18 * 411 * 1024 - the 38 MB SMD  */
+#define RC_WD_BYTES     32117760u   /* 5 *  9 * 697 * 1024 - the 32 MB Wren */
+#define RC_L11          ((uint16_t)(1u << 11))
+
+/* A storage backend that SYNTHESISES data from the request position, so it
+ * needs no backing array and can serve any LBA either card asks for. Word W
+ * of the media reads back as pat(unit, W) - the same helper the synthetic
+ * drivers use, so a byte that leaked from the other transfer is unmistakable. */
+typedef struct
+{
+    nd_storage_request *cur;
+    int latency;
+} rc_store;
+
+static bool rc_st_start(void *ctx, nd_storage_request *req)
+{
+    rc_store *s = (rc_store *)ctx;
+    if (s->cur != NULL)
+        return false;               /* backend serialises: one at a time */
+    s->cur     = req;
+    s->latency = STORE_LATENCY;
+    return true;
+}
+
+static bool rc_st_poll(void *ctx, nd_storage_request *req)
+{
+    rc_store *s = (rc_store *)ctx;
+    if (s->cur != req)
+        return false;
+    if (--s->latency > 0)
+        return false;
+    s->cur = NULL;
+
+    if (req->op == ND_STORAGE_READ_BLOCK && req->buffer != NULL)
+    {
+        /* The cores read BIG-ENDIAN media bytes, so lay the pattern down as
+         * bytes and let the core pack it - that also exercises the packing. */
+        uint32_t words = req->byte_count / 2u;
+        uint32_t base  = (uint32_t)(req->position / 2u);
+        uint8_t *b     = req->buffer;
+        uint32_t i;
+        for (i = 0; i < words; i++)
+        {
+            uint16_t v = pat(req->unit, base + i);
+            b[2u * i]      = (uint8_t)(v >> 8);
+            b[2u * i + 1u] = (uint8_t)(v & 0xFFu);
+        }
+    }
+    req->result = (int32_t)req->byte_count;
+    req->error  = false;
+    req->done   = true;
+    return true;
+}
+
+static bool rc_st_busy(void *ctx) { return ((rc_store *)ctx)->cur != NULL; }
+
+static bool rc_st_info(void *ctx, uint8_t unit, uint64_t *sz, bool *ro, bool *att)
+{
+    (void)ctx;
+    if (unit >= RC_UNITS)
+        return false;
+    /* Both cards see a unit of their own smallest tabled geometry. The size is
+     * per-CARD, not per-unit, but a single backend cannot tell them apart -
+     * so use the SMD size, which is larger, and let the Winchester pick its
+     * largest geometry. Neither test below depends on which one is chosen;
+     * they depend on the two transfers landing in their own memory. */
+    if (sz)  *sz  = RC_SMD_BYTES;
+    if (ro)  *ro  = false;
+    if (att) *att = true;
+    return true;
+}
+
+static void test_real_controllers_coexist(void)
+{
+    static fake_bus  bus;
+    static rc_store  store;
+    nd_storage_dev   sdev;
+    nd_dma_engine    eng;
+    nd_storage_queue queue;
+    static nd_smd        smd;
+    static nd_winchester wd;
+    nd_device *dsmd;
+    nd_device *dwd;
+    int guard;
+    uint32_t i;
+
+    memset(&bus, 0, sizeof(bus));
+    memset(&store, 0, sizeof(store));
+
+    sdev.start = rc_st_start;
+    sdev.poll  = rc_st_poll;
+    sdev.busy  = rc_st_busy;
+    sdev.info  = rc_st_info;
+    sdev.ctx   = &store;
+
+    nd_dma_engine_init(&eng, &FAKE_HAL, &bus);
+    nd_storage_queue_init(&queue, &sdev);
+
+    CHECK(nd_smd_init(&smd, 0, &FAKE_HAL, &bus, &eng, &queue),
+          "SMD core initialised on the shared engine and queue");
+    CHECK(nd_winchester_init(&wd, 0, &FAKE_HAL, &bus, &eng, &queue),
+          "Winchester core initialised on the SAME engine and queue");
+
+    dsmd = nd_smd_device(&smd);
+    dwd  = nd_winchester_device(&wd);
+
+    /* ---- 1. distinct identity on a shared level ------------------------ */
+    CHECK_EQ(dsmd->int_level, 11, "SMD is on interrupt level 11");
+    CHECK_EQ(dwd->int_level,  11, "Winchester is on interrupt level 11 too");
+    CHECK(dsmd->ident_code != dwd->ident_code,
+          "the two cards have DIFFERENT ident codes on that shared level");
+    CHECK_EQ(dsmd->ident_code, 017, "SMD ident 17 (octal)");
+    CHECK_EQ(dwd->ident_code,  001, "Winchester ident 1");
+
+    /* ---- 2. no IOX address overlap ------------------------------------- */
+    CHECK(dwd->end_address < dsmd->start_address ||
+          dsmd->end_address < dwd->start_address,
+          "the two address blocks do not overlap");
+    CHECK(!nd_device_claims(dsmd, dwd->start_address),
+          "SMD does not claim the Winchester's base address");
+    CHECK(!nd_device_claims(dwd, dsmd->start_address),
+          "Winchester does not claim the SMD's base address");
+
+    /* ---- 3. IDENT arbitration: only the card that raised it answers ---- *
+     * Arm the WINCHESTER only, by enabling its interrupt on an idle
+     * controller (sec 4.1). The SMD has raised nothing. */
+    dwd->vt->write(dwd, dwd->start_address + 5, 0x0001);   /* control: int enable */
+    CHECK((dwd->interrupt_bits & RC_L11) != 0, "Winchester raised level 11");
+    CHECK((dsmd->interrupt_bits & RC_L11) == 0, "SMD raised nothing");
+
+    CHECK_EQ(dsmd->vt->ident(dsmd, 11), 0,
+             "the SMD must NOT answer an IDENT it did not raise");
+    CHECK_EQ(dwd->vt->ident(dwd, 11), 001,
+             "the Winchester answers its own IDENT with code 1");
+    CHECK((dwd->interrupt_bits & RC_L11) == 0, "IDENT cleared the Winchester's line");
+
+    /* Now the other way round: arm the SMD only. A control word with the
+     * interrupt enable and no GO leaves it ready and interrupting. */
+    dsmd->vt->write(dsmd, dsmd->start_address + 5, 0x0001);
+    CHECK((dsmd->interrupt_bits & RC_L11) != 0, "SMD raised level 11");
+    CHECK((dwd->interrupt_bits & RC_L11) == 0, "Winchester raised nothing");
+
+    CHECK_EQ(dwd->vt->ident(dwd, 11), 0,
+             "the Winchester must NOT answer an IDENT it did not raise");
+    CHECK_EQ(dsmd->vt->ident(dsmd, 11), 017,
+             "the SMD answers its own IDENT with code 17");
+
+    /* Both armed at once: each answers with its OWN code and clears only its
+     * own line - the daisy chain resolves them one at a time. */
+    dsmd->vt->write(dsmd, dsmd->start_address + 5, 0x0001);
+    dwd->vt->write(dwd, dwd->start_address + 5, 0x0001);
+    CHECK((dsmd->interrupt_bits & RC_L11) != 0 &&
+          (dwd->interrupt_bits & RC_L11) != 0, "both cards pending on level 11");
+
+    CHECK_EQ(dwd->vt->ident(dwd, 11), 001, "Winchester answers first IDENT");
+    CHECK((dsmd->interrupt_bits & RC_L11) != 0,
+          "the SMD is STILL pending - one IDENT clears one card only");
+    CHECK_EQ(dsmd->vt->ident(dsmd, 11), 017, "the SMD answers the next IDENT");
+    CHECK((dsmd->interrupt_bits & RC_L11) == 0 &&
+          (dwd->interrupt_bits & RC_L11) == 0, "both lines now clear");
+
+    /* ---- 4. concurrent transfers over the shared engine and queue ------ *
+     * SMD reads 256 words into RAM at 0x0400 from its CHS(0,0,2);
+     * Winchester reads 256 words into RAM at 0x0800 from cylinder 0
+     * sector 4. Different media positions, so different patterns - a byte
+     * that crossed over is unmistakable. Both are started before either is
+     * pumped, so they genuinely contend. */
+    {
+        const uint32_t SMD_MEM = 0x0400u, WD_MEM = 0x0800u;
+        const uint32_t WORDS   = 256u;
+        uint32_t smd_base, wd_base;
+
+        /* SMD: core address (HI then LO on a flip-flop card; the default is
+         * the single-write ECC model, so ONE write carries the whole value),
+         * block address I (head b8-15, sector b0-7), word count, then GO. */
+        dsmd->vt->write(dsmd, dsmd->start_address + 1, (uint16_t)SMD_MEM);
+        dsmd->vt->write(dsmd, dsmd->start_address + 3, 0x0002); /* head 0, sector 2 */
+        dsmd->vt->write(dsmd, dsmd->start_address + 7, (uint16_t)WORDS);
+        dsmd->vt->write(dsmd, dsmd->start_address + 5,
+                        (uint16_t)(0x0004u | (0u << 7) | (0u << 11))); /* GO, M0 */
+
+        /* Winchester: memory address HI then LO, block address
+         * (cylinder b15-5, sector b4-0), word count in ONE write, then GO. */
+        dwd->vt->write(dwd, dwd->start_address + 1, 0x0000);        /* HI */
+        dwd->vt->write(dwd, dwd->start_address + 1, (uint16_t)WD_MEM); /* LO */
+        dwd->vt->write(dwd, dwd->start_address + 3, 0x0004);        /* cyl 0, sect 4 */
+        dwd->vt->write(dwd, dwd->start_address + 7, (uint16_t)WORDS);
+        dwd->vt->write(dwd, dwd->start_address + 5, 0x0004);        /* GO, M0 */
+
+        /* Pump both to completion. */
+        guard = 0;
+        while ((smd.phase != ND_SMD_PHASE_IDLE ||
+                wd.phase  != ND_WD_PHASE_IDLE  ||
+                !nd_dma_engine_idle(&eng) ||
+                !nd_storage_queue_idle(&queue)) && guard < 2000000)
+        {
+            dsmd->vt->tick(dsmd);
+            dwd->vt->tick(dwd);
+            nd_dma_engine_tick(&eng);
+            nd_storage_queue_tick(&queue);
+            guard++;
+        }
+        CHECK(guard < 2000000, "both real controllers completed - no starvation");
+
+        /* THE invariant: one bus master. The engine must never have issued a
+         * dma_start while another word was in flight. */
+        CHECK_EQ(bus.concurrent_start_attempts, 0,
+                 "single bus master held with two REAL controllers contending");
+
+        /* Each transfer's own pattern, and only its own. The media word for a
+         * transfer starting at byte position P is P/2. */
+        smd_base = (2u * 1024u) / 2u;          /* SMD LBA 2, 1024-byte sectors */
+        wd_base  = (4u * 1024u) / 2u;          /* WD  LBA 4, 1024-byte sectors */
+
+        for (i = 0; i < WORDS; i++)
+        {
+            if (bus.ram[SMD_MEM + i] != pat(0, smd_base + i))
+            {
+                CHECK(false, "SMD region holds its own pattern, uncontaminated");
+                break;
+            }
+        }
+        if (i == WORDS)
+            CHECK(true, "SMD region holds its own pattern, uncontaminated");
+
+        for (i = 0; i < WORDS; i++)
+        {
+            if (bus.ram[WD_MEM + i] != pat(0, wd_base + i))
+            {
+                CHECK(false, "Winchester region holds its own pattern, uncontaminated");
+                break;
+            }
+        }
+        if (i == WORDS)
+            CHECK(true, "Winchester region holds its own pattern, uncontaminated");
+
+        /* Neither ran past its word count into the other's region. */
+        CHECK_EQ(bus.ram[SMD_MEM + WORDS], 0, "SMD did not overrun its word count");
+        CHECK_EQ(bus.ram[WD_MEM + WORDS], 0, "Winchester did not overrun its word count");
+    }
+}
+
 int main(void)
 {
     printf("=== NDDeviceCore: MULTI-CONTROLLER CONTENTION ===\n");
 
     test_two_drivers_contend();
     test_detectors_have_teeth();
+    test_real_controllers_coexist();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");

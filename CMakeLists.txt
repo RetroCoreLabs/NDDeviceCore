@@ -22,6 +22,7 @@ add_library(nddevicecore STATIC
     src/nd_char.c
     src/nd_floppy_dma.c
     src/nd_smd.c
+    src/nd_winchester.c
     src/nd_terminal.c
     src/nd_lineprinter.c
 )
@@ -77,6 +78,17 @@ if(NDDEVICECORE_BUILD_TESTS)
     target_link_libraries(test_smd PRIVATE nddevicecore)
     add_test(NAME smd COMMAND test_smd)
 
+    add_executable(test_winchester test/test_winchester.c)
+    target_link_libraries(test_winchester PRIVATE nddevicecore)
+    add_test(NAME winchester COMMAND test_winchester)
+
+    # Cross-check driver: walks the shared conformance sequence and prints a
+    # canonical trace. Its counterpart is nd100x tests/wd_trace.c; diffing the
+    # two traces is what proves the port is bit-identical. Not an add_test -
+    # it has no verdict of its own, the DIFF is the verdict.
+    add_executable(wd_trace test/wd_trace.c)
+    target_link_libraries(wd_trace PRIVATE nddevicecore)
+
     add_executable(test_terminal test/test_terminal.c)
     target_link_libraries(test_terminal PRIVATE nddevicecore)
     add_test(NAME terminal COMMAND test_terminal)
@@ -86,7 +98,7 @@ if(NDDEVICECORE_BUILD_TESTS)
     add_test(NAME lineprinter COMMAND test_lineprinter)
 
     # A test that can pass silently can fail silently (nd-120 convention).
-    set_tests_properties(tape400 demo_dma dma storage char floppy smd terminal lineprinter PROPERTIES
+    set_tests_properties(tape400 demo_dma dma storage char floppy smd winchester terminal lineprinter PROPERTIES
         PASS_REGULAR_EXPRESSION "TB_RESULT: PASS"
         FAIL_REGULAR_EXPRESSION "TB_RESULT: FAIL"
     )
