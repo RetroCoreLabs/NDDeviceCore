@@ -1,7 +1,7 @@
 # NDDeviceCore ⇄ ND-120 Verilator RTL Equivalence Gate — Scoping
 
 **Status: SCOPING (read-only survey, 2026-07-18). Nothing in the nd-120 tree was modified.**
-Sources surveyed: `E:\Dev\Repos\Ronny\nd-120\Verilog\simDevices\{NDBus.cpp,NDBus.h,NDDevices.h}`,
+Sources surveyed: `Verilog/simDevices/{NDBus.cpp,NDBus.h,NDDevices.h}`,
 `runSim\Makefile`, `runSim\Run120.cpp` (referenced), `ND-BUS-DEVICES\` tree.
 
 ---

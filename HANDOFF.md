@@ -8,10 +8,10 @@ whole point: prove device logic against the real CPU RTL before it touches hardw
 Repos:
 - `E:\Dev\Ronny\NDDeviceCore` — portable cores (this repo). Pushed to `github.com/HackerCorpLabs/NDDeviceCore` (main).
 - `E:\Dev\Ronny\NDModulE` — the RP2350 card (firmware + KiCad + docs). Pushed to `HackerCorpLabs/NDModulE`.
-- `E:\Dev\Repos\Ronny\nd-120\Verilog` — the ND-120 RTL + Verilator gate (Ronny's active repo — CPU-boot work in progress; DO NOT touch its working tree).
+- `Verilog` — the ND-120 RTL + Verilator gate (Ronny's active repo — CPU-boot work in progress; DO NOT touch its working tree).
 
 ## Oracle & references (never invent register semantics)
-- **AUTHORITATIVE oracle = the C# RetroCore** `E:\Dev\Repos\Ronny\RetroCore\Emulated.HW\ND\CPU\NDBUS\*.cs`. Where refs disagree, C# wins; mark `DIVERGENCE:` in code.
+- **AUTHORITATIVE oracle = the C# RetroCore** `$ND_REPOS/RetroCore/Emulated.HW/ND/CPU/NDBUS/*.cs`. Where refs disagree, C# wins; mark `DIVERGENCE:` in code.
 - Cross-check = the C emulator `~/repos/nd100x/src/devices/` (WSL). It is a derivative, not authoritative.
 
 ## Architecture (settled)
