@@ -97,7 +97,7 @@ there. Without the gate there is no reason to trust the cores, so they wait.
 
 ## Consumers
 
-- **[NDModulE](https://github.com/HackerCorpLabs/NDModulE)** — the RP2350
+- **[NDModulE](https://github.com/RetroCoreLabs/LOKI)** — the RP2350
   controller card: firmware, KiCad hardware, design docs. Submodules this repo.
 - **[nd-120](https://github.com/RonnyA/nd-120)** — ND-120 CPU in Verilog.
   Submodules this repo at `Verilog/ND-BUS-DEVICES/portable` and gates it with
