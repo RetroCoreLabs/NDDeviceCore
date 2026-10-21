@@ -162,10 +162,7 @@ static bool smd_unit_info(nd_smd *s, uint8_t unit,
 /* --- flip-flop / error clearing (oracle ClearFlipFlops / ClearErrors) --- */
 static void smd_clear_flipflops(nd_smd *s)
 {
-    s->maw_ff     = false;
-    s->mar_ff     = false;
-    s->wcw_ff     = false;
-    s->wcr_ff     = false;
+    s->ma_wc_ff   = false;
     s->wc_eccw_ff = false;
 }
 
@@ -668,9 +665,11 @@ static void smd_storage_complete(void *requester, nd_storage_request *req)
 
 /* --- register writes --------------------------------------------------- */
 
-/* Load Core Address (+1, CWR=0): two writes, HI 8 bits then LO 16, via the maw
- * flip-flop. Initial maw_ff == false selects the HI branch first (the 15MHz
- * card always has flip-flops). Loading while active is an illegal load. */
+/* Load Core Address (+1, CWR=0), through the memory address / word count
+ * flip-flop ma_wc_ff (see nd_smd.h). The first access of a pair loads all 24
+ * bits - bits 16-23 from A bits 0-7 (through the 11B byte swapper on card
+ * 3044), bits 0-15 from A; the second loads bits 0-15 only. Loading while
+ * active is an illegal load. */
 static void smd_write_core_address(nd_smd *s, uint16_t value)
 {
     if (s->active)
@@ -680,31 +679,21 @@ static void smd_write_core_address(nd_smd *s, uint16_t value)
         return;
     }
 
-    if (s->maw_ff)
-    {
-        s->core_address = value;       /* second write: LO 16 bits */
-        s->maw_ff = false;
-    }
-    else
-    {
-        s->core_address_hi = (uint16_t)(value & 0xFFu); /* first write: HI 8 */
-        s->maw_ff = true;
-    }
+    if (!s->ma_wc_ff)
+        s->core_address_hi = (uint16_t)(value & 0xFFu);
+    s->core_address = value;
+    s->ma_wc_ff = !s->ma_wc_ff;
 }
 
-/* Load Word Counter (+7, CWR=0): two writes, HI 8 bits then LO 16, via wcw. */
+/* Load Word Counter (+7, CWR=0): the same flip-flop and the same load as the
+ * core address. The ND-120 mass-storage microcode's single +7 write of 002000
+ * therefore leaves 00 002000 = 1024 words. */
 static void smd_write_word_counter(nd_smd *s, uint16_t value)
 {
-    if (s->wcw_ff)
-    {
-        s->word_counter = value;       /* second write: LO 16 bits */
-        s->wcw_ff = false;
-    }
-    else
-    {
-        s->word_counter_hi = (uint16_t)(value & 0xFFu); /* first write: HI 8 */
-        s->wcw_ff = true;
-    }
+    if (!s->ma_wc_ff)
+        s->word_counter_hi = (uint16_t)(value & 0xFFu);
+    s->word_counter = value;
+    s->ma_wc_ff = !s->ma_wc_ff;
 }
 
 /* Load ECC Control (+7, CWR=1): two writes, HI byte then the control word. */
@@ -887,25 +876,16 @@ static uint16_t smd_read(nd_device *dev, uint32_t address)
     switch (nd_device_register(dev, address))
     {
     case REG_MEM_ADDR:
+    {
+        /* Read Word Counter (CWR=1) or Core Address (CWR=0): bits 0-15 on the
+         * first access of a pair, bits 16-23 on the second. One flip-flop
+         * (ma_wc_ff) for both registers, shared with the writes. */
+        bool second = s->ma_wc_ff;
+        s->ma_wc_ff = !s->ma_wc_ff;
         if (s->cwr_bit)
-        {
-            /* Read Word Counter: LO 16 first, then HI 8, via the wcr flip-flop. */
-            if (!s->wcr_ff)
-            {
-                s->wcr_ff = true;
-                return s->word_counter;
-            }
-            s->wcr_ff = false;
-            return s->word_counter_hi;
-        }
-        /* Read Core Address: LO 16 first, then HI 8, via the mar flip-flop. */
-        if (!s->mar_ff)
-        {
-            s->mar_ff = true;
-            return s->core_address;
-        }
-        s->mar_ff = false;
-        return s->core_address_hi;
+            return second ? s->word_counter_hi : s->word_counter;
+        return second ? s->core_address_hi : s->core_address;
+    }
 
     case REG_SEEK_COND:
         if (s->cwr_bit)

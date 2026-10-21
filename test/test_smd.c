@@ -17,7 +17,9 @@
 ** It proves:                                                            **
 **   - addressing / ident / level for all four thumbwheels, bad reject   **
 **   - register multiplexing (CWR bit selects the register meaning)      **
-**   - 24-bit core address + word count flip-flop loading (HI then LO)   **
+**   - 24-bit core address + word count: one shared flip-flop, the first **
+**     write of a pair loads all 24 bits, the second bits 0-15; the       **
+**     mass-storage load (one +7 write of 002000) moves 1024 words        **
 **   - CHS -> LBA (S as-is): a read at C/H/S=0/1/2 lands the sector at    **
 **     LBA 20 (= (0*5+1)*18+2) for the 38MB geometry                     **
 **   - M0 read: correct big-endian sectors reach ND RAM (spanning >1 DMA **
@@ -340,11 +342,12 @@ static void smd_program(rig *r, unsigned unit, uint32_t mem,
     /* Select the unit, CWR=0 (also presets ready-for-transfer). */
     wreg(r, R_CONTROL, cw(unit, 0, 0));
 
-    /* Core address: HI 8 bits then LO 16 (maw flip-flop). */
+    /* Core address: two writes (ma_wc_ff): the first loads all 24 bits,
+     * the second bits 0-15. */
     wreg(r, R_LOAD_MEM, (uint16_t)((mem >> 16) & 0xFFu));
     wreg(r, R_LOAD_MEM, (uint16_t)(mem & 0xFFFFu));
 
-    /* Word count: HI 8 bits then LO 16 (wcw flip-flop). */
+    /* Word count: two writes, same flip-flop and load as above. */
     wreg(r, R_LOAD_WC, (uint16_t)((wc >> 16) & 0xFFu));
     wreg(r, R_LOAD_WC, (uint16_t)(wc & 0xFFFFu));
 
@@ -474,6 +477,107 @@ static void test_flipflop_loading(void)
     wreg(&r, R_CONTROL, cw(0, 0, CW_CWR));
     CHECK_EQ(rreg(&r, R_MEMADDR), 0x2000, "word count LO read first, CWR=1");
     CHECK_EQ(rreg(&r, R_MEMADDR), 0x0001, "word count HI read second, CWR=1");
+}
+
+/* The memory address / word count flip-flop of the 15 MHz card (ma_wc_ff,
+ * nd_smd.h): one flip-flop for both registers, the first write of a pair loads
+ * all 24 bits, the second bits 0-15. From the card 3044 logic diagram
+ * (ND-11.020.01, scan page 118), simulated gate by gate in the nd-120
+ * repository, Logisim/ND-BUS-DEVICES/SMD-3044. Values are octal. */
+static void test_ma_wc_flipflop(void)
+{
+    static rig r;
+    uint32_t i;
+    int mism;
+    uint16_t rd;
+    printf("test_ma_wc_flipflop\n");
+
+    /* ---- the ND-120 mass storage load ('21540&', microcode CSA
+     *      002217-002235) from reset: +1 <- 0 twice, +3 <- 0, +7 <- 002000
+     *      ONCE, +5 <- 4 (GO, M0, unit 0). One +7 write is the first access
+     *      and loads all 24 bits: 00 002000 = 1024 words. */
+    rig_init(&r, 0);
+    for (i = 0; i < 1025u; i++)
+    {
+        uint16_t w = wpat(i);
+        r.store.media[0][2u * i]      = (uint8_t)(w >> 8);
+        r.store.media[0][2u * i + 1u] = (uint8_t)(w & 0xFFu);
+    }
+    for (i = 0; i < 1025u; i++)
+        r.bus.ram[i] = 0xDEADu;
+    wreg(&r, R_LOAD_MEM, 0);
+    wreg(&r, R_LOAD_MEM, 0);
+    wreg(&r, R_LOAD_BLOCK, 0);
+    wreg(&r, R_LOAD_WC, 002000);
+    CHECK_EQ(r.smd.word_counter, 002000, "MASS: word count bits 0-15 = 002000");
+    CHECK_EQ(r.smd.word_counter_hi, 0, "MASS: word count bits 16-23 = 0 (1024 words)");
+    CHECK(r.smd.ma_wc_ff, "MASS: the single +7 write leaves the flip-flop at second");
+    wreg(&r, R_CONTROL, 000004);
+    rig_run(&r);
+    mism = 0;
+    for (i = 0; i < 1024u; i++)
+        if (r.bus.ram[i] != wpat(i)) mism++;
+    CHECK_EQ(mism, 0, "MASS: block 0 lands at ND memory 0-1777");
+    CHECK_EQ(r.bus.ram[1024], 0xDEADu, "MASS: exactly 1024 words moved");
+    CHECK(!r.smd.ma_wc_ff, "MASS: end of transfer resets the flip-flop");
+
+    /* ---- the first write loads all 24 bits ------------------------- */
+    rig_init(&r, 0);
+    wreg(&r, R_CONTROL, cw(0, 0, 0));
+    (void)rreg(&r, R_STATUS);               /* status read -> first access */
+    wreg(&r, R_LOAD_WC, 000401);
+    CHECK_EQ(r.smd.word_counter_hi, 001, "first +7 write: bits 16-23 = A bits 0-7");
+    CHECK_EQ(r.smd.word_counter, 000401, "first +7 write: bits 0-15 = A");
+    wreg(&r, R_LOAD_WC, 000123);
+    CHECK_EQ(r.smd.word_counter, 000123, "second +7 write: bits 0-15 = A");
+    CHECK_EQ(r.smd.word_counter_hi, 001, "second +7 write: bits 16-23 unchanged");
+    (void)rreg(&r, R_STATUS);
+    wreg(&r, R_LOAD_MEM, 000401);
+    CHECK_EQ(r.smd.core_address_hi, 001, "first +1 write: bits 16-23 = A bits 0-7");
+    CHECK_EQ(r.smd.core_address, 000401, "first +1 write: bits 0-15 = A");
+
+    /* ---- one flip-flop for both registers, writes and reads ---------- */
+    (void)rreg(&r, R_STATUS);
+    r.smd.word_counter_hi = 0055;
+    wreg(&r, R_LOAD_MEM, 000012);           /* first access */
+    wreg(&r, R_LOAD_WC, 000034);            /* second: bits 0-15 only */
+    CHECK_EQ(r.smd.core_address_hi, 012, "shared: +1 was the first access");
+    CHECK_EQ(r.smd.word_counter, 000034, "shared: +7 after +1 loads bits 0-15");
+    CHECK_EQ(r.smd.word_counter_hi, 0055, "shared: +7 after +1 leaves bits 16-23");
+    /* Reads have a side effect, so each is taken once into a variable
+     * (CHECK_EQ evaluates its argument again when it prints a failure). */
+    (void)rreg(&r, R_STATUS);
+    rd = rreg(&r, R_MEMADDR);
+    CHECK_EQ(rd, 000012, "shared: memory address read = bits 0-15");
+    wreg(&r, R_CONTROL, cw(0, 0, CW_CWR));
+    rd = rreg(&r, R_MEMADDR);
+    CHECK_EQ(rd, 0055, "shared: word count read after it = bits 16-23");
+
+    /* ---- the ECC control register does not move the flip-flop ------- */
+    wreg(&r, R_CONTROL, cw(0, 0, 0));
+    (void)rreg(&r, R_STATUS);
+    wreg(&r, R_CONTROL, cw(0, 0, CW_CWR));
+    wreg(&r, R_LOAD_WC, 0);                 /* ECC control, CWR=1 */
+    wreg(&r, R_CONTROL, cw(0, 0, 0));
+    wreg(&r, R_LOAD_WC, 001000);
+    CHECK_EQ(r.smd.word_counter_hi, 0, "ECC control write leaves the next +7 a first access");
+    CHECK_EQ(r.smd.word_counter, 001000, "word count after ECC control write");
+
+    /* ---- the block address and control word do not toggle; a status read
+     *      and a device clear reset it ------------------------------------ */
+    (void)rreg(&r, R_STATUS);
+    r.smd.word_counter_hi = 0066;
+    wreg(&r, R_LOAD_MEM, 0);                /* next access is a second */
+    wreg(&r, R_LOAD_BLOCK, 0);
+    wreg(&r, R_CONTROL, cw(0, 0, 0));
+    wreg(&r, R_LOAD_WC, 000777);
+    CHECK_EQ(r.smd.word_counter_hi, 0066, "+3 and +5 do not toggle the flip-flop");
+    (void)rreg(&r, R_STATUS);               /* status read: reset */
+    wreg(&r, R_LOAD_WC, 000402);
+    CHECK_EQ(r.smd.word_counter_hi, 002, "after a status read the next +7 is a first access");
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    wreg(&r, R_LOAD_WC, 000403);
+    CHECK_EQ(r.smd.word_counter_hi, 003, "after a device clear the next +7 is a first access");
 }
 
 static void test_read_transfer(void)
@@ -701,6 +805,7 @@ int main(void)
     test_addressing();
     test_register_multiplex();
     test_flipflop_loading();
+    test_ma_wc_flipflop();
     test_read_transfer();
     test_write_transfer();
     test_disk_not_ready();

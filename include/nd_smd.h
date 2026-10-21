@@ -211,12 +211,19 @@ typedef struct nd_smd
     int32_t  block_address_i;     /**< head b8-15, sector b0-7                */
     int32_t  block_address_ii;    /**< cylinder                               */
 
-    /* --- flip-flops (15MHz card has them; latch HI/LO of the two-word    */
-    /*     address / word-count registers). ClearFlipFlops resets them.    */
-    bool     maw_ff;              /**< memory (core) address WRITE flip-flop  */
-    bool     mar_ff;             /**< memory (core) address READ flip-flop   */
-    bool     wcw_ff;             /**< word-counter WRITE flip-flop           */
-    bool     wcr_ff;             /**< word-counter READ flip-flop            */
+    /* --- flip-flops. ClearFlipFlops resets them.                         */
+    /* ma_wc_ff is the 15 MHz card's memory address / word count flip-flop */
+    /* (4E on card 3044, logic diagram ND-11.020.01 scan page 118; read    */
+    /* gate by gate in the nd-120 repository, Logisim/ND-BUS-DEVICES/      */
+    /* SMD-3044). ONE flip-flop for the core address (+1 write, +0 read    */
+    /* with CWR=0) and the word count (+7 write with CWR=0, +0 read with   */
+    /* CWR=1), writes and reads alike; not toggled by +3, +5 or the ECC    */
+    /* control register. false = the next access is the FIRST of a pair.  */
+    /* The first write loads all 24 bits (bits 16-23 from A bits 0-7,      */
+    /* bits 0-15 from A), the second bits 0-15 only. The first read gives  */
+    /* bits 0-15, the second bits 16-23. Reset by device clear, a status   */
+    /* read and the end of a transfer.                                     */
+    bool     ma_wc_ff;            /**< memory address / word count flip-flop  */
     bool     wc_eccw_ff;         /**< ECC-control WRITE flip-flop            */
 
     /* --- live command geometry (latched on GO from the selected unit) - */
