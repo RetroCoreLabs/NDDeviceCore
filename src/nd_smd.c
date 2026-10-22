@@ -498,14 +498,29 @@ static void smd_execute_go(nd_smd *s)
         break;
 
     case ND_SMD_OP_READ_PARITY:
+        /* M2: the blocks are read from the disk and the words COUNTED, but
+         * "No data transfer to the computer memory is performed" (ND-11.020.01,
+         * "M2: Read parity transfer"). The card ends an M2 on word count zero
+         * (sec 3.7.2: "M1,M2,M3 : SEC x WCZ x FIFOEMPTY"). The address and word
+         * counters are one Am2942 chain stepped together by ENABLE COUNTERS
+         * (card 3044 sheet 3), so mem_addr advances with the count exactly as
+         * in an M0 - only the memory cycle is missing. The CRC compare itself
+         * is not modelled; a media read fault still ends the command through
+         * the same error path as an M0. */
+        if (s->words_left > 0)
+            smd_start_read_chunk(s);
+        else
+            smd_read_end(s);       /* zero-length transfer still completes */
+        break;
+
     case ND_SMD_OP_COMPARE:
     case ND_SMD_OP_WRITE_FORMAT:
     default:
-        /* M2 read-parity / M3 compare / M5 write-format: acknowledged as
+        /* M3 compare / M5 write-format: acknowledged as
          * no-data completions (the oracle reads/compares real data; here we
          * only complete with status + interrupt so the guest proceeds). Left
          * as documented stubs - a compare never reports a mismatch and a
-         * format writes nothing. */
+         * format writes nothing. NOT modelled. */
         smd_read_end(s);
         break;
     }
@@ -617,6 +632,22 @@ static void smd_storage_complete(void *requester, nd_storage_request *req)
         {
             s->disk_unit_not_ready[s->selected_unit] = true; /* READ_ERROR */
             smd_handle_error(s);
+            break;
+        }
+        if (s->device_operation == ND_SMD_OP_READ_PARITY)
+        {
+            /* M2: the block is read and the words counted, but nothing goes
+             * to ND memory. Step the address and word counters as a pair, as
+             * an M0 does after its DMA, and read the next block or finish. */
+            uint32_t n = chunk_words(s);
+            s->mem_addr   += n;
+            s->position   += (uint64_t)n * 2u;
+            s->words_left -= n;
+
+            if (s->words_left > 0)
+                smd_start_read_chunk(s);
+            else
+                smd_read_end(s);
             break;
         }
         /* Raw media bytes are in block_buf; convert to host words, then DMA

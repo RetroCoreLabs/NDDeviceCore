@@ -437,9 +437,11 @@ static void test_read_data(void)
     CHECK_EQ(r.dev->vt->ident(r.dev, 11), 021, "IDENT returns 021 (octal)");
     CHECK_EQ(r.dev->interrupt_bits, 0, "interrupt cleared after IDENT");
 
-    /* Hardware status word: dual-density bit 15 always set, ready set. */
+    /* Hardware status word: dual-density bit 15 always set, streamer
+     * interface bit 14 always set (3106/3112), ready set. */
     uint16_t hw = rreg(&r, R_STATUS1);
     CHECK(hw & (1u << 15), "hardware status bit15 dual-density set");
+    CHECK(hw & (1u << 14), "hardware status bit14 streamer interface set");
     CHECK(hw & (1u << 3),  "hardware status ready set");
     CHECK_EQ(rreg(&r, R_STATUS2), hw, "+4 returns same hardware status as +2");
 }

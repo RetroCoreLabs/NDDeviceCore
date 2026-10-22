@@ -121,10 +121,12 @@ extern "C" {
  * DeviceOperation enum M0..M9.
  *
  * IMPLEMENTED with real data movement + interrupt: M0 (read), M1 (write).
+ * IMPLEMENTED as a read WITHOUT the memory transfer: M2 read-parity (the blocks
+ *   are read, the words are counted, nothing goes to ND memory).
  * IMPLEMENTED as state changes only (+ completion + interrupt, no data):
  *   M4 initiate-seek, M6 seek-complete, M7 return-to-zero, M9 select-release.
- * STUBBED (complete with status + interrupt, minimal/no data): M2 read-parity,
- *   M3 compare, M5 write-format, M8 run-ECC. See nd_smd.c for the per-op
+ * STUBBED (complete with status + interrupt, minimal/no data): M3 compare,
+ *   M5 write-format, M8 run-ECC. See nd_smd.c for the per-op
  *   divergences (notably: the oracle leaves M8/M9 with no completion, which
  *   would HANG a guest - this port completes them instead).
  */
@@ -132,7 +134,7 @@ typedef enum
 {
     ND_SMD_OP_READ            = 0,  /**< M0 read transfer         (implemented) */
     ND_SMD_OP_WRITE           = 1,  /**< M1 write transfer        (implemented) */
-    ND_SMD_OP_READ_PARITY     = 2,  /**< M2 read-parity transfer  (stub)       */
+    ND_SMD_OP_READ_PARITY     = 2,  /**< M2 read-parity transfer  (read, no memory) */
     ND_SMD_OP_COMPARE         = 3,  /**< M3 compare transfer      (stub)       */
     ND_SMD_OP_INITIATE_SEEK   = 4,  /**< M4 initiate seek         (state only) */
     ND_SMD_OP_WRITE_FORMAT    = 5,  /**< M5 write format          (stub)       */

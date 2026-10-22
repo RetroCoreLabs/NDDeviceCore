@@ -64,7 +64,9 @@ enum
     ST_DELETED_RECORD     = 5,
     ST_RETRY_ON_CTRL      = 6,
     ST_HARD_ERROR         = 7,
-    /* bits 9-14 error code                                                  */
+    /* bits 9-14 error code (status word 1); on the IOX hardware status word
+     * bit 14 is instead the streamer interface, see ST_STREAMER_IF           */
+    ST_STREAMER_IF        = 14, /* IOX hardware status word only, always 1   */
     ST_DUAL_DENSITY       = 15  /* IOX hardware status word only, always 1   */
 };
 
@@ -143,11 +145,14 @@ static uint16_t status_flags(const nd_floppy_dma *f)
     return s;
 }
 
-/* Hardware status word (IOX +2 / +4 read): flags + bit 15 dual-density,
- * NO numeric error code (bits 9-14 are 0). §3.7 / §3.1 Note 1. */
+/* Hardware status word (IOX +2 / +4 read): flags + bit 15 dual-density +
+ * bit 14 streamer interface, NO numeric error code (bits 9-13 are 0).
+ * §3.7 / §3.1 Note 1. Bit 14 is hardware, present on a 3106/3112 card; the
+ * TPE FLOPPY-STREA-C03 program tells a 3112 from a 3027 by it. */
 static uint16_t hardware_status_word(const nd_floppy_dma *f)
 {
     uint16_t s = status_flags(f);
+    s |= (uint16_t)(1u << ST_STREAMER_IF);  /* always 1 on a 3106/3112 */
     s |= (uint16_t)(1u << ST_DUAL_DENSITY); /* always 1 on the DMA card */
     return s;
 }

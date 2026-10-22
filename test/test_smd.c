@@ -24,6 +24,9 @@
 **     LBA 20 (= (0*5+1)*18+2) for the 38MB geometry                     **
 **   - M0 read: correct big-endian sectors reach ND RAM (spanning >1 DMA **
 **     block so chunking runs); M1 write: ND RAM reaches the image       **
+**   - M2 read-parity: the blocks are read and the words counted, NO     **
+**     memory transfer; the address ends at start + words; a media      **
+**     fault still ends the command not-ready                           **
 **   - status: ready after completion; diskUnitNotReady forced with no   **
 **     attached disk; illegalLoad when loading a register while active   **
 **   - seek: M4/M6/M7 set seekComplete/onCylinder, M7 clears seekError   **
@@ -84,6 +87,7 @@ typedef struct
 
     int      irq_calls;
     bool     irq_last_active;
+    int      dma_starts;    /* memory cycles the controller asked for */
 } fake_bus;
 
 static bool fk_dma_start(void *ctx, uint32_t address, bool is_write, uint16_t wdata)
@@ -92,6 +96,7 @@ static bool fk_dma_start(void *ctx, uint32_t address, bool is_write, uint16_t wd
     if (b->pending)
         return false;
     b->pending  = true;
+    b->dma_starts++;
     b->addr     = address;
     b->is_write = is_write;
     b->wdata    = wdata;
@@ -162,6 +167,7 @@ typedef struct
 
     bool     pending;
     int      latency;
+    int      reads;         /* READ_BLOCK requests served */
 } fake_store;
 
 static bool fs_start(void *ctx, nd_storage_request *req)
@@ -199,6 +205,7 @@ static bool fs_poll(void *ctx, nd_storage_request *req)
     switch (req->op)
     {
     case ND_STORAGE_READ_BLOCK:
+        s->reads++;
         if (req->position + req->byte_count > MEDIA_BYTES)
         {
             req->error = true;
@@ -660,6 +667,81 @@ static void test_write_transfer(void)
     CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "interrupt raised after M1 write");
 }
 
+/* M2 read parity (ND-11.020.01 "M2: Read parity transfer"): "No data transfer
+ * to the computer memory is performed". The card ends an M2 on word count zero
+ * (sec 3.7.2), so the words are counted; the address and word counters are one
+ * Am2942 chain stepped by the same ENABLE COUNTERS clock (card 3044 sheet 3),
+ * so the address ends at start + words, as after an M0. */
+static void test_read_parity(void)
+{
+    static rig r;
+    const uint32_t MEM  = 3000;
+    const uint32_t WC   = 1536;      /* 3 sectors, spans >1 block (chunking) */
+    const unsigned UNIT = 1;
+    const uint32_t POS  = 20u * 1024u;   /* CHS(0,1,2) -> LBA 20 */
+
+    printf("test_read_parity\n");
+    rig_init(&r, 0);
+
+    for (uint32_t i = 0; i < WC; i++)
+    {
+        uint16_t w = wpat(i);
+        r.store.media[UNIT][POS + 2u * i]      = (uint8_t)(w >> 8);
+        r.store.media[UNIT][POS + 2u * i + 1u] = (uint8_t)(w & 0xFFu);
+    }
+    for (uint32_t i = 0; i < RAM_WORDS; i++)
+        r.bus.ram[i] = 0xBEEFu;
+
+    smd_program(&r, UNIT, MEM, 0, 1, 2, WC);
+    smd_go(&r, UNIT, ND_SMD_OP_READ_PARITY, CW_INT_EN);
+    rig_run(&r);
+
+    int touched = 0;
+    for (uint32_t i = 0; i < RAM_WORDS; i++)
+        if (r.bus.ram[i] != 0xBEEFu) touched++;
+    CHECK_EQ(touched, 0, "M2: ND RAM untouched");
+    CHECK_EQ(r.bus.dma_starts, 0, "M2: no memory cycle was asked for");
+    CHECK(r.store.reads >= 2, "M2: the blocks were read from the disk");
+
+    uint16_t st = rreg(&r, R_STATUS);       /* also resets the flip-flop */
+    CHECK(st & ST_READY, "M2: ready after completion");
+    CHECK(!(st & ST_ACTIVE), "M2: active clear after completion");
+    CHECK(!(st & ST_INCL_OR), "M2: no error on good data");
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "M2: interrupt raised");
+
+    /* Address advanced with the count: MEM + WC; word count ran down to 0. */
+    CHECK_EQ(rreg(&r, R_MEMADDR), (uint16_t)(MEM + WC), "M2: address = start + words");
+    CHECK_EQ(rreg(&r, R_MEMADDR) & 0xFFu, 0, "M2: address bits 16-23 = 0");
+    (void)rreg(&r, R_STATUS);
+    wreg(&r, R_CONTROL, cw(UNIT, 0, CW_CWR));
+    CHECK_EQ(rreg(&r, R_MEMADDR), 0, "M2: word count bits 0-15 = 0");
+    CHECK_EQ(rreg(&r, R_MEMADDR) & 0xFFu, 0, "M2: word count bits 16-23 = 0");
+}
+
+/* M2 with a media fault: the block cannot be read (LBA 72 is past the fake
+ * media), so the command ends through the same error path as an M0 - the unit
+ * goes not-ready, the command stops, and no memory cycle is made. */
+static void test_read_parity_fault(void)
+{
+    static rig r;
+    printf("test_read_parity_fault\n");
+    rig_init(&r, 0);
+
+    for (uint32_t i = 0; i < RAM_WORDS; i++)
+        r.bus.ram[i] = 0xBEEFu;
+
+    smd_program(&r, 0, 3000, 0, 4, 0, 512);
+    smd_go(&r, 0, ND_SMD_OP_READ_PARITY, CW_INT_EN | CW_ERR_INT);
+    rig_run(&r);
+
+    uint16_t st = rreg(&r, R_STATUS);
+    CHECK(st & ST_NOTREADY, "M2 fault: unit not ready (b13)");
+    CHECK(!(st & ST_ACTIVE), "M2 fault: command stopped");
+    CHECK_EQ(r.smd.phase, ND_SMD_PHASE_IDLE, "M2 fault: phase idle");
+    CHECK_EQ(r.bus.dma_starts, 0, "M2 fault: no memory cycle");
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "M2 fault: error interrupt raised");
+}
+
 static void test_disk_not_ready(void)
 {
     static rig r;
@@ -808,6 +890,8 @@ int main(void)
     test_ma_wc_flipflop();
     test_read_transfer();
     test_write_transfer();
+    test_read_parity();
+    test_read_parity_fault();
     test_disk_not_ready();
     test_illegal_load();
     test_seek_ops();
