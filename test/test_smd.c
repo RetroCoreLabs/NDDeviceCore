@@ -291,6 +291,9 @@ enum { R_MEMADDR = 0, R_LOAD_MEM = 1, R_SEEK = 2, R_LOAD_BLOCK = 3,
 #define ST_ILLEGAL  (1u << 5)
 #define ST_NOTREADY (1u << 13)
 #define ST_ONCYL    (1u << 14)
+#define ST_ADDR_MISMATCH (1u << 8)
+#define ST_COMPARE  (1u << 10)
+#define ST_ABNORMAL (1u << 12)
 
 static uint16_t cw(unsigned unit, unsigned opcode, unsigned flags)
 {
@@ -854,7 +857,7 @@ static void test_device_clear(void)
     CHECK_EQ(r.smd.word_counter, 0, "device clear zeroes word counter");
     CHECK_EQ(r.smd.block_address_i, 0, "device clear zeroes block address I");
     CHECK_EQ(r.smd.block_address_ii, 0, "device clear zeroes block address II");
-    CHECK(r.smd.seek_complete_bits & (1 << 0), "device clear sets seek-complete bit");
+    CHECK_EQ(r.smd.seek_complete_bits & 0xFF, 0, "device clear raises no seek-complete");
     CHECK(!r.smd.active, "device clear clears active");
 
     uint16_t st = rreg(&r, R_STATUS);
@@ -880,6 +883,186 @@ static void test_m8_completes(void)
     CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "M8 raises interrupt when enabled");
 }
 
+/* Fill the media at byte position POS with wpat(0..words-1), big-endian. */
+static void put_pattern(rig *r, unsigned unit, uint32_t pos, uint32_t words)
+{
+    for (uint32_t i = 0; i < words; i++)
+    {
+        uint16_t w = wpat(i);
+        r->store.media[unit][pos + 2u * i]      = (uint8_t)(w >> 8);
+        r->store.media[unit][pos + 2u * i + 1u] = (uint8_t)(w & 0xFFu);
+    }
+}
+
+/* M3 (ND-11.020.01): the disk block is compared with ND memory, one memory
+ * read per word, nothing written to memory; a mismatch sets compare error
+ * (b10) and the command still runs to the word count. The address and word
+ * counters step as in M0. SINTRAN sends an M3 after its first read and treats
+ * a compare that does not step the counters as failed (start-up TRANSFER
+ * ERROR). */
+static void test_m3_compare(void)
+{
+    static rig r;
+    const uint32_t MEM = 100, WC = 1536;   /* 3 sectors: 1024 + 512 words */
+    printf("test_m3_compare\n");
+    rig_init(&r, 0);
+
+    put_pattern(&r, 0, 2u * 1024u, WC);    /* CHS (0,0,2) -> LBA 2 */
+    for (uint32_t i = 0; i < WC; i++) r.bus.ram[MEM + i] = wpat(i);
+
+    smd_program(&r, 0, MEM, 0, 0, 2, WC);
+    smd_go(&r, 0, ND_SMD_OP_COMPARE, 0);
+    rig_run(&r);
+
+    uint16_t st = rreg(&r, R_STATUS);
+    CHECK(!(st & ST_ACTIVE), "M3: not active at the end");
+    CHECK(st & ST_READY, "M3: ready at the end");
+    CHECK(!(st & ST_COMPARE), "M3: no compare error on equal data");
+    CHECK(!(st & ST_INCL_OR), "M3: no error on equal data");
+    int changed = 0;
+    for (uint32_t i = 0; i < WC; i++)
+        if (r.bus.ram[MEM + i] != wpat(i)) changed++;
+    CHECK_EQ(changed, 0, "M3 writes nothing to ND memory");
+    CHECK_EQ(r.smd.core_address, MEM + WC, "M3 steps the core address by the words compared");
+    CHECK_EQ(r.smd.word_counter, 0, "M3 word counter ends at 0");
+
+    /* one wrong bit in the second block */
+    r.bus.ram[MEM + 1200] ^= 0x0100;
+    smd_program(&r, 0, MEM, 0, 0, 2, WC);
+    smd_go(&r, 0, ND_SMD_OP_COMPARE, 0);
+    rig_run(&r);
+    st = rreg(&r, R_STATUS);
+    CHECK(st & ST_COMPARE, "M3 mismatch: compare error b10 set");
+    CHECK(st & ST_INCL_OR, "M3 mismatch: error OR b4 set");
+    CHECK(!(st & ST_ACTIVE), "M3 mismatch: command still ends");
+    CHECK_EQ(r.smd.core_address, MEM + WC, "M3 mismatch: ran to the word count");
+}
+
+/* M2: the words are read and counted, no memory cycle is made, the address
+ * counter steps with the word counter. */
+static void test_m2_counts(void)
+{
+    static rig r;
+    const uint32_t MEM = 100, WC = 1536;
+    printf("test_m2_counts\n");
+    rig_init(&r, 0);
+
+    put_pattern(&r, 0, 2u * 1024u, WC);
+    for (uint32_t i = 0; i < WC; i++) r.bus.ram[MEM + i] = 0xBEEF;
+
+    smd_program(&r, 0, MEM, 0, 0, 2, WC);
+    smd_go(&r, 0, ND_SMD_OP_READ_PARITY, 0);
+    rig_run(&r);
+
+    int changed = 0;
+    for (uint32_t i = 0; i < WC; i++)
+        if (r.bus.ram[MEM + i] != 0xBEEF) changed++;
+    CHECK_EQ(changed, 0, "M2 writes nothing to ND memory");
+    CHECK_EQ(r.smd.core_address, MEM + WC, "M2 steps the core address with the word counter");
+    CHECK_EQ(r.smd.word_counter, 0, "M2 word counter ends at 0");
+    CHECK(!(rreg(&r, R_STATUS) & ST_ACTIVE), "M2 not active at the end");
+}
+
+/* C/H/S range: every part on its own. The head used to be compared with the
+ * cylinder limit and the cylinder limit itself passed. 38 MB geometry (what
+ * the fake store reports): 5 heads, 18 sectors, 411 cylinders. */
+static void test_range_check(void)
+{
+    static rig r;
+    printf("test_range_check\n");
+    rig_init(&r, 0);
+
+    smd_program(&r, 0, 0, 0, 5, 0, 0);          /* head 5 of 0-4 */
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    uint16_t st = rreg(&r, R_STATUS);
+    CHECK(st & ST_ADDR_MISMATCH, "head 5: address mismatch b8");
+    CHECK(st & ST_ABNORMAL, "head 5: abnormal completion b12");
+    CHECK(!(st & ST_ACTIVE), "head 5: not active");
+
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    st = rreg(&r, R_STATUS);
+    CHECK(!(st & (ST_ADDR_MISMATCH | ST_ABNORMAL)), "device clear drops b8 and b12");
+
+    smd_program(&r, 0, 0, 411, 0, 0, 0);        /* cylinder 411 of 0-410 */
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(rreg(&r, R_STATUS) & ST_ADDR_MISMATCH, "cylinder 411: address mismatch b8");
+
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    smd_program(&r, 0, 0, 0, 0, 18, 0);         /* sector 18 of 0-17 */
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(rreg(&r, R_STATUS) & ST_ADDR_MISMATCH, "sector 18: address mismatch b8");
+
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    smd_program(&r, 0, 0, 410, 4, 17, 0);       /* the last legal address */
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    st = rreg(&r, R_STATUS);
+    CHECK(!(st & ST_ADDR_MISMATCH), "last legal C/H/S: no address mismatch");
+    CHECK(!(st & ST_ABNORMAL), "last legal C/H/S: no abnormal completion");
+}
+
+/* Only a seek raises seek-complete (ND-11.020.01, seek condition bits 0-3:
+ * "only set if an initiate seek command for that unit has first been issued",
+ * "will last until a transfer command is given"). */
+static void test_seek_complete_rules(void)
+{
+    static rig r;
+    printf("test_seek_complete_rules\n");
+    rig_init(&r, 0);
+
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_INITIATE_SEEK, 0);
+    rig_run(&r);
+    CHECK(r.smd.seek_complete_bits & 1, "M4 raises seek-complete");
+
+    smd_program(&r, 0, 0, 0, 0, 1, 0);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK_EQ(r.smd.seek_complete_bits & 0xFF, 0, "a transfer ends seek-complete");
+
+    smd_program(&r, 1, 0, 0, 0, 0, 0);
+    smd_go(&r, 1, ND_SMD_OP_INITIATE_SEEK, 0);
+    rig_run(&r);
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_INITIATE_SEEK, 0);
+    rig_run(&r);
+    CHECK_EQ(r.smd.seek_complete_bits & 0xFF, 3, "seeks on units 0 and 1 keep both bits");
+
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    CHECK_EQ(r.smd.seek_complete_bits & 0xFF, 3, "device clear leaves the bits alone");
+    r.smd.seek_complete_bits = 0;
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    CHECK_EQ(r.smd.seek_complete_bits & 0xFF, 0, "device clear raises no seek-complete");
+}
+
+/* A transfer that fails part way: the first block already reached memory, so
+ * the address counter is at start + 1024 and the word counter at 512 (of
+ * 1536), not the values loaded before the GO. Abnormal completion (b12) and
+ * not-ready (b13) are set. The fake media is 64 KB: LBA 62 + 3072 bytes runs
+ * off the end in the second block. */
+static void test_failed_transfer_progress(void)
+{
+    static rig r;
+    const uint32_t MEM = 100, WC = 1536;
+    printf("test_failed_transfer_progress\n");
+    rig_init(&r, 0);
+
+    smd_program(&r, 0, MEM, 0, 3, 8, WC);       /* CHS (0,3,8) -> LBA 62 */
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+
+    uint16_t st = rreg(&r, R_STATUS);
+    CHECK(st & ST_NOTREADY, "failed transfer: not-ready b13");
+    CHECK(st & ST_ABNORMAL, "failed transfer: abnormal completion b12");
+    CHECK(!(st & ST_ACTIVE), "failed transfer: not active");
+    CHECK_EQ(r.smd.core_address, MEM + 1024, "failed transfer: core address = start + words moved");
+    CHECK_EQ(r.smd.word_counter, WC - 1024, "failed transfer: word counter = words not moved");
+}
+
+
 int main(void)
 {
     printf("=== NDDeviceCore: SMD DISC CONTROLLER (15MHz) ===\n");
@@ -898,6 +1081,11 @@ int main(void)
     test_no_interrupt_when_disabled();
     test_device_clear();
     test_m8_completes();
+    test_m3_compare();
+    test_m2_counts();
+    test_range_check();
+    test_seek_complete_rules();
+    test_failed_transfer_progress();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");

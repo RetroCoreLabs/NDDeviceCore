@@ -120,12 +120,12 @@ extern "C" {
  * Device operation codes (control word bits 11-14). Mirrors the oracle's
  * DeviceOperation enum M0..M9.
  *
- * IMPLEMENTED with real data movement + interrupt: M0 (read), M1 (write).
- * IMPLEMENTED as a read WITHOUT the memory transfer: M2 read-parity (the blocks
- *   are read, the words are counted, nothing goes to ND memory).
+ * IMPLEMENTED with real data movement + interrupt: M0 (read), M1 (write),
+ *   M2 read-parity (words counted, no memory cycle, no CRC check) and M3
+ *   compare (one memory read per word, compare error b10 on a mismatch).
  * IMPLEMENTED as state changes only (+ completion + interrupt, no data):
  *   M4 initiate-seek, M6 seek-complete, M7 return-to-zero, M9 select-release.
- * STUBBED (complete with status + interrupt, minimal/no data): M3 compare,
+ * STUBBED (complete with status + interrupt, minimal/no data):
  *   M5 write-format, M8 run-ECC. See nd_smd.c for the per-op
  *   divergences (notably: the oracle leaves M8/M9 with no completion, which
  *   would HANG a guest - this port completes them instead).
@@ -157,6 +157,7 @@ typedef enum
     ND_SMD_PHASE_STORAGE_READ,   /**< reading one block: disk -> block_buf    */
     ND_SMD_PHASE_DMA_TO_MEM,     /**< writing one block: block_buf -> ND mem  */
     ND_SMD_PHASE_DMA_FROM_MEM,   /**< reading one block: ND mem -> block_buf  */
+    ND_SMD_PHASE_DMA_COMPARE,    /**< M3: ND mem -> cmp_buf, then compared    */
     ND_SMD_PHASE_STORAGE_WRITE   /**< writing one block: block_buf -> disk     */
 } nd_smd_phase;
 
@@ -185,6 +186,7 @@ typedef struct nd_smd
     bool     hw_error2;           /**< bit 7  - hardware error 2              */
     bool     address_mismatch;    /**< bit 8  - block address out of bounds   */
     bool     comparer_error;      /**< bit 10 - M3 compare mismatch           */
+    bool     abnormal_completion; /**< bit 12 - an error ended the command    */
     bool     cwr_bit;             /**< bit 15 - register multiplex (latched)  */
 
     bool     test_mode;           /**< control word bit 3                     */
@@ -241,6 +243,7 @@ typedef struct nd_smd
 
     /* --- buffers ------------------------------------------------------- */
     uint16_t block_buf[ND_DMA_MAX_WORDS]; /**< the ONE block data buffer      */
+    uint16_t cmp_buf[ND_DMA_MAX_WORDS];   /**< M3: the memory side of a compare */
 
     /* --- request structs borrowed by the shared engines --------------- */
     nd_dma_request     dreq;      /**< at most one DMA request in flight      */

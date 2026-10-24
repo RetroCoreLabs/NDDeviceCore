@@ -71,6 +71,7 @@ enum
     ST_HW_ERROR2         = 7,
     ST_ADDRESS_MISMATCH  = 8,
     ST_COMPARER_ERROR    = 10,
+    ST_ABNORMAL          = 12,  /* ND-11.020.01 sec 3.7.2: any error end      */
     ST_DISK_NOT_READY    = 13,
     ST_ON_CYLINDER       = 14,
     ST_REGISTER_MUX      = 15
@@ -174,6 +175,7 @@ static void smd_clear_errors(nd_smd *s)
     s->comparer_error   = false;
     s->address_mismatch = false;
     s->seek_error       = false;
+    s->abnormal_completion = false;
 }
 
 /* --- interrupt line (level 11) ----------------------------------------- */
@@ -214,6 +216,7 @@ static uint16_t smd_status_word(const nd_smd *s)
     if (s->hw_error2)           v |= (uint16_t)(1u << ST_HW_ERROR2);
     if (s->address_mismatch)    v |= (uint16_t)(1u << ST_ADDRESS_MISMATCH);
     if (s->comparer_error)      v |= (uint16_t)(1u << ST_COMPARER_ERROR);
+    if (s->abnormal_completion) v |= (uint16_t)(1u << ST_ABNORMAL);
 
     /* Disk unit state (bits 13-14). diskUnitNotReady is FORCED 1 when no unit
      * is selected OR the selected unit is not attached (verified map). This
@@ -356,6 +359,18 @@ static void smd_sync_registers(nd_smd *s)
     s->word_counter_hi = 0;
 }
 
+/* A transfer failed part way. The address counter and the word counter are one
+ * chain that steps with every word moved, so a driver that reads them after the
+ * failed command sees how far it got. They used to keep the values loaded
+ * before the GO, which are only replaced at normal completion. */
+static void smd_sync_progress(nd_smd *s)
+{
+    s->core_address    = (uint16_t)(s->mem_addr & 0xFFFFu);
+    s->core_address_hi = (uint16_t)((s->mem_addr >> 16) & 0xFFu);
+    s->word_counter    = (uint16_t)(s->words_left & 0xFFFFu);
+    s->word_counter_hi = (uint16_t)((s->words_left >> 16) & 0xFFu);
+}
+
 /* ExecuteGO: the guest has loaded Core Address / Word Count / Block Address and
  * just wrote a control word with bit 2 (active). Mirrors the oracle's
  * ExecuteGO(): attach check, write-protect check, CHS->LBA, address-mismatch
@@ -373,6 +388,9 @@ static void smd_execute_go(nd_smd *s)
     /* Guaranteed non-NULL selection by the caller, but keep the guard. */
     if (!s->disk_selected)
         return;
+
+    /* b12 reports on THIS operation. */
+    s->abnormal_completion = false;
 
     /* --- attach check (oracle: HandleError(NO_DISK_ATTACHED)) ----------- */
     if (!smd_unit_info(s, s->selected_unit, &image_bytes, &read_only, &attached) ||
@@ -400,17 +418,19 @@ static void smd_execute_go(nd_smd *s)
     s->seek_complete_bits &= ~(1 << s->selected_unit);
 
     /* --- address-mismatch check (oracle ExecuteGO bounds) --------------- *
-     * Compare against the geometry's maximum position, and reject a head or
-     * sector out of range - EXCEPT in test mode. Note the oracle's odd
-     * `head >= maxCylinders` comparison is preserved verbatim (it is what the
-     * hardware test program checks against). */
+     * Compare against the geometry's maximum position, and reject a cylinder,
+     * head or sector out of range - EXCEPT in test mode. Each part is checked
+     * on its own. The oracle compared the HEAD with the cylinder limit (a
+     * slip nd100x also fixed): heads past the last one passed and read another
+     * track, and the cylinder limit itself passed the "greater than" LBA test. */
     max_lba      = smd_chs_to_lba(s, (int)s->geo_max_cyl, (int)s->geo_heads,
                                   (int)s->geo_spt);
     max_position = (uint64_t)max_lba * s->geo_bps;
 
     if (!s->test_mode &&
         (position > max_position ||
-         (uint32_t)head >= s->geo_max_cyl ||
+         (uint32_t)cylinder >= s->geo_max_cyl ||
+         (uint32_t)head >= s->geo_heads ||
          (uint32_t)sector >= s->geo_spt))
     {
         s->address_mismatch = true;
@@ -467,7 +487,7 @@ static void smd_execute_go(nd_smd *s)
         /* M6: report a seek complete on the selected unit. */
         s->on_cylinder[s->selected_unit] = true;
         s->seek_error = false;
-        s->seek_complete_bits = 1 << s->selected_unit;
+        s->seek_complete_bits |= 1 << s->selected_unit;
         smd_read_end(s);
         break;
 
@@ -514,13 +534,19 @@ static void smd_execute_go(nd_smd *s)
         break;
 
     case ND_SMD_OP_COMPARE:
+        /* M3: the disk block is read, then the same words are read from ND
+         * memory and compared bit by bit; a mismatch sets compare error (b10).
+         * Nothing is written to memory. The counters step as in M0. */
+        if (s->words_left > 0)
+            smd_start_read_chunk(s);
+        else
+            smd_read_end(s);
+        break;
+
     case ND_SMD_OP_WRITE_FORMAT:
     default:
-        /* M3 compare / M5 write-format: acknowledged as
-         * no-data completions (the oracle reads/compares real data; here we
-         * only complete with status + interrupt so the guest proceeds). Left
-         * as documented stubs - a compare never reports a mismatch and a
-         * format writes nothing. NOT modelled. */
+        /* M5 write-format: acknowledged as a no-data completion so the guest
+         * proceeds. Left as a documented stub - a format writes nothing. */
         smd_read_end(s);
         break;
     }
@@ -536,7 +562,16 @@ static void smd_read_end(nd_smd *s)
     s->ready_for_transfer = true;
     smd_clear_flipflops(s);
     smd_sync_registers(s);
-    s->seek_complete_bits = 1 << s->unit;
+
+    /* Only a SEEK raises the unit's seek-complete bit (M4, M6, M7). The
+     * manual says the bit is "only set if an initiate seek command for that
+     * unit has first been issued" and "will last until a transfer command is
+     * given"; a transfer used to set it, and the assignment dropped the other
+     * units' bits. ExecuteGO already cleared this unit's bit for the command. */
+    if (s->device_operation == ND_SMD_OP_INITIATE_SEEK ||
+        s->device_operation == ND_SMD_OP_SEEK_COMPLETE ||
+        s->device_operation == ND_SMD_OP_RETURN_TO_ZERO)
+        s->seek_complete_bits |= 1 << s->unit;
 
     s->phase = ND_SMD_PHASE_IDLE;
 
@@ -550,6 +585,7 @@ static void smd_read_end(nd_smd *s)
  * runs. Clearing active here is what keeps an error from hanging the guest. */
 static void smd_handle_error(nd_smd *s)
 {
+    s->abnormal_completion = true;   /* sec 3.7.2: every error end */
     s->ready_for_transfer = false;
     s->active = false;
     smd_clear_flipflops(s);
@@ -575,12 +611,39 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
     if (req->error)
     {
         s->disk_unit_not_ready[s->selected_unit] = true; /* oracle READ_ERROR */
+        smd_sync_progress(s);
         smd_handle_error(s);
         return;
     }
 
     switch (s->phase)
     {
+    case ND_SMD_PHASE_DMA_COMPARE:
+    {
+        /* M3: one block of memory words arrived in cmp_buf; compare it with the
+         * disk words in block_buf. A mismatch sets compare error and the
+         * command still runs to the word count, as in the RTL. */
+        uint32_t n = chunk_words(s);
+        uint32_t i;
+        for (i = 0; i < n; i++)
+        {
+            if (s->cmp_buf[i] != s->block_buf[i])
+            {
+                s->comparer_error = true;
+                break;
+            }
+        }
+        s->mem_addr   += n;
+        s->position   += (uint64_t)n * 2u;
+        s->words_left -= n;
+
+        if (s->words_left > 0)
+            smd_start_read_chunk(s);
+        else
+            smd_read_end(s);
+        break;
+    }
+
     case ND_SMD_PHASE_DMA_TO_MEM:
     {
         /* One M0 block reached ND memory. Advance and loop or finish. */
@@ -631,6 +694,7 @@ static void smd_storage_complete(void *requester, nd_storage_request *req)
         if (req->error)
         {
             s->disk_unit_not_ready[s->selected_unit] = true; /* READ_ERROR */
+            smd_sync_progress(s);
             smd_handle_error(s);
             break;
         }
@@ -653,6 +717,23 @@ static void smd_storage_complete(void *requester, nd_storage_request *req)
         /* Raw media bytes are in block_buf; convert to host words, then DMA
          * them into ND memory. */
         pack_bytes_to_words(s, chunk_words(s));
+
+        if (s->device_operation == ND_SMD_OP_COMPARE)
+        {
+            /* M3: read the same words from ND memory into cmp_buf. */
+            uint32_t n = chunk_words(s);
+            s->dreq.dir         = ND_DMA_FROM_MEMORY;
+            s->dreq.mem_addr    = s->mem_addr;
+            s->dreq.buffer      = s->cmp_buf;
+            s->dreq.word_count  = n;
+            s->dreq.requester   = s;
+            s->dreq.on_complete = smd_dma_complete;
+
+            s->phase = ND_SMD_PHASE_DMA_COMPARE;
+            nd_dma_submit(s->dma, &s->dreq);
+            break;
+        }
+
         {
             uint32_t n = chunk_words(s);
             s->dreq.dir         = ND_DMA_TO_MEMORY;
@@ -672,6 +753,7 @@ static void smd_storage_complete(void *requester, nd_storage_request *req)
         {
             /* Media write fault -> comparer error (oracle WriteBlock false). */
             s->comparer_error = true;
+            smd_sync_progress(s);
             smd_handle_error(s);
             break;
         }
@@ -783,7 +865,8 @@ static void smd_write_control_word(nd_smd *s, uint16_t value)
         if (s->disk_selected)
             s->disk_unit_not_ready[s->selected_unit] = false;
 
-        s->seek_complete_bits |= (1 << s->selected_unit);
+        /* A device clear does NOT raise seek-complete: the manual says that bit
+         * is only set once an initiate seek has been issued. */
 
         s->active = false;
         s->core_address = 0;
