@@ -92,8 +92,8 @@ static inline bool bit_set(uint16_t value, unsigned bit)
 
 /* --- disk geometry table (from diskSMD.c) ------------------------------ *
  * Every SMD disk uses 1024-byte sectors; the type is auto-detected from the
- * unit's image size (info->size). We pick the SMALLEST geometry whose total
- * capacity is >= the image size (the oracle keys off size ranges the same way;
+ * unit's image size (info->size). We pick the LARGEST geometry whose total
+ * capacity fits inside the image size (the oracle keys off size ranges the same way;
  * here we table-drive it as the task requires). */
 typedef struct
 {
@@ -102,7 +102,7 @@ typedef struct
     uint32_t cylinders;/* maximum cylinder count    */
 } smd_geometry;
 
-/* Ordered smallest -> largest so the first fit is the tightest one. */
+/* Ordered smallest -> largest; smd_select_geometry keeps the last one that fits. */
 static const smd_geometry SMD_GEOMETRY[] = {
     {  5, 18,  411 }, /*  38 MB */
     {  5, 18,  823 }, /*  75 MB */
@@ -121,21 +121,31 @@ static uint64_t smd_geometry_bytes(const smd_geometry *g)
 }
 
 /* Choose the geometry for a unit of the given image size and cache it on s.
- * DIVERGENCE: the C reference hard-codes a few size *ranges* (75/150/288/825);
- * the C# oracle just fixes every disk at 75MB. The task asks for a size-keyed
- * table, so we pick the tightest geometry whose capacity holds the image, and
- * fall back to the largest if the image is bigger than any tabled disk. */
+ *
+ * RULE: the LARGEST table entry whose capacity fits INSIDE the image; if the
+ * image is smaller than every entry, the smallest entry. An exact-size image
+ * therefore gets its own drive, and an image padded past a drive's size
+ * (the SINTRAN 75 MB image is 78,643,200 bytes, the 75 MB drive holds
+ * 75,847,680) keeps that drive instead of moving up to the next one.
+ *
+ * This replaces "the tightest entry that holds the image", which gave the
+ * padded 75 MB image the 150 MB layout (10 heads) and so different LBAs from
+ * ND_SMD.v (5 heads) for the same C/H/S. Authority: SINTRAN System Supervisor
+ * (ND-30.003.007) lists 36,945 pages for a 75 MB drive (5 surfaces, 823 tracks,
+ * 18 sectors, 1024 bytes) and the SMD controller manual (ND-11.020.01) gives
+ * 5 surfaces for 38/75 MB and 10 for 150 MB. nd100x (smd_disk_type_for_size)
+ * also picks the largest layout that fits inside the file, but agreeing with
+ * it is not the evidence; the manual figures are. */
 static void smd_select_geometry(nd_smd *s, uint64_t image_bytes)
 {
     size_t i;
-    const smd_geometry *chosen = &SMD_GEOMETRY[SMD_GEOMETRY_COUNT - 1u];
+    const smd_geometry *chosen = &SMD_GEOMETRY[0];
 
     for (i = 0; i < SMD_GEOMETRY_COUNT; i++)
     {
-        if (image_bytes <= smd_geometry_bytes(&SMD_GEOMETRY[i]))
+        if (smd_geometry_bytes(&SMD_GEOMETRY[i]) <= image_bytes)
         {
             chosen = &SMD_GEOMETRY[i];
-            break;
         }
     }
 

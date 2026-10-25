@@ -1100,6 +1100,52 @@ static void test_oncyl_and_illegal_per_op(void)
     CHECK(!(rreg(&r, R_STATUS) & ST_ILLEGAL), "illegal load (b5) is cleared by the next GO");
 }
 
+/* Geometry follows the image size: the largest table entry that fits INSIDE the
+ * image. The SINTRAN 75 MB image is 78,643,200 bytes, more than the 75 MB
+ * drive (75,847,680) but less than the 150 MB drive; it must stay 5 heads, as
+ * ND_SMD.v and the manual's 36,945-page figure have it. */
+static void test_geometry_by_size(void)
+{
+    static rig r;
+    printf("test_geometry_by_size\n");
+
+    rig_init(&r, 0);
+    r.store.size[0] = 78643200u;                /* padded 75 MB image */
+    smd_program(&r, 0, 0, 0, 5, 0, 0);          /* head 5: legal only with 10 heads */
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(rreg(&r, R_STATUS) & ST_ADDR_MISMATCH, "78,643,200 bytes: 5 heads (head 5 rejected)");
+    CHECK(r.smd.geo_max_cyl == 823u, "78,643,200 bytes: 823 cylinders");
+
+    rig_init(&r, 0);
+    r.store.size[0] = 75847680u;                /* exactly 75 MB */
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(r.smd.geo_heads == 5u, "75,847,680 bytes: 5 heads");
+
+    rig_init(&r, 0);
+    r.store.size[0] = 151695360u;               /* exactly 150 MB */
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(r.smd.geo_heads == 10u, "151,695,360 bytes: 10 heads");
+
+    rig_init(&r, 0);
+    r.store.size[0] = 151695360u + 2818048u;    /* 150 MB padded */
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(r.smd.geo_heads == 10u, "150 MB padded: still 10 heads");
+
+    rig_init(&r, 0);
+    r.store.size[0] = 20u * 1024u * 1024u;      /* smaller than every drive */
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(r.smd.geo_heads == 5u && r.smd.geo_max_cyl == 411u, "20 MiB: smallest entry (5/411)");
+}
+
 int main(void)
 {
     printf("=== NDDeviceCore: SMD DISC CONTROLLER (15MHz) ===\n");
@@ -1124,6 +1170,7 @@ int main(void)
     test_seek_complete_rules();
     test_failed_transfer_progress();
     test_oncyl_and_illegal_per_op();
+    test_geometry_by_size();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");
