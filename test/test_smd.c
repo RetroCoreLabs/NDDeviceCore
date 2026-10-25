@@ -1063,6 +1063,43 @@ static void test_failed_transfer_progress(void)
 }
 
 
+/* Items taken from nd100x, not from the SMD manual: on-cylinder (b14) is not
+ * forced on by a control word, and illegal load (b5) is per operation. */
+static void test_oncyl_and_illegal_per_op(void)
+{
+    static rig r;
+    printf("test_oncyl_and_illegal_per_op\n");
+    rig_init(&r, 0);
+
+    CHECK(r.smd.on_cylinder[0], "powered-up drive is on cylinder");
+
+    /* an address error does not move the heads */
+    smd_program(&r, 0, 0, 0, 5, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(r.smd.address_mismatch, "head 5 rejected");
+    CHECK(rreg(&r, R_STATUS) & ST_ONCYL, "an address error leaves on-cylinder b14 set");
+
+    /* only a seek puts it back: pull it off, a control word must not force it */
+    r.smd.on_cylinder[0] = false;
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    CHECK(!(rreg(&r, R_STATUS) & ST_ONCYL), "a control word does not force on-cylinder");
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_RETURN_TO_ZERO, 0);
+    rig_run(&r);
+    CHECK(rreg(&r, R_STATUS) & ST_ONCYL, "M7 puts the drive back on cylinder");
+
+    /* illegal load while active, then the next GO starts clean */
+    smd_program(&r, 0, 2000, 0, 0, 1, 512);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    wreg(&r, R_LOAD_BLOCK, 0x0102);              /* illegal: active */
+    rig_run(&r);
+    smd_program(&r, 0, 2000, 0, 0, 1, 512);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(!(rreg(&r, R_STATUS) & ST_ILLEGAL), "illegal load (b5) is cleared by the next GO");
+}
+
 int main(void)
 {
     printf("=== NDDeviceCore: SMD DISC CONTROLLER (15MHz) ===\n");
@@ -1086,6 +1123,7 @@ int main(void)
     test_range_check();
     test_seek_complete_rules();
     test_failed_transfer_progress();
+    test_oncyl_and_illegal_per_op();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");

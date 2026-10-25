@@ -392,6 +392,11 @@ static void smd_execute_go(nd_smd *s)
     /* b12 reports on THIS operation. */
     s->abnormal_completion = false;
 
+    /* So does illegal load (b5): a stray one must not keep b4 set for every
+     * later command. Source: nd100x (ExecuteGO clears it, citing DISC-TEMA);
+     * NOT from ND-11.020.01, which only says what sets b5. */
+    s->illegal_load = false;
+
     /* --- attach check (oracle: HandleError(NO_DISK_ATTACHED)) ----------- */
     if (!smd_unit_info(s, s->selected_unit, &image_bytes, &read_only, &attached) ||
         !attached)
@@ -590,11 +595,10 @@ static void smd_handle_error(nd_smd *s)
     s->active = false;
     smd_clear_flipflops(s);
 
+    /* An error does not move the heads: on-cylinder is left alone (see the
+     * control-word comment). */
     if (s->disk_selected)
-    {
-        s->on_cylinder[s->selected_unit] = false;
         s->disk_unit_not_ready[s->selected_unit] = true;
-    }
 
     s->phase = ND_SMD_PHASE_IDLE;
 
@@ -882,9 +886,11 @@ static void smd_write_control_word(nd_smd *s, uint16_t value)
         smd_clear_errors(s);
     }
 
-    /* Selecting a unit puts it on-cylinder (oracle sets onCylinder = true). */
-    if (s->disk_selected)
-        s->on_cylinder[s->selected_unit] = true;
+    /* No forcing of on-cylinder here (the oracle sets it on every control word,
+     * which made status b14 permanently 1): on-cylinder is drive state, and a powered-up drive sits on cylinder. Source:
+     * nd100x (device_smd.c), whose DISC-TEMA fixes removed the forcing; NOT from
+     * ND-11.020.01, which only says it drops on an initiate seek and returns on
+     * arrival (this model positions the heads instantly). */
 
     /* Latch CWR last (the oracle sets it right before dispatch). */
     s->cwr_bit = bit_set(value, CTL_REGISTER_MUX);
@@ -898,7 +904,6 @@ static void smd_write_control_word(nd_smd *s, uint16_t value)
             smd_handle_error(s);          /* DRIVE_NOT_SELECTED */
             return;
         }
-        s->on_cylinder[s->selected_unit] = true;
         s->disk_unit_not_ready[s->selected_unit] = false;
 
         smd_execute_go(s);
@@ -938,7 +943,7 @@ static void smd_reset(nd_device *dev)
     for (u = 0; u < ND_SMD_MAX_UNITS; u++)
     {
         s->disk_unit_not_ready[u] = false;
-        s->on_cylinder[u] = false;
+        s->on_cylinder[u] = true;   /* powered-up drives sit on cylinder */
     }
 
     s->seek_complete_bits = 0;
