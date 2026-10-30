@@ -352,6 +352,7 @@ typedef struct nd_winchester
     uint16_t end_delay;           /**< ticks left of ND_WD_END_DELAY_TICKS   */
     uint32_t sectors_total;       /**< sectors this transfer touches         */
     uint32_t test_index;          /**< test mode: words done (pattern phase) */
+    uint32_t chunk_offset;        /**< words of the M0 chunk already handled */
     uint32_t mem_addr;            /**< running ND word address               */
     uint64_t position;            /**< running BYTE position in the media    */
     uint32_t words_left;          /**< words still to move                   */

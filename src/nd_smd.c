@@ -705,12 +705,17 @@ static void smd_chunk_done(nd_smd *s)
         smd_transfer_done(s);
 }
 
-/* The media could not be read or written: the unit reports not ready (b13,
- * nd100x handle_error READ_ERROR / WRITE_ERROR) and the operation ends at once
- * with abnormal completion, as nd100x ends it (finish_operation). */
+/* The media could not be read or written: the operation ends at once with
+ * abnormal completion (b12), as nd100x ends it (handle_error READ_ERROR /
+ * WRITE_ERROR, then finish_operation). handle_error also sets not-ready (b13),
+ * but only in the status copy, and nd100x's status read (smd_read,
+ * SMD_READ_STATUS_REGISTER) overwrites b13 from the unit's own diskUnitNotReady, which a media fault
+ * does not touch - so the guest sees b12 only. This core shows the same.
+ * Suspected nd100x bug, see nd100x BUGS.md: ND-11.020.01 sec 2.5 / sec 3.7.2
+ * give the abnormal ends as SB13, SB8, SB7, SB6, SB5, so an abnormal end with
+ * none of them set cannot be told apart by the guest. */
 static void smd_media_fault(nd_smd *s)
 {
-    s->disk_unit_not_ready[s->unit] = true;
     s->abnormal_completion = true;
     smd_sync_progress(s);
     smd_end_now(s);
@@ -1142,10 +1147,13 @@ static void smd_execute_go(nd_smd *s)
         break;
 
     default:
-        /* Codes 10-15 are not defined (sec 2.6). nd100x does nothing for them,
-         * which leaves the controller active for ever; this core ends them at
-         * once instead, so the guest never hangs. */
-        smd_end_now(s);
+        /* Codes 10-15 are not defined (sec 2.6). As nd100x (execute_go,
+         * "default: break"): nothing is done and nothing ends the operation, so
+         * the controller stays active (status b2) until a device clear
+         * (control bit 4). No completion and no interrupt.
+         * Suspected nd100x bug, see nd100x BUGS.md: ND-11.020.01 sec 2.6 lists
+         * no codes 10-15, and an active controller that never finishes hangs
+         * any guest that waits on it (every other GO ends, sec 3.7). */
         break;
     }
 }

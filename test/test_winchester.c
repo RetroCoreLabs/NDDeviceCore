@@ -800,21 +800,77 @@ int main(void)
               "test mode makes no address check");
     }
 
-    /* --- 18. a DMA bus error becomes a channel error (status b11) -------- */
+    /* --- 18. DMA bus errors ----------------------------------------------- *
+     * A failed memory WRITE (M0) is not reported, as nd100x (wd_execute_go
+     * never checks dev_dma_write): the word is lost and the transfer runs to
+     * its end. A failed memory READ (M1, M3) is a channel error (b11), as
+     * nd100x sets dmaChannelError when dev_dma_read fails. */
     {
+        uint32_t i;
+        uint8_t *m;
+
         rig_init(&r, 0);
+        m = r.store.media[0];
+        for (i = 0; i < 512; i++)
+        {
+            m[2u * i]      = (uint8_t)((0x1000u + i) >> 8);
+            m[2u * i + 1u] = (uint8_t)((0x1000u + i) & 0xFFu);
+        }
         r.bus.force_err = true;
-        r.bus.force_err_addr = 0x0100;
+        r.bus.force_err_addr = 0x0105;
 
         setup_transfer(&r, 0x0100, 0, 0, 512);
         wreg(&r, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_ACTIVE));
         rig_run(&r);
 
         st = status(&r);
-        CHECK((st & ST_DMA_ERR) != 0,
-              "a DMA bus error sets status b11 (FIFO/DMA channel error)");
-        CHECK((st & ST_ACTIVE) == 0, "a DMA bus error terminates - no hang");
-        CHECK_EQ(r.wd.phase, ND_WD_PHASE_IDLE, "phase machine returned to IDLE");
+        CHECK((st & ST_DMA_ERR) == 0, "M0 failed write: no b11 (nd100x)");
+        CHECK((st & ST_INCL_OR) == 0, "M0 failed write: no error reported");
+        CHECK((st & ST_ACTIVE) == 0, "M0 failed write: the transfer ends");
+        CHECK_EQ(r.wd.phase, ND_WD_PHASE_IDLE, "M0 failed write: phase IDLE");
+        CHECK_EQ(r.bus.ram[0x0104], 0x1004, "M0 failed write: word before landed");
+        CHECK_EQ(r.bus.ram[0x0105], 0, "M0 failed write: the failed word is lost");
+        CHECK_EQ(r.bus.ram[0x0106], 0x1006, "M0 failed write: the transfer runs on");
+        CHECK_EQ(r.bus.ram[0x0100 + 511], 0x1000 + 511, "M0 failed write: last word landed");
+        CHECK_EQ(r.wd.word_counter, 0, "M0 failed write: word count ran down to zero");
+
+        /* The failed word is the last of the transfer. */
+        rig_init(&r, 0);
+        r.bus.force_err = true;
+        r.bus.force_err_addr = 0x0100 + 511;
+        setup_transfer(&r, 0x0100, 0, 0, 512);
+        wreg(&r, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_ACTIVE));
+        rig_run(&r);
+        st = status(&r);
+        CHECK((st & (ST_ACTIVE | ST_INCL_OR)) == 0,
+              "M0 failed last word: ends with no error");
+        CHECK_EQ(r.wd.word_counter, 0, "M0 failed last word: word count at zero");
+
+        /* Test mode M0: the same, the pattern runs on past the failed word. */
+        rig_init(&r, 0);
+        r.bus.force_err = true;
+        r.bus.force_err_addr = 0x0102;
+        setup_transfer(&r, 0x0100, 0, 0, 8);
+        wreg(&r, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_ACTIVE | CW_TEST));
+        rig_run(&r);
+        st = status(&r);
+        CHECK((st & ST_DMA_ERR) == 0, "test M0 failed write: no b11 (nd100x)");
+        CHECK((st & ST_ACTIVE) == 0, "test M0 failed write: the transfer ends");
+        CHECK_EQ(r.bus.ram[0x0102], 0, "test M0 failed write: the failed word is lost");
+        CHECK_EQ(r.bus.ram[0x0103], 0125252u, "test M0 failed write: the pattern runs on");
+        CHECK_EQ(r.bus.ram[0x0107], 0125252u, "test M0 failed write: last word landed");
+
+        /* M1, a failed memory read: b11, and the operation ends. */
+        rig_init(&r, 0);
+        r.bus.force_err = true;
+        r.bus.force_err_addr = 0x0100;
+        setup_transfer(&r, 0x0100, 0, 0, 512);
+        wreg(&r, R_CONTROL, cw(0, ND_WD_OP_WRITE, 0, CW_ACTIVE));
+        rig_run(&r);
+        st = status(&r);
+        CHECK((st & ST_DMA_ERR) != 0, "M1 failed read: status b11 (nd100x)");
+        CHECK((st & ST_ACTIVE) == 0, "M1 failed read: terminates - no hang");
+        CHECK_EQ(r.wd.phase, ND_WD_PHASE_IDLE, "M1 failed read: phase IDLE");
     }
 
     /* --- 19. a media read fault is a disk fault (status b7) -------------- *

@@ -630,8 +630,31 @@ static void wd_start_dma_to_mem(nd_winchester *w, nd_wd_phase phase)
     w->dreq.requester   = w;
     w->dreq.on_complete = wd_dma_complete;
 
+    w->chunk_offset = 0u;
     w->phase = phase;
     nd_dma_submit(w->dma, &w->dreq);
+}
+
+/* A failed memory WRITE (M0, test-mode M0): nd100x carries on. wd_execute_go
+ * never checks dev_dma_write, so the word is lost, the counters step past it
+ * and the transfer runs on; nothing is reported. The engine stops a request at
+ * the failing word, so the rest of the chunk is submitted again from the word
+ * after it. Returns false when the failing word was the last of the chunk.
+ * Suspected nd100x bug, see nd100x BUGS.md: ND-11.015.01 sec 3.5 status bit 11
+ * is "FIFO over/under-run or dma channel error", and nd100x does not set it
+ * for a failed write. */
+static bool wd_skip_failed_word(nd_winchester *w, const nd_dma_request *req)
+{
+    uint32_t n = chunk_words(w);
+
+    w->chunk_offset += req->words_moved + 1u;
+    if (w->chunk_offset >= n)
+        return false;
+    w->dreq.mem_addr   = w->mem_addr + w->chunk_offset;
+    w->dreq.buffer     = w->block_buf + w->chunk_offset;
+    w->dreq.word_count = n - w->chunk_offset;
+    nd_dma_submit(w->dma, &w->dreq);
+    return true;
 }
 
 /* Step the counters by n words and one chunk's sectors of media. */
@@ -708,13 +731,19 @@ static void wd_test_dma_complete(nd_winchester *w, nd_dma_request *req)
     uint32_t n = chunk_words(w);
     uint32_t i;
 
-    if (req->error)
+    if (req->error && w->phase == ND_WD_PHASE_TEST_TO_MEM)
     {
-        /* A failed memory cycle is a DMA channel error (sec 3.5 bit 11). The
+        /* Test-mode M0, a failed memory write: as nd100x, the word is lost and
+         * the pattern runs on (wd_skip_failed_word). */
+        if (wd_skip_failed_word(w, req))
+            return;
+    }
+    else if (req->error)
+    {
+        /* A failed memory READ is a DMA channel error (sec 3.5 bit 11). The
          * address stops at the failing word and the operation ends as a test
          * mode transfer does (nd100x: "break", then the normal write-back with
-         * the word count at 0). nd100x cannot fail a memory WRITE, so the M0
-         * case here has no counterpart there. */
+         * the word count at 0). */
         w->dma_channel_error = true;
         w->mem_addr  += req->words_moved;
         w->words_left = 0;
@@ -941,10 +970,19 @@ static void wd_dma_complete(void *requester, nd_dma_request *req)
         return;
     }
 
-    if (req->error)
+    if (req->error && w->phase == ND_WD_PHASE_DMA_TO_MEM)
     {
-        /* A bus error on any DMA phase is a channel error (status bit 11:
-         * "FIFO over/under-run or dma channel error"). */
+        /* M0, a failed memory write: as nd100x, the word is lost and the
+         * transfer runs on (wd_skip_failed_word). When it was the last word of
+         * the chunk, the chunk ends normally below. */
+        if (wd_skip_failed_word(w, req))
+            return;
+    }
+    else if (req->error)
+    {
+        /* A bus error on a memory READ is a channel error (status bit 11:
+         * "FIFO over/under-run or dma channel error"); nd100x sets
+         * dmaChannelError when dev_dma_read fails. */
         w->dma_channel_error = true;
 
         if (w->phase == ND_WD_PHASE_DMA_COMPARE)

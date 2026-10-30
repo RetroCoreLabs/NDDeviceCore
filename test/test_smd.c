@@ -782,8 +782,10 @@ static void test_read_parity(void)
 }
 
 /* M2 with a media fault: the block cannot be read (LBA 72 is past the fake
- * media), so the command ends through the same error path as an M0 - the unit
- * goes not-ready, the command stops, and no memory cycle is made. */
+ * media), so the command ends through the same error path as an M0 - abnormal
+ * completion (b12), the command stops, and no memory cycle is made. b13 stays
+ * clear: nd100x's status read shows the unit's own not-ready, which a media
+ * fault does not set (suspected nd100x bug, see nd100x BUGS.md). */
 static void test_read_parity_fault(void)
 {
     static rig r;
@@ -798,7 +800,8 @@ static void test_read_parity_fault(void)
     rig_run(&r);
 
     uint16_t st = rreg(&r, R_STATUS);
-    CHECK(st & ST_NOTREADY, "M2 fault: unit not ready (b13)");
+    CHECK(!(st & ST_NOTREADY), "M2 fault: b13 not shown (nd100x status read)");
+    CHECK(st & ST_ABNORMAL, "M2 fault: abnormal completion (b12)");
     CHECK(!(st & ST_ACTIVE), "M2 fault: command stopped");
     CHECK_EQ(r.smd.phase, ND_SMD_PHASE_IDLE, "M2 fault: phase idle");
     CHECK_EQ(r.bus.dma_starts, 0, "M2 fault: no memory cycle");
@@ -1142,8 +1145,8 @@ static void test_seek_complete_rules(void)
 
 /* A transfer that fails part way: the first block already reached memory, so
  * the address counter is at start + 1024 and the word counter at 512 (of
- * 1536), not the values loaded before the GO. Abnormal completion (b12) and
- * not-ready (b13) are set. The fake media is 64 KB: LBA 62 + 3072 bytes runs
+ * 1536), not the values loaded before the GO. Abnormal completion (b12) is
+ * set; not-ready (b13) is not shown, as nd100x's status read. The fake media is 64 KB: LBA 62 + 3072 bytes runs
  * off the end in the second block. */
 static void test_failed_transfer_progress(void)
 {
@@ -1157,7 +1160,7 @@ static void test_failed_transfer_progress(void)
     rig_run(&r);
 
     uint16_t st = rreg(&r, R_STATUS);
-    CHECK(st & ST_NOTREADY, "failed transfer: not-ready b13");
+    CHECK(!(st & ST_NOTREADY), "failed transfer: b13 not shown (nd100x)");
     CHECK(st & ST_ABNORMAL, "failed transfer: abnormal completion b12");
     CHECK(!(st & ST_ACTIVE), "failed transfer: not active");
     CHECK_EQ(r.smd.core_address, MEM + 1024, "failed transfer: core address = start + words moved");
@@ -1329,6 +1332,36 @@ static void test_select_release_no_hang(void)
      * register reads back NOT ready (even though smd_read_end sets the internal
      * ready_for_transfer flag). That is plausibly correct for a release op, but
      * it is an oracle-truth question, so this test does not pin it. */
+}
+
+/* Codes 10-15 are not defined (ND-11.020.01 sec 2.6). As nd100x (execute_go,
+ * "default: break") the GO does nothing and never ends: the controller stays
+ * active, no interrupt, until a device clear (suspected nd100x bug, see nd100x
+ * BUGS.md). */
+static void test_undefined_opcodes_stay_active(void)
+{
+    static rig r;
+    unsigned op;
+    printf("test_undefined_opcodes_stay_active\n");
+
+    for (op = 10u; op <= 15u; op++)
+    {
+        rig_init(&r, 0);
+        smd_program(&r, 0, 0, 0, 0, 0, 0);
+        smd_go(&r, 0, op, CW_INT_EN | CW_ERR_INT);
+        rig_run(&r);
+        /* Well past the end delay and the M6 search timeout. */
+        for (uint32_t t = 0; t < 300000u; t++)
+            rig_tick(&r);
+
+        CHECK(rreg(&r, R_STATUS) & ST_ACTIVE, "undefined opcode: stays active");
+        CHECK(r.smd.active, "undefined opcode: core active");
+        CHECK_EQ(r.dev->interrupt_bits, 0, "undefined opcode: no interrupt");
+
+        /* A device clear (bit 4) still recovers the controller. */
+        wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+        CHECK(!(rreg(&r, R_STATUS) & ST_ACTIVE), "undefined opcode: device clear ends it");
+    }
 }
 
 /* A BUS ERROR partway through a READ's DMA-to-memory phase must END the request
@@ -2003,8 +2036,9 @@ static void test_whole_sectors(void)
     CHECK_EQ(r.store.media[0][2048u], 0u, "short write: the next sector untouched (was 0)");
 }
 
-/* Media write fault: not-ready b13, as nd100x handle_error WRITE_ERROR (it
- * used to be compare error b10). */
+/* Media write fault: abnormal completion b12 only (it used to be compare
+ * error b10). nd100x handle_error WRITE_ERROR sets b13 in a status copy that
+ * its status read overwrites from the unit, so b13 is not shown. */
 static void test_write_fault(void)
 {
     static rig r;
@@ -2020,7 +2054,7 @@ static void test_write_fault(void)
     smd_go(&r, 0, ND_SMD_OP_WRITE, 0);
     rig_run(&r);
     st = rreg(&r, R_STATUS);
-    CHECK(st & ST_NOTREADY, "write fault: not ready b13");
+    CHECK(!(st & ST_NOTREADY), "write fault: b13 not shown (nd100x)");
     CHECK(!(st & ST_COMPARE), "write fault: not a compare error");
     CHECK(st & ST_ABNORMAL, "write fault: abnormal completion");
     CHECK(!(st & ST_ACTIVE), "write fault: ended");
@@ -2338,6 +2372,7 @@ int main(void)
     test_error_interrupt_rule();
     test_whole_sectors();
     test_write_fault();
+    test_undefined_opcodes_stay_active();
     test_compare_not_abnormal();
     test_test_mode();
     test_long_mode();
