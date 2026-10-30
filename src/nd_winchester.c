@@ -360,13 +360,13 @@ static void wd_end_later(nd_winchester *w)
  * tracks", so the end of an operation is also the moment the unit's arm is on
  * cylinder again - for every operation, the ones that end in error included.
  *
- * INTERRUPT. The sec 4.1 condition (ready AND control bit 0) is evaluated,
- * which is all nd100x does. On top of it an error end raises the line when
- * control bit 1 is set: the manual names that bit "Enable interrupt on
- * errors" (sec 3.4) and status bit 1 "Error interrupt enabled" (sec 3.5).
- * DIVERGENCE: nd100x (wd_transfer_end) ignores bit 1, so there an error with
- * only bit 1 set gives no interrupt at all. The manual's bit name wins here;
- * ND_WINCHESTER.v in nd-120 (err_active) does the same as this core.
+ * INTERRUPT. Only the sec 4.1 condition (ready AND control bit 0) is
+ * evaluated, as nd100x does (wd_transfer_end returns interruptEnabled); control
+ * bit 1 is not looked at, so an error end with only bit 1 set gives no
+ * interrupt. Suspected nd100x bug, see nd100x BUGS.md: ND-11.015.01 names
+ * control bit 1 "Enable interrupt on errors" (sec 3.4) and status bit 1 "Error
+ * interrupt enabled" (sec 3.5), which says an error should interrupt with bit 1
+ * set. ND_WINCHESTER.v in nd-120 (err_active) does take bit 1.
  */
 static void wd_transfer_end(nd_winchester *w)
 {
@@ -379,10 +379,7 @@ static void wd_transfer_end(nd_winchester *w)
 
     w->phase = ND_WD_PHASE_IDLE;
 
-    if (w->err_int_enabled && wd_inclusive_or(w))
-        wd_set_interrupt(w, true);
-    else
-        wd_update_interrupt(w);
+    wd_update_interrupt(w);
 }
 
 /* Write the running address and the residual count back into the registers,

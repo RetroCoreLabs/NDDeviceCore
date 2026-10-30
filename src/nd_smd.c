@@ -20,10 +20,11 @@
 **                (block_buf -> disk), looped, then END_PENDING.           **
 **                                                                        **
 ** AUTHORITY. Ported from the C# oracle NDBusDiscControllerSMD.cs, then    **
-** brought in line with the nd100x C emulator (device_smd.c / disk_smd.c). **
-** Where nd100x and the manual (ND-11.020.01) disagree the manual wins;    **
-** divergences are marked "DIVERGENCE:" at the point of code. What is not  **
-** ported is listed in HANDOFF.md, "Open items", SMD.                      **
+** brought in line with the nd100x C emulator (device_smd.c / disk_smd.c), **
+** which this core matches. Where nd100x looks wrong against the manual   **
+** (ND-11.020.01) the code says "suspected nd100x bug, see nd100x         **
+** BUGS.md"; "DIVERGENCE:" marks the remaining differences from the C#    **
+** oracle. What is not ported is listed in HANDOFF.md, "Open items", SMD. **
 **                                                                        **
 ** Ronny Hansen                                                           **
 ***************************************************************************/
@@ -77,7 +78,6 @@ enum
     ST_ADDRESS_MISMATCH  = 8,
     ST_DATA_ERROR        = 9,  /* ND-11.020.01 sec 2.5 "Data error" (CRC)     */
     ST_COMPARER_ERROR    = 10,
-    ST_DMA_ERROR         = 11, /* sec 2.5 "FIFO over/underrun or ND-100 Bus error" */
     ST_ABNORMAL          = 12,  /* ND-11.020.01 sec 3.7.2: any error end      */
     ST_DISK_NOT_READY    = 13,
     ST_ON_CYLINDER       = 14,
@@ -126,13 +126,15 @@ typedef struct
  * listed format of the SINTRAN layout table (288MB-R = DT288, 450MB-S = DT450,
  * 140MB-F = DT140).
  *
- * The last two are NOT in nd100x's table. DIVERGENCE: nd100x reaches the
- * Fujitsu Eagle and the CDC XMD only through its formatN configuration key
- * (and the XMD through an old size window below); this core has no
- * configuration, so an image exactly that size (up to 4096 bytes more) is that
- * drive. Cylinder counts from ND-11.020.01 sec 2.4 ("FUJITSU 474 Mb M2351A
- * (EAGLE) 842 max.", "CDC 825 Mb XMD 1024 max."); heads and sectors are the
- * nd100x smd_disk_set_type figures (DISK_474_MB, DISK_825_MB). */
+ * nd100x (smd_disk_type_for_size) never picks the Fujitsu Eagle (474 MB, 842
+ * cylinders) or the 515 MB layout by size, and picks the CDC 825 MB XMD only
+ * through the 0x33900000 window below - a file larger than an 825 MB image
+ * (16 * 44 * 1024 * 1024 = 738,197,504 bytes); it reaches them through its
+ * formatN configuration key, which this core does not have. So an Eagle image
+ * gets the 288 MB layout here, as in nd100x. Suspected nd100x bug, see nd100x
+ * BUGS.md: ND-11.020.01 sec 2.4 lists the Eagle (842 cylinders) and the XMD
+ * (1024 cylinders) as drives this controller takes, and an image of exactly
+ * their size cannot get their geometry. */
 static const smd_geometry SMD_LAYOUTS[] = {
     {  5, 18,  411, true  }, /* DT037   38 MB                  */
     {  5, 18,  823, true  }, /* DT075   75 MB                  */
@@ -145,9 +147,7 @@ static const smd_geometry SMD_LAYOUTS[] = {
     { 24, 27,  711, false }, /* DT460   450MB-F                */
     { 10, 26, 1217, false }, /* DT310   288MB-E                */
     { 19, 31,  760, false }, /* DT470   450MB-N                */
-    { 10, 35,  823, false }, /* DT290   288MB-N                */
-    { 20, 24,  842, false }, /* 474 MB Fujitsu Eagle (see above) */
-    { 16, 44, 1024, false }  /* 825 MB CDC XMD (see above)     */
+    { 10, 35,  823, false }  /* DT290   288MB-N                */
 };
 #define SMD_LAYOUT_COUNT (sizeof(SMD_LAYOUTS) / sizeof(SMD_LAYOUTS[0]))
 
@@ -267,7 +267,6 @@ static void smd_clear_errors(nd_smd *s)
     s->time_out         = false;
     s->comparer_error   = false;
     s->crc_error        = false;
-    s->dma_error        = false;
     s->address_mismatch = false;
     s->seek_error       = false;
     s->abnormal_completion = false;
@@ -287,15 +286,14 @@ static void smd_set_interrupt(nd_smd *s, bool active)
  * computes it from ErrorMask = OR(illegalLoad, timeout, hwError2, addressMismatch,
  * comparerError) - i.e. it includes comparerError but NOT seekError. We take the
  * UNION of both (any error indication) so neither reference's "error present"
- * expectation is lost. Data error (b9) is in it as in nd100x (crcError), and
- * the DMA channel error (b11) because ND-11.020.01 sec 3.7.1 lists bits 5-13.
- * Bits 12 and 13 are NOT in it, as in nd100x; the manual's sec 3.7.1 has them
- * too - see the SMD open items in HANDOFF.md. */
+ * expectation is lost. Data error (b9) is in it as in nd100x (crcError).
+ * Bits 11, 12 and 13 are NOT in it, as in nd100x; the manual's sec 3.7.1 has
+ * them too - see the SMD open items in HANDOFF.md. Nothing here sets b11. */
 static bool smd_inclusive_or(const nd_smd *s)
 {
     return s->illegal_load || s->time_out || s->hw_error2 ||
            s->address_mismatch || s->crc_error || s->comparer_error ||
-           s->dma_error || s->seek_error;
+           s->seek_error;
 }
 
 /* Build the status register value (read +4, CWR=0). Mirrors the oracle's
@@ -316,7 +314,6 @@ static uint16_t smd_status_word(nd_smd *s)
     if (s->address_mismatch)    v |= (uint16_t)(1u << ST_ADDRESS_MISMATCH);
     if (s->crc_error)           v |= (uint16_t)(1u << ST_DATA_ERROR);
     if (s->comparer_error)      v |= (uint16_t)(1u << ST_COMPARER_ERROR);
-    if (s->dma_error)           v |= (uint16_t)(1u << ST_DMA_ERROR);
     if (s->abnormal_completion) v |= (uint16_t)(1u << ST_ABNORMAL);
 
     /* Disk unit state (bits 13-14). diskUnitNotReady is FORCED 1 when no unit
@@ -623,16 +620,19 @@ static long smd_chs_to_lba(const nd_smd *s, int cylinder, int head, int sector)
 
 /* --- ending an operation ------------------------------------------------ */
 
-/* The interrupt at the end of an operation, ND-11.020.01 sec 3.7, Fig. 14:
- * INT 11 = (end of operation AND control bit 0) OR (status bit 4 AND control
- * bit 1). nd100x (smd_read_end, finish_operation) evaluates only the first
- * half. DIVERGENCE: the second half is the manual's ("Error interrupt is
- * enabled by control word bit 1"); an error end with only bit 1 set raises the
- * line here and not in nd100x. The line is only raised here; it is dropped by
- * IDENT and by a control word that clears bit 0. */
+/* The interrupt at the end of an operation: raised when control bit 0
+ * ("enable interrupt on device not active") is set, whether the operation
+ * ended well or in error; control bit 1 is not looked at. This is what nd100x
+ * does (smd_read_end, smd_timeout_end and finish_operation all test
+ * interruptEnabled only). Suspected nd100x bug, see nd100x BUGS.md:
+ * ND-11.020.01 sec 3.7, Fig. 14 gives INT 11 = (end of operation AND control
+ * bit 0) OR (status bit 4 AND control bit 1), "Error interrupt is enabled by
+ * control word bit 1", so an error end with only bit 1 set should interrupt.
+ * The line is only raised here; it is dropped by IDENT and by a control word
+ * that clears bit 0. */
 static void smd_end_interrupt(nd_smd *s)
 {
-    if (s->int_enabled || (s->err_int_enabled && smd_inclusive_or(s)))
+    if (s->int_enabled)
         smd_set_interrupt(s, true);
 }
 
@@ -716,22 +716,39 @@ static void smd_media_fault(nd_smd *s)
     smd_end_now(s);
 }
 
-/* A memory cycle failed. ND-11.020.01 sec 2.5: status bit 11 is "FIFO
- * over/underrun or ND-100 Bus error". The address and word counters stop at the
- * failing word (the engine reports the words moved before it). The operation
- * ends at once with abnormal completion, as nd100x ends a failed memory read
- * (finish_operation); whether the card stops on a bus error is not in the
- * manual (Fig. 14 does not list b11 among the abnormal ends) - see the SMD open
- * items in HANDOFF.md. DIVERGENCE: nd100x reports a failed memory read as a
- * read error (or as a compare error in M3), not as b11. */
-static void smd_bus_error(nd_smd *s, const nd_dma_request *req)
+/* Stop a transfer at word 'at' of the block in flight, with the error bits the
+ * caller set and abnormal completion (b12): the address and word counters stop
+ * on that word, not stepped for it (nd100x: the loop leaves before
+ * increment_core_address / decrement_word_counter), and the operation ends at
+ * once (finish_operation). */
+static void smd_stop_at(nd_smd *s, uint32_t at)
 {
-    s->mem_addr   += req->words_moved;
-    s->words_left -= req->words_moved;
+    s->mem_addr   += at;
+    s->words_left -= at;
     smd_sync_progress(s);
-    s->dma_error = true;
     s->abnormal_completion = true;
     smd_end_now(s);
+}
+
+/* A failed memory WRITE (M0, test-mode M0) or a failed field fetch of M5:
+ * nd100x carries on. It never checks dev_dma_write, so the word is lost, the
+ * counters step past it and the transfer runs on; M5 takes the field word as 0
+ * ("v < 0 ? 0 : v"). Nothing is reported. The engine stops a request at the
+ * failing word, so the rest of the block is submitted again from the word
+ * after it. Returns false when the failing word was the last of the block.
+ * Suspected nd100x bug, see nd100x BUGS.md: ND-11.020.01 sec 2.5 status bit 11
+ * is "FIFO over/underrun or ND-100 Bus error", and nd100x never sets it. */
+static bool smd_skip_failed_word(nd_smd *s, const nd_dma_request *req,
+                                 uint16_t *base)
+{
+    s->chunk_offset += req->words_moved + 1u;
+    if (s->chunk_offset >= s->chunk_words)
+        return false;
+    s->dreq.mem_addr   = s->mem_addr + s->chunk_offset;
+    s->dreq.buffer     = base + s->chunk_offset;
+    s->dreq.word_count = s->chunk_words - s->chunk_offset;
+    nd_dma_submit(s->dma, &s->dreq);
+    return true;
 }
 
 /* --- the blocks of a transfer ------------------------------------------- */
@@ -767,6 +784,7 @@ static void smd_submit_dma(nd_smd *s, nd_dma_dir dir, uint16_t *buffer,
     s->dreq.requester   = s;
     s->dreq.on_complete = smd_dma_complete;
 
+    s->chunk_offset = 0;
     s->phase = phase;
     nd_dma_submit(s->dma, &s->dreq);
 }
@@ -1137,45 +1155,55 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
 {
     nd_smd *s = (nd_smd *)requester;
     uint32_t i;
-
-    if (req->error)
-    {
-        smd_bus_error(s, req);
-        return;
-    }
+    /* Words of the block that arrived (a failed request stops at its failing
+     * word; the compare phases are never submitted again part way). */
+    uint32_t valid = req->error ? req->words_moved : s->chunk_words;
 
     switch (s->phase)
     {
     case ND_SMD_PHASE_DMA_COMPARE:
         /* M3: one block of memory words arrived in cmp_buf; compare it with the
-         * disk words in block_buf. A mismatch sets compare error and the
-         * command still runs to the word count, as in the RTL. ND-11.020.01
-         * M3: "A mismatch causes compare error to be set"; sec 3.7.2 does not
-         * list compare error among the abnormal ends (Fig. 14: SB13, SB8, SB7,
-         * SB6, SB5). DIVERGENCE: nd100x stops at the first difference and ends
-         * with abnormal completion (b12). */
-        for (i = 0; i < s->chunk_words; i++)
+         * disk words in block_buf. As nd100x (execute_go,
+         * DEVICE_OP_COMPARE_TRANSFER): the first difference, or a failed memory
+         * read, is a compare error (b10) - handle_error(COMPARER_ERROR), which
+         * also sets abnormal completion (b12) - and the operation ends at once
+         * with the counters on that word. Suspected nd100x bug, see nd100x
+         * BUGS.md: ND-11.020.01 M3 says only "A mismatch causes compare error to
+         * be set", and sec 3.7.2 / Fig. 14 do not list compare error among the
+         * abnormal ends (SB13, SB8, SB7, SB6, SB5), so the card should neither
+         * set b12 nor stop. */
+        for (i = 0; i < valid; i++)
         {
             if (s->cmp_buf[i] != s->block_buf[i])
-            {
-                s->comparer_error = true;
                 break;
-            }
+        }
+        if (i < valid || req->error)
+        {
+            s->comparer_error = true;
+            smd_stop_at(s, i);
+            break;
         }
         smd_chunk_done(s);
         break;
 
     case ND_SMD_PHASE_TEST_COMPARE:
-        /* Test mode M3: memory against the pattern stream, the same rule as a
-         * disk compare. DIVERGENCE: nd100x stops at the first difference with
-         * compare error, data error and abnormal completion, at once. */
-        for (i = 0; i < s->chunk_words; i++)
+        /* Test mode M3: memory against the pattern stream. As nd100x
+         * (execute_go, test-mode compare): the first difference, or a failed
+         * memory read, is compare error (b10) with data error (b9) and abnormal
+         * completion (b12), and the operation ends at once. Suspected nd100x
+         * bug, see nd100x BUGS.md: the same sec 3.7.2 / Fig. 14 reason as the
+         * disk compare above. */
+        for (i = 0; i < valid; i++)
         {
             if (s->cmp_buf[i] != smd_test_pattern_word(s->test_index + i))
-            {
-                s->comparer_error = true;
                 break;
-            }
+        }
+        if (i < valid || req->error)
+        {
+            s->comparer_error = true;
+            s->crc_error = true;
+            smd_stop_at(s, i);
+            break;
         }
         s->test_index += s->chunk_words;
         smd_chunk_done(s);
@@ -1183,17 +1211,39 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
 
     case ND_SMD_PHASE_TEST_TO_MEM:
         /* Test mode M0: one block of the pattern reached ND memory. */
+        if (req->error && smd_skip_failed_word(s, req, s->block_buf))
+            break;
         s->test_index += s->chunk_words;
         smd_chunk_done(s);
         break;
 
     case ND_SMD_PHASE_DMA_TO_MEM:
         /* One M0 block reached ND memory. Advance and loop or finish. */
+        if (req->error && smd_skip_failed_word(s, req, s->block_buf))
+            break;
         smd_chunk_done(s);
         break;
 
     case ND_SMD_PHASE_DMA_FROM_MEM:
     {
+        if (req->error)
+        {
+            /* M1, a failed memory read. As nd100x (execute_go,
+             * DEVICE_OP_WRITE_TRANSFER: dev_dma_read < 0 ->
+             * handle_error(READ_ERROR), finish_operation): abnormal completion
+             * (b12) and the operation ends at once with the counters on the
+             * failing word. handle_error also sets b13, but in a copy of the
+             * status that nd100x's status read overwrites from the unit, so b13
+             * is not seen and is not set here. One thing cannot be matched:
+             * nd100x writes the disk only after the whole transfer has come
+             * from memory, so a failure writes nothing, while here the blocks
+             * before the failing one are already on the disk (HANDOFF.md, SMD
+             * open items). Suspected nd100x bug, see nd100x BUGS.md:
+             * ND-11.020.01 sec 2.5 status bit 11 is "FIFO over/underrun or
+             * ND-100 Bus error", and nd100x does not set it. */
+            smd_stop_at(s, valid);
+            break;
+        }
         /* One M1 block came from ND memory into block_buf. Only the data words
          * go to the disk: in long mode the 4 words after each 512 are the ECC
          * and end of record the program supplies, and the image file has
@@ -1213,6 +1263,14 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
     }
 
     case ND_SMD_PHASE_FORMAT_FETCH:
+        /* A failed memory read gives the field word 0 (nd100x: "v < 0 ? 0 : v")
+         * and the fetch carries on with the next word. */
+        if (req->error)
+        {
+            s->cmp_buf[s->chunk_offset + req->words_moved] = 0;
+            if (smd_skip_failed_word(s, req, s->cmp_buf))
+                break;
+        }
         /* One track's address fields are in cmp_buf: keep them if they are not
          * the natural ones, then the next track (head advance, then cylinder). */
         smd_store_track_format(s, s->unit, s->fmt_cylinder, s->fmt_head,
@@ -1302,16 +1360,14 @@ static void smd_storage_complete(void *requester, nd_storage_request *req)
  * NOTE: the RetroCore oracle currently calls HandleError here and must take the
  * same fix to stay aligned.
  *
- * Status bit 4 follows b5, and Fig. 14 of ND-11.020.01 takes the error
- * interrupt straight from status bit 4 AND control bit 1, so the line is raised
- * when error interrupts are enabled. DIVERGENCE: nd100x raises no interrupt on
- * an illegal load. */
+ * No interrupt is raised, as in nd100x (smd_write: handle_error then return,
+ * no dev_set_interrupt_status). Suspected nd100x bug, see nd100x BUGS.md:
+ * status bit 4 follows b5, and ND-11.020.01 sec 3.7, Fig. 14 takes the error
+ * interrupt straight from status bit 4 AND control bit 1. */
 static void smd_illegal_load(nd_smd *s)
 {
     s->illegal_load = true;
     s->abnormal_completion = true;
-    if (s->err_int_enabled)
-        smd_set_interrupt(s, true);
 }
 
 /* Is loading a data register (memory address, block address, word counter,

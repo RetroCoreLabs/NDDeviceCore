@@ -66,9 +66,9 @@
 **   0  interrupt enabled          8  address mismatch                    **
 **   1  error interrupt enabled    9  data error (test / long mode)       **
 **   2  active                     10 comparer error                      **
-**   3  finished with an operation 11 DMA channel (ND-100 bus) error      **
+**   3  finished with an operation 11 DMA channel error (never set)      **
 **   4  hardware error = inclusive 12 abnormal completion                 **
-**      OR of 5-11 and seekErr     13 disk unit NOT ready (FORCED 1 when   **
+**      OR of 5-10 and seekErr     13 disk unit NOT ready (FORCED 1 when   **
 **   5  illegal load                  no disk selected / attached)        **
 **   6  time out                   14 on cylinder (0 with no pack)        **
 **   7  hardware error 2           15 register multiplex bit (CWR)        **
@@ -282,7 +282,6 @@ typedef struct nd_smd
     bool     address_mismatch;    /**< bit 8  - block address out of bounds   */
     bool     crc_error;           /**< bit 9  - data error (test / long mode) */
     bool     comparer_error;      /**< bit 10 - M3 compare mismatch           */
-    bool     dma_error;           /**< bit 11 - ND-100 bus error on a DMA     */
     bool     abnormal_completion; /**< bit 12 - an error ended the command    */
     bool     cwr_bit;             /**< bit 15 - register multiplex (latched)  */
 
@@ -347,6 +346,7 @@ typedef struct nd_smd
     uint32_t words_left;          /**< words still to move                    */
     uint32_t chunk_words;         /**< words in the block now in flight       */
     uint32_t chunk_sectors;       /**< whole sectors the block covers on disk */
+    uint32_t chunk_offset;        /**< words of the block passed a failed cycle */
     bool     long_mode;           /**< this transfer runs in long mode        */
     uint32_t test_index;          /**< test mode: next pattern word number    */
     uint32_t end_delay;           /**< ticks before END_PENDING may end       */

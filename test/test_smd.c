@@ -1035,7 +1035,9 @@ static void test_m3_compare(void)
     CHECK(st & ST_COMPARE, "M3 mismatch: compare error b10 set");
     CHECK(st & ST_INCL_OR, "M3 mismatch: error OR b4 set");
     CHECK(!(st & ST_ACTIVE), "M3 mismatch: command still ends");
-    CHECK_EQ(r.smd.core_address, MEM + WC, "M3 mismatch: ran to the word count");
+    /* nd100x stops at the first difference, the counters on that word. */
+    CHECK_EQ(r.smd.core_address, MEM + 1200, "M3 mismatch: stops at the differing word");
+    CHECK_EQ(r.smd.word_counter, WC - 1200, "M3 mismatch: words left from that word");
 }
 
 /* M2: the words are read and counted, no memory cycle is made, the address
@@ -1282,14 +1284,26 @@ static void test_geometry_by_size(void)
     CHECK(r.smd.geo_heads == 16u && r.smd.geo_spt == 44u && r.smd.geo_max_cyl == 1024u,
           "0x33900000 bytes: 825 MB XMD");
 
-    /* The Eagle by its exact size (this core's addition, see SMD_LAYOUTS). */
+    /* An Eagle-sized image (20 * 24 * 842 sectors): nd100x never picks the
+     * Eagle by size, so it is the largest default that fits, DT288
+     * (suspected nd100x bug, see nd100x BUGS.md and SMD_LAYOUTS). */
     rig_init(&r, 0);
     r.store.size[0] = 20u * 24u * 842u * 1024u;
     smd_program(&r, 0, 0, 0, 0, 0, 0);
     smd_go(&r, 0, ND_SMD_OP_READ, 0);
     rig_run(&r);
-    CHECK(r.smd.geo_heads == 20u && r.smd.geo_spt == 24u && r.smd.geo_max_cyl == 842u,
-          "exact Eagle size: 474 MB Eagle");
+    CHECK(r.smd.geo_heads == 19u && r.smd.geo_spt == 18u && r.smd.geo_max_cyl == 823u,
+          "Eagle-sized image: DT288, as nd100x");
+
+    /* An exact 825 MB XMD image is under nd100x's 0x33900000 window, so it
+     * too is the largest default that fits: DT450. */
+    rig_init(&r, 0);
+    r.store.size[0] = 16u * 44u * 1024u * 1024u;
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(r.smd.geo_heads == 24u && r.smd.geo_spt == 26u && r.smd.geo_max_cyl == 711u,
+          "XMD-sized image: DT450, as nd100x");
 }
 
 /* M9 SELECT_RELEASE: the oracle returns with NO completion (a real guest would
@@ -1346,20 +1360,76 @@ static void test_dma_error_isolation(void)
 
     CHECK(!r.smd.active, "DMA bus error clears active (no hang)");
     CHECK_EQ(r.smd.phase, ND_SMD_PHASE_IDLE, "DMA bus error returns to IDLE");
-    /* ND-11.020.01 sec 2.5: status bit 11 is "FIFO over/underrun or ND-100
-     * Bus error". It used to be reported as not-ready (b13). */
+    /* nd100x never checks dev_dma_write: the word is lost, the transfer runs
+     * on and nothing is reported (suspected nd100x bug, see nd100x BUGS.md;
+     * ND-11.020.01 sec 2.5 status bit 11 "ND-100 Bus error"). */
     {
         uint16_t st = rreg(&r, R_STATUS);
-        CHECK(st & (1u << 11), "DMA bus error: status b11 (ND-100 bus error)");
-        CHECK(!(st & ST_NOTREADY), "DMA bus error: not reported as not-ready");
-        CHECK(st & ST_ABNORMAL, "DMA bus error: abnormal completion b12");
-        CHECK(st & ST_INCL_OR, "DMA bus error: error OR b4");
+        CHECK(!(st & (1u << 11)), "M0 bus error: no b11 (nd100x)");
+        CHECK(!(st & ST_ABNORMAL), "M0 bus error: no abnormal completion (nd100x)");
+        CHECK(!(st & ST_INCL_OR), "M0 bus error: no error at all (nd100x)");
     }
-    CHECK_EQ(r.smd.core_address, MEM + 3u, "DMA bus error: address stops at the failing word");
-    CHECK_EQ(r.smd.word_counter, WC - 3u, "DMA bus error: count of the words not moved");
-    CHECK_EQ(r.dev->interrupt_bits, (1u << 11),
-             "DMA bus error raises the error interrupt");
+    CHECK_EQ(r.smd.core_address, MEM + WC, "M0 bus error: the counters step past the word");
+    CHECK_EQ(r.smd.word_counter, 0, "M0 bus error: the transfer runs to its end");
+    CHECK_EQ(r.bus.ram[MEM + 2u], wpat(2), "M0 bus error: the word before is written");
+    CHECK_EQ(r.bus.ram[MEM + 4u], wpat(4), "M0 bus error: the word after is written");
+    CHECK_EQ(r.dev->interrupt_bits, 0,
+             "M0 bus error: no interrupt with only bit 1 set");
     CHECK_EQ(r.bus.ram[MEM + 3u], 0, "the faulting word never reached ND memory");
+
+    /* M1: a failed memory read ends the operation with b12 only, the counters
+     * on the failing word (nd100x handle_error(READ_ERROR) + finish_operation;
+     * its b13 is overwritten by the status read). */
+    rig_init(&r, 0);
+    r.bus.force_err      = true;
+    r.bus.force_err_addr = MEM + 5u;
+    smd_program(&r, 0, MEM, 0, 0, 1, WC);
+    smd_go(&r, 0, ND_SMD_OP_WRITE, CW_INT_EN);
+    rig_run(&r);
+    {
+        uint16_t st = rreg(&r, R_STATUS);
+        CHECK(st & ST_ABNORMAL, "M1 bus error: abnormal completion b12");
+        CHECK(!(st & (ST_INCL_OR | ST_NOTREADY | (1u << 11))), "M1 bus error: nothing else");
+        CHECK(!(st & ST_ACTIVE), "M1 bus error: ended");
+    }
+    CHECK_EQ(r.smd.core_address, MEM + 5u, "M1 bus error: address on the failing word");
+    CHECK_EQ(r.smd.word_counter, WC - 5u, "M1 bus error: words left from it");
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "M1 bus error: end interrupt (bit 0)");
+
+    /* M3: a failed memory read is a compare error with b12 (nd100x). */
+    rig_init(&r, 0);
+    put_pattern(&r, 0, 1024u, WC);               /* the disk side equals memory */
+    for (uint32_t i = 0; i < WC; i++) r.bus.ram[MEM + i] = wpat(i);
+    r.bus.force_err      = true;
+    r.bus.force_err_addr = MEM + 7u;
+    smd_program(&r, 0, MEM, 0, 0, 1, WC);
+    smd_go(&r, 0, ND_SMD_OP_COMPARE, 0);
+    rig_run(&r);
+    {
+        uint16_t st = rreg(&r, R_STATUS);
+        CHECK(st & ST_COMPARE, "M3 bus error: compare error b10");
+        CHECK(st & ST_ABNORMAL, "M3 bus error: abnormal completion b12");
+    }
+    CHECK_EQ(r.smd.core_address, MEM + 7u, "M3 bus error: address on the failing word");
+
+    /* M5: a failed field read is taken as 0 and the fetch goes on (nd100x
+     * "v < 0 ? 0 : v"). Natural fields of C0 H1 with word 3 failing: that word
+     * (sector 1's head/sector word, 0x0101) reads as 0, so the track is kept. */
+    rig_init(&r, 0);
+    for (uint32_t i = 0; i < 18u; i++)
+    {
+        r.bus.ram[MEM + 2u * i]      = 0;
+        r.bus.ram[MEM + 2u * i + 1u] = (uint16_t)((1u << 8) | i);
+    }
+    r.bus.force_err      = true;
+    r.bus.force_err_addr = MEM + 3u;
+    smd_program(&r, 0, MEM, 0, 1, 0, 36);
+    smd_go(&r, 0, ND_SMD_OP_WRITE_FORMAT, 0);
+    rig_run(&r);
+    CHECK(!(rreg(&r, R_STATUS) & (ST_INCL_OR | ST_ABNORMAL)), "M5 bus error: nothing reported");
+    CHECK_EQ(r.smd.format_count, 1, "M5 bus error: the track is kept (word read as 0)");
+    CHECK(r.smd.formats[0].field[1][1] == 0 && r.smd.formats[0].field[2][1] == 0x0102u,
+          "M5 bus error: the failing word is 0, the next one is fetched");
 }
 
 /* MASS-storage AUTOLOAD (boot) contract.
@@ -1714,7 +1784,7 @@ static void test_illegal_load_off_cylinder(void)
     wreg(&r, R_LOAD_BLOCK, 0x0005);
     CHECK(r.smd.illegal_load, "block address off cylinder: illegal load");
     CHECK_EQ(r.smd.block_address_i, 0, "block address off cylinder: dropped");
-    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "illegal load with bit 1: error interrupt");
+    CHECK_EQ(r.dev->interrupt_bits, 0, "illegal load with bit 1: no interrupt (nd100x)");
 
     r.smd.illegal_load = false;
     wreg(&r, R_LOAD_MEM, 0x0123);
@@ -1832,7 +1902,7 @@ static void test_seek_complete_search(void)
     CHECK(st & ST_ABNORMAL, "M6 no seek: abnormal completion b12");
     CHECK(st & ST_INCL_OR, "M6 no seek: error OR b4");
     CHECK(r.smd.seek_error, "M6 no seek: the seek error is not cleared (nd100x)");
-    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "M6 timeout: error interrupt (bit 1)");
+    CHECK_EQ(r.dev->interrupt_bits, 0, "M6 timeout with only bit 1: no interrupt (nd100x)");
 
     /* A transfer uses up the seek: M6 after it times out. */
     rig_init(&r, 0);
@@ -1870,7 +1940,10 @@ static void test_seek_complete_search(void)
     CHECK(rreg(&r, R_STATUS) & ST_TIMEOUT, "M6 after M7: no pulse, timeout (nd100x)");
 }
 
-/* The interrupt of Fig. 14: (end AND bit 0) OR (status bit 4 AND bit 1). */
+/* The end interrupt follows control bit 0 alone, error end or not; bit 1 is
+ * not looked at (nd100x smd_read_end / finish_operation). Suspected nd100x
+ * bug, see nd100x BUGS.md: ND-11.020.01 Fig. 14 also takes status bit 4 AND
+ * control bit 1. */
 static void test_error_interrupt_rule(void)
 {
     static rig r;
@@ -1879,7 +1952,7 @@ static void test_error_interrupt_rule(void)
     rig_init(&r, 0);
     smd_program(&r, 0, 0, 0, 5, 0, 0);          /* head 5: address mismatch */
     smd_go(&r, 0, ND_SMD_OP_READ, CW_ERR_INT);
-    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "error end, bit 1 only: interrupt");
+    CHECK_EQ(r.dev->interrupt_bits, 0, "error end, bit 1 only: no interrupt (nd100x)");
 
     rig_init(&r, 0);
     smd_program(&r, 0, 0, 0, 5, 0, 0);
@@ -1953,7 +2026,9 @@ static void test_write_fault(void)
     CHECK(!(st & ST_ACTIVE), "write fault: ended");
 }
 
-/* M3 compare: a mismatch is not an abnormal end (sec 3.7.2, Fig. 14). */
+/* M3 compare: the first difference ends the operation with b10 and b12
+ * (nd100x). Suspected nd100x bug, see nd100x BUGS.md: sec 3.7.2 and Fig. 14
+ * do not list compare error among the abnormal ends. */
 static void test_compare_not_abnormal(void)
 {
     static rig r;
@@ -1968,7 +2043,8 @@ static void test_compare_not_abnormal(void)
     rig_run(&r);
     st = rreg(&r, R_STATUS);
     CHECK(st & ST_COMPARE, "compare mismatch: b10");
-    CHECK(!(st & ST_ABNORMAL), "compare mismatch: no abnormal completion b12");
+    CHECK(st & ST_ABNORMAL, "compare mismatch: abnormal completion b12 (nd100x)");
+    CHECK_EQ(r.smd.core_address, 107, "compare mismatch: stops at the differing word");
 }
 
 /* TEST MODE (sec 4.4, nd100x smd_test_pattern_word): M0 delivers 052525,
@@ -2011,7 +2087,8 @@ static void test_test_mode(void)
     st = rreg(&r, R_STATUS);
     CHECK(st & ST_COMPARE, "test M3 mismatch: compare error b10");
     CHECK(st & ST_DATAERR, "test M3 mismatch: data error b9");
-    CHECK_EQ(r.smd.core_address, 1000u + 1100u, "test M3 mismatch: ran to the count");
+    CHECK(st & ST_ABNORMAL, "test M3 mismatch: abnormal completion b12 (nd100x)");
+    CHECK_EQ(r.smd.core_address, 1000u + 1050u, "test M3 mismatch: stops at the differing word");
 }
 
 /* ECC control: ONE write loads it (sec 2.8; nd100x). Long mode (bit 2): 516

@@ -943,7 +943,9 @@ int main(void)
               "completion with the interrupt disabled raises nothing");
     }
 
-    /* --- 23. an ERROR completion interrupts when error interrupts are on - */
+    /* --- 23. an ERROR completion interrupts on control bit 0 only -------- *
+     * As nd100x (wd_transfer_end): bit 1, "Enable interrupt on errors"
+     * (sec 3.4), is not looked at. Suspected nd100x bug, see nd100x BUGS.md. */
     {
         rig_init(&r, 0);
         r.store.attached[0] = false;
@@ -952,8 +954,16 @@ int main(void)
         wreg(&r, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_ERR_INT | CW_ACTIVE));
         rig_run(&r);
 
+        CHECK((r.dev->interrupt_bits & L11) == 0,
+              "an error completion with only bit 1 set raises nothing (nd100x)");
+
+        rig_init(&r, 0);
+        r.store.attached[0] = false;
+        setup_transfer(&r, 0x0100, 0, 0, 512);
+        wreg(&r, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_INT_EN | CW_ACTIVE));
+        rig_run(&r);
         CHECK((r.dev->interrupt_bits & L11) != 0,
-              "an error completion interrupts when error interrupts are enabled");
+              "an error completion interrupts with bit 0 set");
         CHECK_EQ(r.dev->vt->ident(r.dev, 11), 001, "IDENT after an error returns 1");
     }
 
