@@ -33,6 +33,10 @@
 **   - interrupt only when enabled; IDENT returns 017 and clears it      **
 **   - device clear resets state                                         **
 **   - M8 run-ECC COMPLETES (does not hang) - the anti-hang divergence   **
+**   - MASS autoload (boot): the microcode block-0 -> memory-0 M0 read is  **
+**     served end-to-end (no SMD hardware autoload exists)                 **
+**   - controller model: ECC (single-write) vs 15MHz SMD (two-write flip-  **
+**     flop) word counter; the real single +7 boot write loads 1024 on ECC **
 **                                                                       **
 ** Byte order (verified against the oracle): the image is BIG-ENDIAN, so **
 ** ND word i == (media[2i] << 8) | media[2i+1].                          **
@@ -85,6 +89,12 @@ typedef struct
     uint16_t wdata;
     int      latency;
 
+    /* Fault injection: when force_err is set, the DMA word at force_err_addr
+     * completes with a BUS ERROR (defaults off - memset-zeroed - so existing
+     * tests are unaffected). */
+    bool     force_err;
+    uint32_t force_err_addr;
+
     int      irq_calls;
     bool     irq_last_active;
     int      dma_starts;    /* memory cycles the controller asked for */
@@ -113,8 +123,12 @@ static bool fk_dma_poll(void *ctx, uint16_t *out_rdata, bool *out_err)
         return false;
 
     b->pending = false;
+
+    bool err = (b->force_err && b->addr == b->force_err_addr);
     if (out_err)
-        *out_err = false;
+        *out_err = err;
+    if (err)
+        return true;                  /* bus error: no memory contact */
 
     if (b->is_write)
     {
@@ -432,6 +446,10 @@ static void test_register_multiplex(void)
     static rig r;
     printf("test_register_multiplex\n");
     rig_init(&r, 0);
+    /* Exercises the 15MHz seek-condition discriminator (bit 12), so select the
+     * 15MHz card explicitly (it is also the default; the explicit select keeps
+     * the test independent of that). */
+    nd_smd_set_controller(&r.smd, ND_SMD_CTRL_SMD_15MHZ);
 
     /* Reads return 0 until a unit is selected. */
     CHECK_EQ(rreg(&r, R_STATUS), 0, "no read before a unit is selected");
@@ -470,6 +488,9 @@ static void test_flipflop_loading(void)
     static rig r;
     printf("test_flipflop_loading\n");
     rig_init(&r, 0);
+    /* This test is about the 15MHz card's register flip-flop, so select the
+     * 15MHz card explicitly (it is also the default). */
+    nd_smd_set_controller(&r.smd, ND_SMD_CTRL_SMD_15MHZ);
 
     wreg(&r, R_CONTROL, cw(0, 0, 0));  /* select unit 0, CWR=0 */
 
@@ -774,8 +795,38 @@ static void test_illegal_load(void)
     uint16_t st = rreg(&r, R_STATUS);
     CHECK(st & ST_ILLEGAL, "illegalLoad set when loading a register while active");
     CHECK(st & ST_INCL_OR, "inclusive-or error bit set on illegal load");
+    /* DISC-TEMA item 5: the illegal load must NOT abort the transfer - active
+     * (b2) stays set and the in-flight read continues. */
+    CHECK(st & ST_ACTIVE, "illegal load keeps the controller ACTIVE (DISC-TEMA)");
+    CHECK(r.smd.active, "illegal load does not abort the in-flight transfer");
 
-    rig_run(&r); /* drain the aborted transfer's outstanding request */
+    rig_run(&r); /* the (still-running) transfer completes normally */
+
+    /* illegal-load is per-operation: a fresh GO clears b5. */
+    CHECK(r.smd.illegal_load, "illegal_load still latched before the next GO");
+    smd_program(&r, 0, 2000, 0, 0, 1, 512);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    CHECK(!r.smd.illegal_load, "illegal_load cleared at the start of the next GO");
+    rig_run(&r);
+}
+
+/* DISC-TEMA item 6: an illegal (out-of-range) block address must raise BOTH
+ * address-mismatch (status b8) and seek-error (seek-condition b11). */
+static void test_seek_error_on_illegal_address(void)
+{
+    static rig r;
+    printf("test_seek_error_on_illegal_address\n");
+    rig_init(&r, 0);
+
+    /* Cylinder 9999 is well beyond the 38MB geometry (max 411). */
+    smd_program(&r, 0, 2000, 9999 /*cyl*/, 0, 0, 512);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+
+    uint16_t seek = rreg(&r, R_SEEK);
+    CHECK(seek & (1u << 11), "seek-error (seek-cond b11) set on illegal block address");
+    uint16_t st = rreg(&r, R_STATUS);
+    CHECK(st & (1u << 8), "address-mismatch (status b8) set on illegal block address");
 }
 
 static void test_seek_ops(void)
@@ -783,24 +834,30 @@ static void test_seek_ops(void)
     static rig r;
     printf("test_seek_ops\n");
 
-    /* M4 initiate-seek: completes, sets this unit's seek-complete bit. */
+    /* M4 initiate-seek: completes, sets this unit's seek-complete bit, and
+     * CLEARS a pending seek error (the oracle clears it on M4/M6/M7 alike). */
     rig_init(&r, 0);
+    r.smd.seek_error = true;                  /* pre-load a seek error */
     smd_program(&r, 0, 0, 0, 0, 0, 0);
     smd_go(&r, 0, ND_SMD_OP_INITIATE_SEEK, CW_INT_EN);
     rig_run(&r);
     CHECK(r.smd.seek_complete_bits & (1 << 0), "M4 sets seek-complete for the unit");
+    CHECK(!r.smd.seek_error, "M4 clears the seek error (oracle: M4/M6/M7 all do)");
     CHECK(!r.smd.active, "M4 completes (not active)");
     CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "M4 raises interrupt when enabled");
 
-    /* M6 seek-complete-search: onCylinder + seek-complete for the unit. */
+    /* M6 seek-complete-search: onCylinder + seek-complete, ALSO clears a pending
+     * seek error (oracle SEEK_COMPLETE sets seekError=0). */
     rig_init(&r, 0);
+    r.smd.seek_error = true;
     smd_program(&r, 1, 0, 0, 0, 0, 0);
     smd_go(&r, 1, ND_SMD_OP_SEEK_COMPLETE, 0);
     rig_run(&r);
     CHECK(r.smd.on_cylinder[1], "M6 sets on-cylinder");
     CHECK(r.smd.seek_complete_bits & (1 << 1), "M6 sets seek-complete for the unit");
+    CHECK(!r.smd.seek_error, "M6 clears the seek error (oracle: M4/M6/M7 all do)");
 
-    /* M7 return-to-zero: clears the seek error (only M7 does). */
+    /* M7 return-to-zero: clears the seek error (as do M4/M6, per the oracle). */
     rig_init(&r, 0);
     r.smd.seek_error = true;                 /* pre-load a seek error */
     smd_program(&r, 0, 0, 0, 0, 0, 0);
@@ -1146,6 +1203,297 @@ static void test_geometry_by_size(void)
     CHECK(r.smd.geo_heads == 5u && r.smd.geo_max_cyl == 411u, "20 MiB: smallest entry (5/411)");
 }
 
+/* M9 SELECT_RELEASE: the oracle returns with NO completion (a real guest would
+ * HANG) and nulls the drive selection. Our port MUST complete AND null the
+ * selection - the anti-hang divergence, mirroring test_m8_completes for M8. */
+static void test_select_release_no_hang(void)
+{
+    static rig r;
+    printf("test_select_release_no_hang\n");
+    rig_init(&r, 0);
+
+    smd_program(&r, 0, 0, 0, 0, 0, 0);       /* selects the unit */
+    CHECK(r.smd.disk_selected, "unit selected before M9");
+
+    smd_go(&r, 0, ND_SMD_OP_SELECT_RELEASE, CW_INT_EN);
+    rig_run(&r);
+
+    CHECK(!r.smd.active, "M9 clears active (does not hang)");
+    CHECK_EQ(r.smd.phase, ND_SMD_PHASE_IDLE, "M9 returns to IDLE (does not hang)");
+    CHECK(!r.smd.disk_selected, "M9 nulls the drive selection");
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "M9 raises interrupt when enabled");
+    /* NB: not asserting ST_READY here - after releasing the drive the status
+     * register reads back NOT ready (even though smd_read_end sets the internal
+     * ready_for_transfer flag). That is plausibly correct for a release op, but
+     * it is an oracle-truth question, so this test does not pin it. */
+}
+
+/* A BUS ERROR partway through a READ's DMA-to-memory phase must END the request
+ * cleanly (READ_ERROR: unit not-ready, error interrupt, back to IDLE) and never
+ * hang - the error-isolation the concurrency design relies on. This path
+ * (smd_dma_complete: req->error -> smd_handle_error) had no coverage because the
+ * fake bus never faulted. */
+static void test_dma_error_isolation(void)
+{
+    static rig r;
+    const uint32_t MEM = 200, WC = 64;
+    printf("test_dma_error_isolation\n");
+    rig_init(&r, 0);
+
+    for (uint32_t i = 0; i < WC; i++)        /* real disk data to read back */
+    {
+        uint16_t w = wpat(i);
+        r.store.media[0][1024u + 2u * i]      = (uint8_t)(w >> 8);
+        r.store.media[0][1024u + 2u * i + 1u] = (uint8_t)(w & 0xFFu);
+    }
+
+    /* Fault the 4th DMA word (well inside the first block). */
+    r.bus.force_err      = true;
+    r.bus.force_err_addr = MEM + 3u;
+
+    smd_program(&r, 0, MEM, 0, 0, 1, WC);
+    smd_go(&r, 0, ND_SMD_OP_READ, CW_ERR_INT);   /* error interrupt enabled */
+    rig_run(&r);
+
+    CHECK(!r.smd.active, "DMA bus error clears active (no hang)");
+    CHECK_EQ(r.smd.phase, ND_SMD_PHASE_IDLE, "DMA bus error returns to IDLE");
+    CHECK(r.smd.disk_unit_not_ready[0],
+          "DMA bus error flags the unit not-ready (READ_ERROR)");
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11),
+             "DMA bus error raises the error interrupt");
+    CHECK_EQ(r.bus.ram[MEM + 3u], 0, "the faulting word never reached ND memory");
+}
+
+/* MASS-storage AUTOLOAD (boot) contract.
+ *
+ * There is NO special hardware autoload on the SMD - unlike the floppy's
+ * `1560&` PIO byte server, booting from an SMD is driven entirely by the
+ * ND-120 CPU microcode ("MASS storage load" path), which just programs the
+ * ORDINARY registers to do a single M0-Read of block 0 into physical memory
+ * address 0, then starts the CPU at 0. So the controller only has to serve a
+ * normal M0 read - which the tests above already exercise. This test pins the
+ * SPECIFIC boot parameters end-to-end so a regression that broke booting (e.g.
+ * block-0 addressing, the zero core address, or the 1024-word/2-sector count)
+ * would be caught here rather than only on real hardware.
+ *
+ * The register sequence mirrors the microcode MASS path
+ *   (nd-120/Code/Microcode/nd-120-delilah-L-from-K.uc, label MASS: 5870-5957):
+ *     IOX N+1 = 0  (core address, HI then LO)  -> DMA target = phys addr 0
+ *     IOX N+3 = 0  (block address I: head/sector 0; cylinder defaults 0) -> LBA 0
+ *     IOX N+7 = 2000 oct = 1024 (word counter)  -> one ND page = two sectors
+ *     IOX N+5 = 4  (control word: Active + M0)   -> GO, read transfer
+ *     poll IOX N+4 bit 2 (Active) until clear, then START at 0.
+ *
+ * WORD-COUNTER WRITE COUNT:
+ *   The delilah MASS boot microcode writes the WORD COUNTER (N+7) only ONCE with
+ *   002000 oct. The 15MHz SMD word counter is "increased from 16 to 24 bits ...
+ *   loaded by two successive instructions" (ND-11.020.01 sec.2.8), but on the
+ *   card the FIRST write of a pair loads all 24 bits (bits 16-23 from A bits
+ *   0-7, bits 0-15 from A; card 3044 logic diagram, ND-11.020.01 scan page 118;
+ *   see test_ma_wc_flipflop). So a single write of 002000 gives 00 002000 =
+ *   1024 words on the 15MHz card too. (An earlier reading here took the first
+ *   write as "HI byte only", which made it a zero-length boot.) The OLDER ECC
+ *   disk controller
+ *   loads both the core address and the word counter in a SINGLE write: its own
+ *   IOX examples (ND-11.013.01A EN sec.8.1) show "LDA WC / IOX WC" and "IOX LCA"
+ *   as single loads, with the word count range 1-2000B (16-bit). The ECC card
+ *   answers the SAME IOX base/ident as the 15MHz SMD (that manual's sec: IOX
+ *   1550, ident 20), i.e. 1540/1550 is one slot served by either generation.
+ *
+ *   So the mass-storage boot works on both cards, which nd_smd models via
+ *   nd_smd_set_controller / has_flipflops (default 15MHz flip-flop card;
+ *   ND_SMD_CTRL_ECC_DISC = single-write). This test uses the 15MHz model and the
+ *   documented two-write contract (the SINTRAN driver sequence);
+ *   test_mass_autoload_ecc below replays the REAL single +7 boot write against
+ *   the ECC model, and test_15mhz_single_write_loads_24_bits the same write on
+ *   the 15MHz card. nd100x gates LoadWordCounter on hasFlipFlops the same way. */
+static void test_mass_autoload(void)
+{
+    static rig r;
+    const unsigned UNIT = 0;
+    const uint32_t MEM  = 0;      /* boot block lands at physical address 0    */
+    const uint32_t WC   = 1024;   /* 2000 oct = one ND page = two 512w sectors */
+    /* CHS(0,0,0) -> LBA 0, byte position 0 (return-to-zero boot block). */
+    const uint32_t POS  = 0;
+
+    printf("test_mass_autoload\n");
+    rig_init(&r, 0);
+    /* This test drives the documented TWO-write SINTRAN driver sequence on the
+     * 15MHz card, selected explicitly (it is also the default;
+     * test_mass_autoload_ecc covers the single +7 boot write on the ECC model). */
+    nd_smd_set_controller(&r.smd, ND_SMD_CTRL_SMD_15MHZ);
+
+    /* Lay a distinctive big-endian "boot block" at block 0 of unit 0. */
+    for (uint32_t i = 0; i < WC; i++)
+    {
+        uint16_t w = wpat(0xB007u + i);
+        r.store.media[UNIT][POS + 2u * i]      = (uint8_t)(w >> 8);
+        r.store.media[UNIT][POS + 2u * i + 1u] = (uint8_t)(w & 0xFFu);
+    }
+
+    /* Program exactly the boot parameters (documented two-write contract) and
+     * GO with M0 read - no interrupt enable, the microcode polls status bit 2. */
+    smd_program(&r, UNIT, MEM, 0 /*cyl*/, 0 /*head*/, 0 /*sector*/, WC);
+    smd_go(&r, UNIT, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+
+    /* The whole boot block reached ND memory starting at address 0, word for
+     * word, big-endian - this is what the CPU then autostarts into at 0. */
+    int mism = 0;
+    for (uint32_t i = 0; i < WC; i++)
+        if (r.bus.ram[MEM + i] != wpat(0xB007u + i)) mism++;
+    CHECK_EQ(mism, 0, "MASS autoload: 1024-word boot block lands at ND memory 0");
+
+    /* The very first boot word is at physical address 0 (the CPU's start). */
+    CHECK_EQ(r.bus.ram[0], wpat(0xB007u), "boot word 0 is at physical address 0");
+
+    /* Core address advanced by exactly the words moved (0 -> 1024): confirms a
+     * full-length transfer ran, not a truncated/zero-length one. */
+    CHECK_EQ(r.smd.core_address, WC, "core address advanced by the 1024 words read");
+
+    /* The controller polls clean: ready set, active clear, no error - which is
+     * exactly what the microcode's status-bit-2 poll waits for before START. */
+    uint16_t st = rreg(&r, R_STATUS);
+    CHECK(st & ST_READY, "status ready after boot read (microcode poll released)");
+    CHECK(!(st & ST_ACTIVE), "status active clear after boot read");
+    CHECK(!(st & ST_INCL_OR), "status no error after boot read");
+}
+
+/* MASS autoload on the ECC (single-write, no-flip-flop) controller.
+ *
+ * This replays the ND-120 delilah MASS boot microcode VERBATIM - including the
+ * word counter written to N+7 exactly ONCE - against the ECC controller model
+ * (nd_smd_set_controller(ND_SMD_CTRL_ECC_DISC)). On this card the single +7
+ * write loads the full 16-bit count, so the boot transfers 1024 words. This is
+ * the faithful boot-contract test on that card (test_mass_autoload above uses the
+ * two-write SINTRAN driver sequence on the default 15MHz model). Primary sources:
+ * ND-11.013.01A EN sec.8.1 (ECC single-write LDA WC/IOX WC, IOX LCA);
+ * nd-120-delilah-L-from-K.uc MASS: 5870-5957 (the single +7 IOXG at :5909). */
+static void test_mass_autoload_ecc(void)
+{
+    static rig r;
+    const unsigned UNIT = 0;
+    const uint32_t WC   = 1024;   /* 2000 oct = one ND page = two 512w sectors */
+
+    printf("test_mass_autoload_ecc\n");
+    rig_init(&r, 0);
+
+    /* Select the ECC controller model: no register-load flip-flops. */
+    nd_smd_set_controller(&r.smd, ND_SMD_CTRL_ECC_DISC);
+    CHECK(!nd_smd_has_flipflops(&r.smd), "ECC controller reports no flip-flops");
+
+    /* Distinctive big-endian boot block at block 0 (LBA 0, byte position 0). */
+    for (uint32_t i = 0; i < WC; i++)
+    {
+        uint16_t w = wpat(0xEC00u + i);
+        r.store.media[UNIT][2u * i]      = (uint8_t)(w >> 8);
+        r.store.media[UNIT][2u * i + 1u] = (uint8_t)(w & 0xFFu);
+    }
+
+    /* The microcode MASS register writes, VERBATIM (each IOX exactly as issued):
+     *   N+1 = 0, N+1 = 0   (core address; two writes, both 0 -> addr 0)
+     *   N+3 = 0            (block address I: head/sector 0; cylinder II stays 0)
+     *   N+7 = 002000       (word counter: ONE write = 1024 on this single-write card)
+     *   N+5 = GO, M0 read
+     * No smd_program() here - that helper does the two-write driver sequence; the
+     * whole point is to prove the SINGLE +7 write loads the full count. */
+    wreg(&r, R_CONTROL, cw(UNIT, 0, 0));     /* select unit 0, CWR=0            */
+    wreg(&r, R_LOAD_MEM, 0);                 /* core address (single write)     */
+    wreg(&r, R_LOAD_MEM, 0);                 /* microcode writes N+1 twice      */
+    wreg(&r, R_LOAD_BLOCK, 0);               /* block address I = 0             */
+    wreg(&r, R_LOAD_WC, 02000);              /* WORD COUNTER: ONE write = 1024  */
+
+    /* The single write really loaded the full count (the crux of the whole boot). */
+    CHECK_EQ(r.smd.word_counter, WC, "ECC: single +7 write loads full 1024-word count");
+    CHECK_EQ(r.smd.word_counter_hi, 0, "ECC: word count HI stays 0 (16-bit count)");
+
+    smd_go(&r, UNIT, ND_SMD_OP_READ, 0);     /* N+5 = GO, M0 read               */
+    rig_run(&r);
+
+    /* The whole boot block reached ND memory 0, word for word - so the single
+     * +7 write really booted (not a zero-length transfer). */
+    int mism = 0;
+    for (uint32_t i = 0; i < WC; i++)
+        if (r.bus.ram[i] != wpat(0xEC00u + i)) mism++;
+    CHECK_EQ(mism, 0, "ECC MASS boot: 1024-word block lands at ND memory 0");
+    CHECK_EQ(r.smd.core_address, WC, "ECC: core address advanced by the 1024 words");
+
+    uint16_t st = rreg(&r, R_STATUS);
+    CHECK(st & ST_READY, "ECC boot: status ready after read");
+    CHECK(!(st & ST_ACTIVE), "ECC boot: status active clear after read");
+    CHECK(!(st & ST_INCL_OR), "ECC boot: status no error after read");
+}
+
+/* The PRODUCTION default after nd_smd_init is the 15MHz card with the memory
+ * address / word count flip-flop, as in nd100x (CONTR_SMD_15MHZ) and ND_SMD.v in
+ * nd-120 (HAS_WC_FLIPFLOP = 1). Checked straight after init, before any
+ * nd_smd_set_controller override. */
+static void test_default_is_15mhz(void)
+{
+    static rig r;
+    printf("test_default_is_15mhz\n");
+    rig_init(&r, 0);
+    CHECK(nd_smd_has_flipflops(&r.smd), "default model is the 15MHz flip-flop card");
+    CHECK_EQ(r.smd.controller, ND_SMD_CTRL_SMD_15MHZ, "default controller is ND_SMD_CTRL_SMD_15MHZ");
+
+    /* And the boot primitive works on the default: a single +7 write of 002000
+     * is the first of a pair, so it loads all 24 bits = 00 002000 = 1024. */
+    wreg(&r, R_CONTROL, cw(0, 0, 0));   /* select unit 0, CWR=0 */
+    wreg(&r, R_LOAD_WC, 02000);         /* ONE write */
+    CHECK_EQ(r.smd.word_counter, 02000, "default 15MHz: single +7 write loads 1024 count");
+    CHECK_EQ(r.smd.word_counter_hi, 0, "default 15MHz: HI count byte = A bits 0-7 = 0");
+}
+
+/* The 15MHz card: the first write of a pair loads all 24 bits (bits 16-23 from
+ * A bits 0-7, bits 0-15 from A), the second loads bits 0-15 only (card 3044
+ * logic diagram, ND-11.020.01 scan page 118). This pins the single boot write on
+ * the flip-flop card. (This test used to pin the opposite - a single write
+ * leaving the count at 0 - from the earlier "first write = HI byte only"
+ * reading of the card.) */
+static void test_15mhz_single_write_loads_24_bits(void)
+{
+    static rig r;
+    printf("test_15mhz_single_write_loads_24_bits\n");
+    rig_init(&r, 0);
+    nd_smd_set_controller(&r.smd, ND_SMD_CTRL_SMD_15MHZ);
+    CHECK(nd_smd_has_flipflops(&r.smd), "15MHz model has flip-flops");
+
+    wreg(&r, R_CONTROL, cw(0, 0, 0));        /* select unit 0, CWR=0            */
+    wreg(&r, R_LOAD_WC, 02000);              /* ONE write -> all 24 bits        */
+    CHECK_EQ(r.smd.word_counter, 02000, "15MHz: single +7 write loads bits 0-15 = 002000");
+    CHECK_EQ(r.smd.word_counter_hi, 0, "15MHz: bits 16-23 = A bits 0-7 of 002000 = 0");
+    CHECK(r.smd.ma_wc_ff, "15MHz: the flip-flop now points at the second write");
+}
+
+/* Seek-condition bit 12 is the card-generation discriminator SINTRAN and the
+ * disk test programs read to tell an SMD apart from an ECC controller: 1 on the
+ * 10/15MHz SMD, 0 on the ECC/BIG-DISC card (ND-11.020.01 sec.2.3 "always 1" vs
+ * ND-11.013.01A EN Read Seek Condition bit 12 "not defined"). It must track the
+ * selected controller model, not be hard-coded. */
+static void test_controller_discriminator_bit(void)
+{
+    static rig r;
+    printf("test_controller_discriminator_bit\n");
+
+    /* 15MHz SMD: seek-condition bit 12 set, ECC-pattern bit 14 clear. (The
+     * 15MHz card is the default; it is selected explicitly anyway.) */
+    rig_init(&r, 0);
+    nd_smd_set_controller(&r.smd, ND_SMD_CTRL_SMD_15MHZ);
+    wreg(&r, R_CONTROL, cw(0, 0, 0));   /* select unit 0 so reads report */
+    CHECK(rreg(&r, R_SEEK) & (1u << 12), "15MHz SMD: seek-condition bit 12 SET (is-SMD)");
+    wreg(&r, R_CONTROL, cw(0, 0, CW_CWR));           /* CWR=1 -> +4 = ECC pattern */
+    CHECK(!(rreg(&r, R_STATUS) & (1u << 14)), "15MHz SMD: ECC-pattern bit 14 CLEAR");
+
+    /* ECC controller: bit 12 clear + ECC-pattern bit 14 set - the two bits a
+     * driver reads to detect ECC vs SMD. */
+    rig_init(&r, 0);
+    nd_smd_set_controller(&r.smd, ND_SMD_CTRL_ECC_DISC);
+    wreg(&r, R_CONTROL, cw(0, 0, 0));
+    CHECK(!(rreg(&r, R_SEEK) & (1u << 12)), "ECC: seek-condition bit 12 CLEAR (is-ECC)");
+    wreg(&r, R_CONTROL, cw(0, 0, CW_CWR));
+    CHECK(rreg(&r, R_STATUS) & (1u << 14), "ECC: ECC-pattern bit 14 SET (is-ECC)");
+}
+
 int main(void)
 {
     printf("=== NDDeviceCore: SMD DISC CONTROLLER (15MHz) ===\n");
@@ -1160,6 +1508,7 @@ int main(void)
     test_read_parity_fault();
     test_disk_not_ready();
     test_illegal_load();
+    test_seek_error_on_illegal_address();
     test_seek_ops();
     test_no_interrupt_when_disabled();
     test_device_clear();
@@ -1171,6 +1520,13 @@ int main(void)
     test_failed_transfer_progress();
     test_oncyl_and_illegal_per_op();
     test_geometry_by_size();
+    test_select_release_no_hang();
+    test_dma_error_isolation();
+    test_mass_autoload();
+    test_mass_autoload_ecc();
+    test_default_is_15mhz();
+    test_15mhz_single_write_loads_24_bits();
+    test_controller_discriminator_bit();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");

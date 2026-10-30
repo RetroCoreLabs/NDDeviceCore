@@ -51,7 +51,9 @@ enum
     CTL_ACTIVE           = 2,  /* GO                                          */
     CTL_TEST_MODE        = 3,
     CTL_DEVICE_CLEAR     = 4,
-    /* bits 5,6 = address bits 16,17 on the OLD 10MHz card only (ignored)     */
+    /* bits 5,6 = core-address bits 16,17 on NON-flip-flop cards (ECC/BIG);    */
+    /*            flip-flop 10/15MHz cards load bits 16-23 via ma_wc_ff and   */
+    /*            ignore bits 5-6. See smd_write_control_word.                 */
     /* bits 7-9 = unit select                                                 */
     CTL_MARGINAL_RECOV   = 10,
     /* bits 11-14 = device operation                                          */
@@ -82,7 +84,7 @@ enum
 {
     SC_UNIT_SELECTED     = 8,  /* bits 8-10 */
     SC_SEEK_ERROR        = 11,
-    SC_IS_SMD_15MHZ      = 12  /* always 1 on the 15MHz card */
+    SC_IS_SMD_15MHZ      = 12  /* 1 on 10/15MHz SMD, 0 on ECC/BIG (has_flipflops) */
 };
 
 static inline bool bit_set(uint16_t value, unsigned bit)
@@ -265,7 +267,15 @@ static uint16_t smd_seek_condition(const nd_smd *s)
     uint16_t v = (uint16_t)(s->seek_complete_bits & 0xFFu);         /* b0-7  */
     v |= (uint16_t)((uint16_t)(s->selected_unit & 0x07u) << SC_UNIT_SELECTED); /* b8-10 */
     if (s->seek_error) v |= (uint16_t)(1u << SC_SEEK_ERROR);        /* b11   */
-    v |= (uint16_t)(1u << SC_IS_SMD_15MHZ);                          /* b12=1 */
+    /* b12 is THE card-generation discriminator SINTRAN and the disk test
+     * programs read to tell the controllers apart: "Always 1" on the 15MHz SMD,
+     * "always 0 on the NORD-10 controller" (ND-11.020.01 sec.2.3), and "Not
+     * defined" (=0) on the ECC Disk Controller (ND-11.013.01A EN, Read Seek
+     * Condition bit 12). So it tracks has_flipflops exactly - 1 for the 10/15MHz
+     * SMD, 0 for ECC/BIG-DISC. Mirrors nd100x deviceSMD.c:221-229. (nd_smd used
+     * to hard-code this to 1, which is wrong once the ECC model is selectable.) */
+    if (s->has_flipflops)
+        v |= (uint16_t)(1u << SC_IS_SMD_15MHZ);                     /* b12   */
     return v;
 }
 
@@ -274,8 +284,12 @@ static uint16_t smd_seek_condition(const nd_smd *s)
 static uint16_t smd_ecc_pattern(const nd_smd *s)
 {
     uint16_t v = (uint16_t)(0x7u << 11); /* bits 11-13 always 1 */
-    /* bit 14 stays 0 (this is the NEW controller); bit 15 = CWR read-back */
-    if (s->cwr_bit) v |= (uint16_t)(1u << 15);
+    /* bit 14 is a second card-generation discriminator: 0 on the NEW 15/10MHz
+     * SMD, 1 on the OLD ECC / BIG-DISC controllers ("to distinguish from the old
+     * HD-100 SMD controller", nd100x deviceSMD.c:283-284). Tracks !has_flipflops,
+     * the same predicate as seek-condition bit 12 (nd_smd used to hard-code 0). */
+    if (!s->has_flipflops) v |= (uint16_t)(1u << 14);
+    if (s->cwr_bit) v |= (uint16_t)(1u << 15);   /* bit 15 = CWR read-back */
     return v;
 }
 
@@ -403,8 +417,9 @@ static void smd_execute_go(nd_smd *s)
     s->abnormal_completion = false;
 
     /* So does illegal load (b5): a stray one must not keep b4 set for every
-     * later command. Source: nd100x (ExecuteGO clears it, citing DISC-TEMA);
-     * NOT from ND-11.020.01, which only says what sets b5. */
+     * later command. Source: nd100x (ExecuteGO clears it, citing DISC-TEMA;
+     * docs/design/DISC-TEMA-CONFORMANCE.md item 5 in the LOKI repository); NOT
+     * from ND-11.020.01, which only says what sets b5. */
     s->illegal_load = false;
 
     /* --- attach check (oracle: HandleError(NO_DISK_ATTACHED)) ----------- */
@@ -449,6 +464,13 @@ static void smd_execute_go(nd_smd *s)
          (uint32_t)sector >= s->geo_spt))
     {
         s->address_mismatch = true;
+        /* DISC-TEMA (Read-Seek-Condition test): an illegal block address must
+         * also raise seek-error (seek-condition b11) - "address greater than the
+         * maximum number of tracks" is a seek-error condition (ND-11.020.01
+         * sec.2.3). The manual says only M7 return-to-zero clears it; this
+         * model (and nd100x) also clears it on M4 and M6 - see the M7 case. See
+         * docs/design/DISC-TEMA-CONFORMANCE.md item 6 in the LOKI repository. */
+        s->seek_error = true;
         smd_handle_error(s);
         return;
     }
@@ -492,6 +514,20 @@ static void smd_execute_go(nd_smd *s)
             smd_read_end(s);
         break;
 
+    /* SEEK TIMING MODEL (M4/M6/M7): we do NOT model the physical drive timing
+     * (CDC 976x / Fujitsu Eagle: 3600 RPM = 16.67 ms/rev, ~30 ms avg seek, 500 ms
+     * seek-timeout) - a fast emulated seek is fine. What matters for conformance
+     * is the on-cylinder (status b14) STATE TRANSITION, not the duration:
+     * DISC-TEMA requires b14 to be 0 WHILE seeking and return to 1 when the heads
+     * are positioned (its failures are "b14 remained 1" / "became 1 immediately").
+     * TODO(DISC-TEMA item 2): today the seek "completes" instantly, so b14 never
+     * drops - non-conformant. (b14 is no longer forced on at unit select; it
+     * is drive state, true from reset.) The fix is to drop
+     * on_cylinder at M4/M7 start and restore it on the completion event; WHICH
+     * event DISC-TEMA polls for (M6 seek-complete-search vs a fixed poll count vs
+     * the seek-complete interrupt) is being pinned from a captured DISC-TEMA
+     * trace before implementing. See docs/design/DISC-TEMA-CONFORMANCE.md in
+     * the LOKI repository. */
     case ND_SMD_OP_INITIATE_SEEK:
         /* M4: state change only. Seek accepted immediately. */
         s->seek_error = false;
@@ -507,7 +543,10 @@ static void smd_execute_go(nd_smd *s)
         break;
 
     case ND_SMD_OP_RETURN_TO_ZERO:
-        /* M7: seek to cylinder 0 and CLEAR the seek error (only M7 does). */
+        /* M7: seek to cylinder 0 and clear the seek error. NB: M4 and M6 clear
+         * it too - the oracle (nd100x deviceSMD.c) sets seekError=0 in all of
+         * INITIATE_SEEK / SEEK_COMPLETE / RETURN_TO_ZERO. (An earlier comment
+         * here wrongly said "only M7 does"; the code was always right.) */
         s->seek_error = false;
         s->on_cylinder[s->selected_unit] = true;
         s->seek_complete_bits |= 1 << s->selected_unit;
@@ -593,11 +632,26 @@ static void smd_read_end(nd_smd *s)
     smd_set_interrupt(s, s->int_enabled);
 }
 
-/* HandleError: mirrors the oracle's HandleError - clear ready + active, clear
- * the flip-flops, mark the selected disk not-ready / off-cylinder, and raise
- * the interrupt IFF error interrupts are enabled. The specific error status
- * bit (illegalLoad / addressMismatch / ...) is set by the caller before this
- * runs. Clearing active here is what keeps an error from hanging the guest. */
+/* HandleError: end an operation in error. Ported from RetroCore's
+ * NDBusDiscControllerSMD.cs HandleError (lines 1668-1686), which nd_smd was
+ * first ported from: set abnormal completion (b12), clear ready + active,
+ * ClearFlipFlops, mark the selected disk not-ready (bit 13), and raise the
+ * level-11 interrupt IFF error interrupts are enabled. The specific error
+ * status bit (addressMismatch / comparerError / ...) is set by the caller
+ * before this runs.
+ *
+ * Unlike the RetroCore version it does NOT force the disk off-cylinder (bit
+ * 14): an error does not move the heads. nd100x (device_smd.c handle_error)
+ * leaves on-cylinder alone too.
+ *
+ * nd100x splits the same work in two: its handle_error sets the status bits
+ * (b12 and the one error bit) and leaves active alone, and its read / write /
+ * compare error sites then call finish_operation, which ends the command.
+ *
+ * An ILLEGAL LOAD (a register loaded while active) does NOT come here: it sets
+ * b5 and b12, drops the write and leaves the controller ACTIVE (DISC-TEMA
+ * Status Register bits test; nd100x and ND_SMD.v in nd-120 do the same). See
+ * smd_write_core_address. */
 static void smd_handle_error(nd_smd *s)
 {
     s->abnormal_completion = true;   /* sec 3.7.2: every error end */
@@ -801,8 +855,28 @@ static void smd_write_core_address(nd_smd *s, uint16_t value)
 {
     if (s->active)
     {
+        /* DISC-TEMA (Status Register bits test): an illegal load (loading a
+         * transfer register while active) sets illegal-load (b5) + OR (b4) and
+         * DISCARDS the write, but the controller stays ACTIVE (b2) - the in-flight
+         * transfer must not be aborted. So NOT smd_handle_error here (which would
+         * clear active). b5 is per-operation - cleared at the next GO
+         * (smd_execute_go). See docs/design/DISC-TEMA-CONFORMANCE.md item 5
+         * in the LOKI repository.
+         * NOTE: the RetroCore oracle currently calls HandleError here too and must
+         * take the same fix to stay aligned.
+         * Abnormal completion (b12) is set with b5, as nd100x (handle_error for
+         * DISK_ERR_ILLEGAL_WHILE_ACTIVE) and ND_SMD.v in nd-120 both do. */
         s->illegal_load = true;
-        smd_handle_error(s);
+        s->abnormal_completion = true;
+        return;
+    }
+
+    /* Non-flip-flop controllers (ECC/BIG-DISC) load the full 16-bit value in ONE
+     * write; bits 16-17 come from control-word bits 5-6 (smd_write_control_word).
+     * Mirrors nd100x device_smd.c (Load Memory Address, !hasFlipFlops). */
+    if (!s->has_flipflops)
+    {
+        s->core_address = value;
         return;
     }
 
@@ -817,6 +891,18 @@ static void smd_write_core_address(nd_smd *s, uint16_t value)
  * therefore leaves 00 002000 = 1024 words. */
 static void smd_write_word_counter(nd_smd *s, uint16_t value)
 {
+    /* Non-flip-flop controllers (ECC/BIG-DISC) load the full 16-bit count in a
+     * SINGLE write (ND-11.013.01A EN sec.8.1 shows the ECC card's own
+     * "LDA WC / IOX WC" single-write load, count range 1-2000B). Mirrors nd100x
+     * device_smd.c (Load Word Counter, !hasFlipFlops). The mass-storage boot's
+     * one +7 write of 002000 gives 1024 words on this card AND on the 15 MHz
+     * card below, because there the first write of a pair loads all 24 bits. */
+    if (!s->has_flipflops)
+    {
+        s->word_counter = value;
+        return;
+    }
+
     if (!s->ma_wc_ff)
         s->word_counter_hi = (uint16_t)(value & 0xFFu);
     s->word_counter = value;
@@ -826,7 +912,14 @@ static void smd_write_word_counter(nd_smd *s, uint16_t value)
 /* Load ECC Control (+7, CWR=1): two writes, HI byte then the control word. */
 static void smd_write_ecc_control(nd_smd *s, uint16_t value)
 {
-    if (s->wc_eccw_ff)
+    /* Non-flip-flop cards load in one write; the flip-flop card keeps its own
+     * ECC-control flip-flop (wc_eccw_ff, not the shared ma_wc_ff). This matches
+     * ND_SMD.v in nd-120 (s_wc_eccw_ff). OPEN: nd100x device_smd.c now loads
+     * the ECC control register in ONE write on every card (ND-11.020.01 sec
+     * 2.8: only the word count is "loaded by two successive instructions"),
+     * so the two references disagree here. Not settled; nd_smd matches the
+     * RTL. */
+    if (s->wc_eccw_ff || !s->has_flipflops)
     {
         s->ecc_control = value;
         if (bit_set(value, 0)) s->ecc_count = 0;     /* bit 0: reset ECC     */
@@ -860,6 +953,18 @@ static void smd_write_control_word(nd_smd *s, uint16_t value)
     s->err_int_enabled = bit_set(value, CTL_ENABLE_INT_ERR);
     s->active          = bit_set(value, CTL_ACTIVE);
     s->test_mode       = bit_set(value, CTL_TEST_MODE);
+
+    /* Non-flip-flop controllers (ECC/BIG-DISC) have no core-address HI flip-flop;
+     * they carry core-address bits 16-17 in control-word bits 5-6 instead
+     * (flip-flop 10/15MHz cards load bits 16-23 via the ma_wc_ff flip-flop and
+     * ignore bits 5-6). Mirrors nd100x deviceSMD.c:465-468. NB: when this was
+     * written it was not yet confirmed in the ECC manual's control-word bit map
+     * (bits 7-10 are unit/marginal there); ND_SMD.v in nd-120 now does the same
+     * and cites ND-11.013.01 Appendix N, N.3.1 ("5 Address bit 16", "6 Address
+     * bit 17"). It only affects core addresses above 64K words (never the boot,
+     * which targets address 0). */
+    if (!s->has_flipflops)
+        s->core_address_hi = (uint16_t)((value >> 5) & 0x03u);
 
     /* Unit select (bits 7-9). A unit >= ND_SMD_MAX_UNITS selects "no disk"
      * (the oracle's disks[] is only 4 long => selectedDisk stays null). */
@@ -1008,8 +1113,15 @@ static uint16_t smd_read(nd_device *dev, uint32_t address)
     {
         /* Read Word Counter (CWR=1) or Core Address (CWR=0): bits 0-15 on the
          * first access of a pair, bits 16-23 on the second. One flip-flop
-         * (ma_wc_ff) for both registers, shared with the writes. */
-        bool second = s->ma_wc_ff;
+         * (ma_wc_ff) for both registers, shared with the writes.
+         * Non-flip-flop cards (ECC/BIG-DISC) return bits 0-15 on every read and
+         * have no flip-flop to step. Mirrors nd100x device_smd.c
+         * (SMD_READ_MEMORY_ADDRESS, !hasFlipFlops). */
+        bool second;
+        if (!s->has_flipflops)
+            return s->cwr_bit ? s->word_counter : s->core_address;
+
+        second = s->ma_wc_ff;
         s->ma_wc_ff = !s->ma_wc_ff;
         if (s->cwr_bit)
             return second ? s->word_counter_hi : s->word_counter;
@@ -1066,11 +1178,13 @@ static void smd_write(nd_device *dev, uint32_t address, uint16_t value)
         break;
 
     case REG_LOAD_BLOCK:
-        /* Loading a register while active is an illegal load (status bit 5). */
+        /* Illegal load (see smd_write_core_address): set b5, discard the write,
+         * keep the controller ACTIVE - do NOT smd_handle_error. Per DISC-TEMA
+         * item 5. b12 is set with b5, as at the core address. */
         if (s->active)
         {
             s->illegal_load = true;
-            smd_handle_error(s);
+            s->abnormal_completion = true;
             return;
         }
         if (s->cwr_bit)
@@ -1118,6 +1232,23 @@ static const nd_device_vt SMD_VT = {
     smd_write,
     smd_ident
 };
+
+/* True iff a controller model has the HI/LO register-load flip-flops. The 15MHz
+ * (ND632) and 10MHz SMD do; the older ECC and BIG-DISC controllers do not.
+ * Mirrors nd100x deviceSMD.c: hasFlipFlops = (type == 10MHZ || type == 15MHZ). */
+static bool smd_type_has_flipflops(nd_smd_controller controller)
+{
+    return (controller == ND_SMD_CTRL_SMD_15MHZ) ||
+           (controller == ND_SMD_CTRL_SMD_10MHZ);
+}
+
+void nd_smd_set_controller(nd_smd *s, nd_smd_controller controller)
+{
+    if (s == NULL)
+        return;
+    s->controller    = controller;
+    s->has_flipflops = smd_type_has_flipflops(controller);
+}
 
 bool nd_smd_init(nd_smd *s,
                  uint8_t thumbwheel,
@@ -1170,6 +1301,20 @@ bool nd_smd_init(nd_smd *s,
 
     s->dma   = dma;
     s->store = store;
+
+    /* Default controller model: the 15 MHz SMD card (ND632, cards 3043/3044),
+     * with the memory address / word count flip-flop. nd100x defaults to the
+     * same card (CONTR_SMD_15MHZ, hasFlipFlops) and so does the RTL (ND_SMD.v
+     * HAS_WC_FLIPFLOP = 1, ND120_CORE.v SMD_HAS_FLIPFLOP), so C and Verilog
+     * agree by default. This card also answers the mass-storage boot: the
+     * microcode writes the word counter ONCE with 002000, and the first write
+     * of a pair loads all 24 bits, so the count is 1024 (see ma_wc_ff in
+     * nd_smd.h). Override with nd_smd_set_controller(..., ND_SMD_CTRL_ECC_DISC)
+     * for the single-write ECC card. Set here, not in smd_reset: the controller
+     * model is a hardware property (which card), so it must survive MASTER
+     * CLEAR / device clear. */
+    s->controller    = ND_SMD_CTRL_SMD_15MHZ;
+    s->has_flipflops = true;
 
     smd_reset(&s->base);
     return true;
