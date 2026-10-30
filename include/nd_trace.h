@@ -38,7 +38,7 @@ extern "C" {
  *    0x0000-0x00FF  generic device layer (IOX, interrupt, IDENT)
  *    0x0100-0x01FF  the shared engines (DMA, storage, char)
  *    0x0200-0x02FF  floppy-DMA 3112
- *    0x0300-0x03FF  SMD          (not instrumented yet)
+ *    0x0300-0x03FF  SMD
  *    0x0400-0x04FF  character devices (terminal, line printer)
  *    0x0500-0x05FF  Winchester 3041/3038
  *
@@ -76,6 +76,13 @@ typedef enum
     ND_TRACE_FLP_BOOT_WORD    = 0x0213, /**< a=stream index, b=word served   */
     ND_TRACE_FLP_BOOT_FAIL    = 0x0214, /**< a=reason (see nd_trace_reason)  */
     ND_TRACE_FLP_BOOT_EXIT    = 0x0215, /**< a=stream words served in total  */
+
+    /* --- SMD ------------------------------------------------------------ */
+    /** A Write Format (M5) laid down address fields other than the natural
+     *  ones, and the controller's table of such tracks was already full, so
+     *  the fields were NOT kept: a later read of that track finds the natural
+     *  fields. a=unit, b=cylinder, c=head. See ND_SMD_MAX_FORMATTED_TRACKS. */
+    ND_TRACE_SMD_FORMAT_FULL = 0x0301,
 
     /* --- character devices ---------------------------------------------- */
     ND_TRACE_CHAR_PUT      = 0x0401, /**< a=channel, b=byte                  */

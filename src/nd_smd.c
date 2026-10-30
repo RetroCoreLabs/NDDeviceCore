@@ -7,26 +7,29 @@
 ** queue (the async block backend). The driver NEVER touches the DMA HAL  **
 ** or the media directly and NEVER blocks: it submits exactly ONE request **
 ** and, from that request's completion callback, submits the next phase.  **
-** tick() does no work of its own - all forward progress happens inside   **
-** the engine/storage completion callbacks (a sibling of nd_floppy_dma.c).**
+** tick() runs the drives' seeks, the M6 search, and ends an operation    **
+** that has reached END_PENDING once its end delay has run out.           **
 **                                                                        **
 ** UNLIKE the floppy card there is NO command block in ND memory: the     **
 ** guest loads registers by IOX writes then a GO. ExecuteGO reads the     **
 ** latched Core Address / Word Count / Block Address, converts C/H/S->LBA, **
-** and (for M0/M1) chunks the transfer block-by-block through block_buf.   **
+** and (for M0-M3) chunks the transfer block-by-block through block_buf.   **
 ** M0 READ flow:  STORAGE_READ (disk -> block_buf) -> DMA_TO_MEM           **
-**                (block_buf -> ND memory), looped, then ReadEnd.          **
+**                (block_buf -> ND memory), looped, then END_PENDING.      **
 ** M1 WRITE flow: DMA_FROM_MEM (ND memory -> block_buf) -> STORAGE_WRITE   **
-**                (block_buf -> disk), looped, then ReadEnd.               **
+**                (block_buf -> disk), looped, then END_PENDING.           **
 **                                                                        **
-** AUTHORITY. Ported from the C# oracle NDBusDiscControllerSMD.cs; where   **
-** it and the nd100x C reference (deviceSMD.c / diskSMD.c) diverge the C#  **
-** wins. Divergences are marked "DIVERGENCE:" at the point of code.        **
+** AUTHORITY. Ported from the C# oracle NDBusDiscControllerSMD.cs, then    **
+** brought in line with the nd100x C emulator (device_smd.c / disk_smd.c). **
+** Where nd100x and the manual (ND-11.020.01) disagree the manual wins;    **
+** divergences are marked "DIVERGENCE:" at the point of code. What is not  **
+** ported is listed in HANDOFF.md, "Open items", SMD.                      **
 **                                                                        **
 ** Ronny Hansen                                                           **
 ***************************************************************************/
 
 #include "nd_smd.h"
+#include "nd_trace.h"
 
 /* IOX register offsets from the base address. Reads land on the even offsets,
  * writes on the odd ones; the CWR (control-word bit 15) multiplexes the meaning
@@ -72,7 +75,9 @@ enum
     ST_TIMEOUT           = 6,
     ST_HW_ERROR2         = 7,
     ST_ADDRESS_MISMATCH  = 8,
+    ST_DATA_ERROR        = 9,  /* ND-11.020.01 sec 2.5 "Data error" (CRC)     */
     ST_COMPARER_ERROR    = 10,
+    ST_DMA_ERROR         = 11, /* sec 2.5 "FIFO over/underrun or ND-100 Bus error" */
     ST_ABNORMAL          = 12,  /* ND-11.020.01 sec 3.7.2: any error end      */
     ST_DISK_NOT_READY    = 13,
     ST_ON_CYLINDER       = 14,
@@ -87,34 +92,71 @@ enum
     SC_IS_SMD_15MHZ      = 12  /* 1 on 10/15MHz SMD, 0 on ECC/BIG (has_flipflops) */
 };
 
+/* ECC control register bits (+7, CWR=1; ND-11.020.01 sec 2.8). */
+enum
+{
+    ECC_RESET            = 0,
+    ECC_FORCE_PARITY     = 1,
+    ECC_LONG             = 2
+};
+
+#define SMD_SECTOR_WORDS (ND_SMD_SECTOR_BYTES / 2u)   /* 512 */
+
 static inline bool bit_set(uint16_t value, unsigned bit)
 {
     return (value & (uint16_t)(1u << bit)) != 0u;
 }
 
-/* --- disk geometry table (from diskSMD.c) ------------------------------ *
+/* --- disk geometry (nd100x disk_smd.c) --------------------------------- *
  * Every SMD disk uses 1024-byte sectors; the type is auto-detected from the
- * unit's image size (info->size). We pick the LARGEST geometry whose total
- * capacity fits inside the image size (the oracle keys off size ranges the same way;
- * here we table-drive it as the task requires). */
+ * unit's image size (info->size). */
 typedef struct
 {
     uint32_t heads;    /* heads per cylinder (HPC)  */
     uint32_t spt;      /* sectors per track (SPT)   */
     uint32_t cylinders;/* maximum cylinder count    */
+    bool     is_default; /* the layout a file of this size class gets */
 } smd_geometry;
 
-/* Ordered smallest -> largest; smd_select_geometry keeps the last one that fits. */
-static const smd_geometry SMD_GEOMETRY[] = {
-    {  5, 18,  411 }, /*  38 MB */
-    {  5, 18,  823 }, /*  75 MB */
-    { 10, 18,  823 }, /* 150 MB */
-    { 19, 18,  823 }, /* 288 MB */
-    { 20, 24,  842 }, /* 474 MB */
-    { 24, 26,  711 }, /* 515 MB */
-    { 16, 44, 1024 }  /* 825 MB */
+/* The SINTRAN layouts, nd100x smd_layouts (disk_smd.c), in its order.
+ * is_default marks the one layout used for a file of that size class when the
+ * file length does not match any layout exactly: several formats of one drive
+ * size overlap (288 MB: R, S, F, E, N; 450 MB: S, F, N; 140 MB: S, F) and the
+ * file length cannot tell them apart. The default of a class is the first
+ * listed format of the SINTRAN layout table (288MB-R = DT288, 450MB-S = DT450,
+ * 140MB-F = DT140).
+ *
+ * The last two are NOT in nd100x's table. DIVERGENCE: nd100x reaches the
+ * Fujitsu Eagle and the CDC XMD only through its formatN configuration key
+ * (and the XMD through an old size window below); this core has no
+ * configuration, so an image exactly that size (up to 4096 bytes more) is that
+ * drive. Cylinder counts from ND-11.020.01 sec 2.4 ("FUJITSU 474 Mb M2351A
+ * (EAGLE) 842 max.", "CDC 825 Mb XMD 1024 max."); heads and sectors are the
+ * nd100x smd_disk_set_type figures (DISK_474_MB, DISK_825_MB). */
+static const smd_geometry SMD_LAYOUTS[] = {
+    {  5, 18,  411, true  }, /* DT037   38 MB                  */
+    {  5, 18,  823, true  }, /* DT075   75 MB                  */
+    { 10, 17,  823, false }, /* DT135   140MB-S                */
+    { 10, 18,  823, true  }, /* DT140   150 MB (140MB-F)       */
+    { 19, 18,  823, true  }, /* DT288   288MB-R                */
+    { 24, 17,  711, false }, /* DT285   288MB-S                */
+    { 24, 18,  711, false }, /* DT300   288MB-F                */
+    { 24, 26,  711, true  }, /* DT450   450MB-S (515 MB FSD)   */
+    { 24, 27,  711, false }, /* DT460   450MB-F                */
+    { 10, 26, 1217, false }, /* DT310   288MB-E                */
+    { 19, 31,  760, false }, /* DT470   450MB-N                */
+    { 10, 35,  823, false }, /* DT290   288MB-N                */
+    { 20, 24,  842, false }, /* 474 MB Fujitsu Eagle (see above) */
+    { 16, 44, 1024, false }  /* 825 MB CDC XMD (see above)     */
 };
-#define SMD_GEOMETRY_COUNT (sizeof(SMD_GEOMETRY) / sizeof(SMD_GEOMETRY[0]))
+#define SMD_LAYOUT_COUNT (sizeof(SMD_LAYOUTS) / sizeof(SMD_LAYOUTS[0]))
+
+/* The fixed layouts the old size windows give (nd100x DISK_75_MB, DISK_150_MB,
+ * DISK_288_MB, DISK_825_MB). */
+static const smd_geometry SMD_GEO_75MB  = {  5, 18,  823, true };
+static const smd_geometry SMD_GEO_150MB = { 10, 18,  823, true };
+static const smd_geometry SMD_GEO_288MB = { 19, 18,  823, true };
+static const smd_geometry SMD_GEO_825MB = { 16, 44, 1024, false };
 
 /* Total data capacity in bytes for a geometry entry (heads*spt*cyl*1024). */
 static uint64_t smd_geometry_bytes(const smd_geometry *g)
@@ -122,34 +164,64 @@ static uint64_t smd_geometry_bytes(const smd_geometry *g)
     return (uint64_t)g->heads * g->spt * g->cylinders * ND_SMD_SECTOR_BYTES;
 }
 
-/* Choose the geometry for a unit of the given image size and cache it on s.
+/* The layout for an image of 'image_bytes'. Ported from nd100x
+ * smd_disk_type_for_size, in its order:
  *
- * RULE: the LARGEST table entry whose capacity fits INSIDE the image; if the
- * image is smaller than every entry, the smallest entry. An exact-size image
- * therefore gets its own drive, and an image padded past a drive's size
- * (the SINTRAN 75 MB image is 78,643,200 bytes, the 75 MB drive holds
- * 75,847,680) keeps that drive instead of moving up to the next one.
+ *  1. the old size windows first, "so images that worked before keep their
+ *     geometry" (nd100x's words; these come from nd100x's history, not from a
+ *     manual): more than 16 MiB up to 32 MiB -> 150 MB; 0x9600000..+4096 ->
+ *     150 MB; 0x12000000..+4096 -> 288 MB; 0x33900000 or more -> 825 MB;
+ *  2. a file exactly as long as one layout (up to 4096 bytes more) is that
+ *     layout;
+ *  3. otherwise the default layout of the largest size class that fits INSIDE
+ *     the file;
+ *  4. nothing fits: the 75 MB drive.
  *
- * This replaces "the tightest entry that holds the image", which gave the
- * padded 75 MB image the 150 MB layout (10 heads) and so different LBAs from
- * ND_SMD.v (5 heads) for the same C/H/S. Authority: SINTRAN System Supervisor
+ * Rule 3 keeps an image padded past a drive's size on that drive (the SINTRAN
+ * 75 MB image is 78,643,200 bytes, the 75 MB drive holds 75,847,680) instead of
+ * moving it up to the next one. Authority for that: SINTRAN System Supervisor
  * (ND-30.003.007) lists 36,945 pages for a 75 MB drive (5 surfaces, 823 tracks,
  * 18 sectors, 1024 bytes) and the SMD controller manual (ND-11.020.01) gives
- * 5 surfaces for 38/75 MB and 10 for 150 MB. nd100x (smd_disk_type_for_size)
- * also picks the largest layout that fits inside the file, but agreeing with
- * it is not the evidence; the manual figures are. */
-static void smd_select_geometry(nd_smd *s, uint64_t image_bytes)
+ * 5 surfaces for 38/75 MB and 10 for 150 MB. ND_SMD.v in nd-120 uses 5 heads
+ * for the same image. */
+static const smd_geometry *smd_layout_for_size(uint64_t image_bytes)
 {
     size_t i;
-    const smd_geometry *chosen = &SMD_GEOMETRY[0];
+    const smd_geometry *best = &SMD_GEO_75MB;
+    uint64_t best_size = 0;
 
-    for (i = 0; i < SMD_GEOMETRY_COUNT; i++)
+    if (image_bytes > 0x1000000u && image_bytes <= 0x2000000u)
+        return &SMD_GEO_150MB;
+    if (image_bytes >= 0x9600000u && image_bytes <= 0x9601000u)
+        return &SMD_GEO_150MB;
+    if (image_bytes >= 0x12000000u && image_bytes <= 0x12001000u)
+        return &SMD_GEO_288MB;
+    if (image_bytes >= 0x33900000u)
+        return &SMD_GEO_825MB;
+
+    for (i = 0; i < SMD_LAYOUT_COUNT; i++)
     {
-        if (smd_geometry_bytes(&SMD_GEOMETRY[i]) <= image_bytes)
+        uint64_t size = smd_geometry_bytes(&SMD_LAYOUTS[i]);
+        if (image_bytes >= size && image_bytes <= size + 4096u)
+            return &SMD_LAYOUTS[i];
+    }
+
+    for (i = 0; i < SMD_LAYOUT_COUNT; i++)
+    {
+        uint64_t size = smd_geometry_bytes(&SMD_LAYOUTS[i]);
+        if (SMD_LAYOUTS[i].is_default && size <= image_bytes && size > best_size)
         {
-            chosen = &SMD_GEOMETRY[i];
+            best = &SMD_LAYOUTS[i];
+            best_size = size;
         }
     }
+    return best;
+}
+
+/* Choose the geometry for a unit of the given image size and cache it on s. */
+static void smd_select_geometry(nd_smd *s, uint64_t image_bytes)
+{
+    const smd_geometry *chosen = smd_layout_for_size(image_bytes);
 
     s->geo_heads   = chosen->heads;
     s->geo_spt     = chosen->spt;
@@ -172,11 +244,20 @@ static bool smd_unit_info(nd_smd *s, uint8_t unit,
                                out_size, out_ro, out_attached);
 }
 
+/* Is a pack mounted on this unit? Asked every time, as nd100x unit_attached
+ * does: a pack mounted (or taken away) later must be seen. */
+static bool smd_unit_attached(nd_smd *s, uint8_t unit)
+{
+    bool attached = false;
+    if (!smd_unit_info(s, unit, NULL, NULL, &attached))
+        return false;
+    return attached;
+}
+
 /* --- flip-flop / error clearing (oracle ClearFlipFlops / ClearErrors) --- */
 static void smd_clear_flipflops(nd_smd *s)
 {
     s->ma_wc_ff   = false;
-    s->wc_eccw_ff = false;
 }
 
 static void smd_clear_errors(nd_smd *s)
@@ -185,6 +266,8 @@ static void smd_clear_errors(nd_smd *s)
     s->illegal_load     = false;
     s->time_out         = false;
     s->comparer_error   = false;
+    s->crc_error        = false;
+    s->dma_error        = false;
     s->address_mismatch = false;
     s->seek_error       = false;
     s->abnormal_completion = false;
@@ -204,17 +287,21 @@ static void smd_set_interrupt(nd_smd *s, bool active)
  * computes it from ErrorMask = OR(illegalLoad, timeout, hwError2, addressMismatch,
  * comparerError) - i.e. it includes comparerError but NOT seekError. We take the
  * UNION of both (any error indication) so neither reference's "error present"
- * expectation is lost. */
+ * expectation is lost. Data error (b9) is in it as in nd100x (crcError), and
+ * the DMA channel error (b11) because ND-11.020.01 sec 3.7.1 lists bits 5-13.
+ * Bits 12 and 13 are NOT in it, as in nd100x; the manual's sec 3.7.1 has them
+ * too - see the SMD open items in HANDOFF.md. */
 static bool smd_inclusive_or(const nd_smd *s)
 {
     return s->illegal_load || s->time_out || s->hw_error2 ||
-           s->address_mismatch || s->comparer_error || s->seek_error;
+           s->address_mismatch || s->crc_error || s->comparer_error ||
+           s->dma_error || s->seek_error;
 }
 
 /* Build the status register value (read +4, CWR=0). Mirrors the oracle's
  * ReadStatusRegister(): controller-owned bits, plus the selected disk's
  * onCylinder / diskUnitNotReady, plus bit 15 = CWR. */
-static uint16_t smd_status_word(const nd_smd *s)
+static uint16_t smd_status_word(nd_smd *s)
 {
     uint16_t v = 0;
 
@@ -227,21 +314,22 @@ static uint16_t smd_status_word(const nd_smd *s)
     if (s->time_out)            v |= (uint16_t)(1u << ST_TIMEOUT);
     if (s->hw_error2)           v |= (uint16_t)(1u << ST_HW_ERROR2);
     if (s->address_mismatch)    v |= (uint16_t)(1u << ST_ADDRESS_MISMATCH);
+    if (s->crc_error)           v |= (uint16_t)(1u << ST_DATA_ERROR);
     if (s->comparer_error)      v |= (uint16_t)(1u << ST_COMPARER_ERROR);
+    if (s->dma_error)           v |= (uint16_t)(1u << ST_DMA_ERROR);
     if (s->abnormal_completion) v |= (uint16_t)(1u << ST_ABNORMAL);
 
     /* Disk unit state (bits 13-14). diskUnitNotReady is FORCED 1 when no unit
      * is selected OR the selected unit is not attached (verified map). This
      * makes the oracle's otherwise-dead "no disk => not ready" branch
-     * observable through the register. */
+     * observable through the register. A unit with no pack mounted is also
+     * not on cylinder, whatever its per-unit flag says (nd100x smd_read: "A
+     * unit with no pack mounted is not on cylinder and not ready"). */
     if (s->disk_selected)
     {
-        bool attached = false;
-        if (s->store != NULL && s->store->dev != NULL && s->store->dev->info != NULL)
-            (void)s->store->dev->info(s->store->dev->ctx, s->selected_unit,
-                                      NULL, NULL, &attached);
+        bool attached = smd_unit_attached(s, s->selected_unit);
 
-        if (s->on_cylinder[s->selected_unit])
+        if (attached && s->on_cylinder[s->selected_unit])
             v |= (uint16_t)(1u << ST_ON_CYLINDER);
         if (s->disk_unit_not_ready[s->selected_unit] || !attached)
             v |= (uint16_t)(1u << ST_DISK_NOT_READY);
@@ -272,8 +360,9 @@ static uint16_t smd_seek_condition(const nd_smd *s)
      * "always 0 on the NORD-10 controller" (ND-11.020.01 sec.2.3), and "Not
      * defined" (=0) on the ECC Disk Controller (ND-11.013.01A EN, Read Seek
      * Condition bit 12). So it tracks has_flipflops exactly - 1 for the 10/15MHz
-     * SMD, 0 for ECC/BIG-DISC. Mirrors nd100x deviceSMD.c:221-229. (nd_smd used
-     * to hard-code this to 1, which is wrong once the ECC model is selectable.) */
+     * SMD, 0 for ECC/BIG-DISC. Mirrors nd100x device_smd.c (smd_read, seek
+     * condition). (nd_smd used to hard-code this to 1, which is wrong once the
+     * ECC model is selectable.) */
     if (s->has_flipflops)
         v |= (uint16_t)(1u << SC_IS_SMD_15MHZ);                     /* b12   */
     return v;
@@ -286,8 +375,9 @@ static uint16_t smd_ecc_pattern(const nd_smd *s)
     uint16_t v = (uint16_t)(0x7u << 11); /* bits 11-13 always 1 */
     /* bit 14 is a second card-generation discriminator: 0 on the NEW 15/10MHz
      * SMD, 1 on the OLD ECC / BIG-DISC controllers ("to distinguish from the old
-     * HD-100 SMD controller", nd100x deviceSMD.c:283-284). Tracks !has_flipflops,
-     * the same predicate as seek-condition bit 12 (nd_smd used to hard-code 0). */
+     * HD-100 SMD controller", nd100x device_smd.c, ECC pattern read). Tracks
+     * !has_flipflops, the same predicate as seek-condition bit 12 (nd_smd used
+     * to hard-code 0). */
     if (!s->has_flipflops) v |= (uint16_t)(1u << 14);
     if (s->cwr_bit) v |= (uint16_t)(1u << 15);   /* bit 15 = CWR read-back */
     return v;
@@ -317,17 +407,209 @@ static void unpack_words_to_bytes(nd_smd *s, uint32_t words)
     }
 }
 
-/* The chunk (in words) transferred this block: one ND page (two sectors) max. */
-static uint32_t chunk_words(const nd_smd *s)
+/* --- test mode and long mode ------------------------------------------- */
+
+/* TEST MODE (control word bit 3, ND-11.020.01 sec 4.4): the data does not come
+ * from the disk. "Read Data from disk or test mode generator" - the controller
+ * feeds itself from an internal oscillator. Sec 4.4 gives the result of a test
+ * mode read: the memory buffer holds 125252, 052525, 125252 ... (octal), and
+ * the status word is 041030 (on cylinder, data error b9, inclusive-OR b4,
+ * finished b3) against 040010 for a good disk read - the generator's stream
+ * carries no valid CRC, so every test-mode transfer ends with b9.
+ *
+ * ORDER, from nd100x smd_test_pattern_word (measured there with DISC-TEMA J02
+ * FUNCTION, test 4): word 0 = 052525, word 1 = 125252. The manual's page-56
+ * listing says "first location 125252"; the two disagree, and the program is
+ * what has to pass. NOT verified: whether the stream is fixed or follows the
+ * block address registers. */
+static uint16_t smd_test_pattern_word(uint32_t index)
 {
-    return (s->words_left < ND_DMA_MAX_WORDS) ? s->words_left : ND_DMA_MAX_WORDS;
+    return (index & 1u) ? 0125252u : 0052525u;
+}
+
+/* LONG MODE (ECC control bit 2, ND-11.020.01 sec 2.8): "When a sector is read
+ * or written, the data field of the sector is extended by 64 bits (The length
+ * of the ECC pattern plus "End of Record" byte). The data and the extra bits
+ * are read into or written from the memory of the CPU." A long sector is 516
+ * words in memory: 512 data words, then the 56-bit ECC and the 8-bit end of
+ * record.
+ *
+ * The sector's ECC pattern: the data field divided by the ECC polynomial of
+ * ND-11.020.01 sec 3.4.1,
+ *   G(X) = X56+X55+X49+X45+X41+X39+X38+X37+X36+X31+X22+X19+X17+X16+X15+X14
+ *          +X12+X11+X9+X5+X+1,
+ * in a plain 56-bit shift register that starts at zero (sec 2.8 bit 0, "reset
+ * to the zero initial state"). Ported from nd100x smd_long_extra_words. NOT
+ * VERIFIED (nd100x BUGS.md S2): the order the bits enter (taken as each word's
+ * bit 15 first), and whether the real network of Fig. 5, with its three feed
+ * points X1/X2/X3, leaves the same 56 bits. 'data' is the sector's 512 words;
+ * 'out' gets ECC bits 55..0 then the end-of-record byte 377. */
+static void smd_long_extra_words(const uint16_t *data, uint16_t out[4])
+{
+    const uint64_t mask = (UINT64_C(1) << 56) - 1u;
+    const uint64_t poly = (UINT64_C(1) << 55) | (UINT64_C(1) << 49) | (UINT64_C(1) << 45) |
+                          (UINT64_C(1) << 41) | (UINT64_C(1) << 39) | (UINT64_C(1) << 38) |
+                          (UINT64_C(1) << 37) | (UINT64_C(1) << 36) | (UINT64_C(1) << 31) |
+                          (UINT64_C(1) << 22) | (UINT64_C(1) << 19) | (UINT64_C(1) << 17) |
+                          (UINT64_C(1) << 16) | (UINT64_C(1) << 15) | (UINT64_C(1) << 14) |
+                          (UINT64_C(1) << 12) | (UINT64_C(1) << 11) | (UINT64_C(1) << 9) |
+                          (UINT64_C(1) << 5) | (UINT64_C(1) << 1) | UINT64_C(1);
+    uint64_t reg = 0;
+    uint64_t all;
+    uint32_t w;
+    int b;
+
+    for (w = 0; w < SMD_SECTOR_WORDS; w++)
+    {
+        uint16_t v = data[w];
+        for (b = 15; b >= 0; b--)
+        {
+            uint64_t fb = ((uint64_t)((v >> b) & 1u)) ^ ((reg >> 55) & 1u);
+            reg = (reg << 1) & mask;
+            if (fb)
+                reg ^= poly;
+        }
+    }
+
+    /* 56 ECC bits + 8 end-of-record bits = 64 bits = 4 words, first bit first. */
+    all = (reg << 8) | 0xFFu;
+    out[0] = (uint16_t)(all >> 48);
+    out[1] = (uint16_t)(all >> 32);
+    out[2] = (uint16_t)(all >> 16);
+    out[3] = (uint16_t)all;
+}
+
+/* --- address fields (Write Format, M5) ---------------------------------- */
+
+static nd_smd_track_format *smd_find_track_format(nd_smd *s, uint8_t unit,
+                                                   uint32_t cylinder, uint32_t head)
+{
+    uint32_t i;
+    for (i = 0; i < s->format_count; i++)
+    {
+        nd_smd_track_format *t = &s->formats[i];
+        if (t->unit == unit && t->cylinder == (uint16_t)cylinder &&
+            t->head == (uint8_t)head)
+            return t;
+    }
+    return NULL;
+}
+
+/* Write Format of one track: keep its address fields if they are not the
+ * natural ones (word 0 = cylinder, word 1 = head << 8 | sector), forget the
+ * track if they are. Ported from nd100x smd_store_track_format. 'words' holds
+ * 2 * sectors words. */
+static void smd_store_track_format(nd_smd *s, uint8_t unit, uint32_t cylinder,
+                                   uint32_t head, const uint16_t *words,
+                                   uint32_t sectors)
+{
+    bool natural = true;
+    uint32_t n;
+    nd_smd_track_format *t;
+
+    for (n = 0; n < sectors; n++)
+    {
+        if (words[2u * n] != (uint16_t)cylinder ||
+            words[2u * n + 1u] != (uint16_t)((head << 8) | n))
+        {
+            natural = false;
+            break;
+        }
+    }
+
+    t = smd_find_track_format(s, unit, cylinder, head);
+    if (natural)
+    {
+        if (t != NULL)
+        {
+            /* Move the last entry into the freed slot. */
+            *t = s->formats[s->format_count - 1u];
+            s->format_count--;
+        }
+        return;
+    }
+
+    if (t == NULL)
+    {
+        uint32_t f;
+        if (s->format_count >= ND_SMD_MAX_FORMATTED_TRACKS)
+        {
+            /* No room: the fields are NOT kept (see
+             * ND_SMD_MAX_FORMATTED_TRACKS and the open item in HANDOFF.md).
+             * Say so on the trace. */
+            ND_TRACE3(s->base.hal, s->base.ctx, ND_TRACE_SMD_FORMAT_FULL,
+                      unit, cylinder, head);
+            return;
+        }
+        t = &s->formats[s->format_count++];
+        t->unit     = unit;
+        t->cylinder = (uint16_t)cylinder;
+        t->head     = (uint8_t)head;
+        for (f = 0; f < ND_SMD_MAX_SECTORS_PER_TRACK; f++)
+        {
+            t->field[f][0] = 0;   /* nd100x memsets a new entry */
+            t->field[f][1] = 0;
+        }
+    }
+
+    for (n = 0; n < sectors && n < ND_SMD_MAX_SECTORS_PER_TRACK; n++)
+    {
+        t->field[n][0] = words[2u * n];
+        t->field[n][1] = words[2u * n + 1u];
+    }
+}
+
+/* Does every sector of a transfer find its address on the track? A transfer
+ * runs over 'count' sectors from cylinder/head/sector, going on to the next
+ * head at the end of a track. On a track with the natural fields every address
+ * is there. On a reformatted one the controller looks for a sector whose field
+ * holds the wanted address and, finding none, ends with address mismatch
+ * (status b8). ND-11.020.01 sec 3.3.1 phase 2; ported from nd100x
+ * smd_address_fields_found. */
+static bool smd_address_fields_found(nd_smd *s, uint8_t unit, uint32_t cylinder,
+                                     uint32_t head, uint32_t sector, uint32_t count)
+{
+    uint32_t n;
+
+    if (s->format_count == 0u)
+        return true;
+
+    for (n = 0; n < count; n++)
+    {
+        const nd_smd_track_format *t = smd_find_track_format(s, unit, cylinder, head);
+        if (t != NULL)
+        {
+            bool found = false;
+            uint32_t f;
+            for (f = 0; f < s->geo_spt && f < ND_SMD_MAX_SECTORS_PER_TRACK; f++)
+            {
+                if (t->field[f][0] == (uint16_t)cylinder &&
+                    t->field[f][1] == (uint16_t)((head << 8) | sector))
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+                return false;
+        }
+        if (++sector >= s->geo_spt)
+        {
+            sector = 0;
+            if (++head >= s->geo_heads)
+            {
+                head = 0;
+                cylinder++;
+            }
+        }
+    }
+    return true;
 }
 
 /* --- forward decls of the phase submitters ----------------------------- */
 static void smd_dma_complete(void *requester, nd_dma_request *req);
 static void smd_storage_complete(void *requester, nd_storage_request *req);
-static void smd_read_end(nd_smd *s);
-static void smd_handle_error(nd_smd *s);
+static void smd_start_chunk(nd_smd *s);
 
 /* CHS -> LBA. DIVERGENCE: uses S as-is (NOT S-1), deliberate per the oracle's
  * own comment - on this "big disk" driver sector 0 is the start sector. The
@@ -339,54 +621,52 @@ static long smd_chs_to_lba(const nd_smd *s, int cylinder, int head, int sector)
     return ((long)cylinder * (long)s->geo_heads + head) * (long)s->geo_spt + sector;
 }
 
-/* Submit a STORAGE_READ of the next block (M0: disk -> block_buf). */
-static void smd_start_read_chunk(nd_smd *s)
+/* --- ending an operation ------------------------------------------------ */
+
+/* The interrupt at the end of an operation, ND-11.020.01 sec 3.7, Fig. 14:
+ * INT 11 = (end of operation AND control bit 0) OR (status bit 4 AND control
+ * bit 1). nd100x (smd_read_end, finish_operation) evaluates only the first
+ * half. DIVERGENCE: the second half is the manual's ("Error interrupt is
+ * enabled by control word bit 1"); an error end with only bit 1 set raises the
+ * line here and not in nd100x. The line is only raised here; it is dropped by
+ * IDENT and by a control word that clears bit 0. */
+static void smd_end_interrupt(nd_smd *s)
 {
-    uint32_t n = chunk_words(s);
-
-    s->sreq.op          = ND_STORAGE_READ_BLOCK;
-    s->sreq.unit        = s->unit;
-    s->sreq.position    = s->position;
-    s->sreq.buffer      = (uint8_t *)s->block_buf;
-    s->sreq.byte_count  = n * 2u;
-    s->sreq.requester   = s;
-    s->sreq.on_complete = smd_storage_complete;
-
-    s->phase = ND_SMD_PHASE_STORAGE_READ;
-    nd_storage_submit(s->store, &s->sreq);
+    if (s->int_enabled || (s->err_int_enabled && smd_inclusive_or(s)))
+        smd_set_interrupt(s, true);
 }
 
-/* Submit a DMA_FROM_MEM of the next block (M1: ND memory -> block_buf). */
-static void smd_start_write_chunk(nd_smd *s)
+/* End the operation now (nd100x finish_operation / smd_read_end): not active,
+ * finished (b3), flip-flops reset ("After a transfer, the upper/lower ...
+ * flip-flop is reset", sec 2.8), the interrupt of Fig. 14. ND-11.020.01 sec
+ * 2.5: bit 2 = "Controller active", bit 3 = "Controller finished with a device
+ * operation"; an operation that ended in error has still finished, so b3 is set
+ * for it too. The error bits set by the caller stay. */
+static void smd_end_now(nd_smd *s)
 {
-    uint32_t n = chunk_words(s);
-
-    s->dreq.dir         = ND_DMA_FROM_MEMORY;
-    s->dreq.mem_addr    = s->mem_addr;
-    s->dreq.buffer      = s->block_buf;
-    s->dreq.word_count  = n;
-    s->dreq.requester   = s;
-    s->dreq.on_complete = smd_dma_complete;
-
-    s->phase = ND_SMD_PHASE_DMA_FROM_MEM;
-    nd_dma_submit(s->dma, &s->dreq);
+    s->active = false;
+    s->ready_for_transfer = true;
+    smd_clear_flipflops(s);
+    s->phase = ND_SMD_PHASE_IDLE;
+    smd_end_interrupt(s);
 }
 
-/* Sync the 24-bit core-address / word-count registers to the end-of-transfer
- * state the oracle leaves them in: core address advanced by the words moved,
- * word count decremented to 0. Called from ReadEnd. */
-static void smd_sync_registers(nd_smd *s)
+/* End the operation LATER, through tick(), once at least ND_SMD_END_DELAY_TICKS
+ * have passed since the activation. nd100x ends every transfer through
+ * dev_queue_io_delay (at least IODELAY_HDD_SMD ticks after the GO), so the
+ * controller is seen active straight after the GO; nd100x found (DISC-TEMA
+ * PARITY-CHECK) that a program reading status right after the GO takes "not
+ * active" as an error ("Controller not active after activate"). */
+static void smd_end_later(nd_smd *s)
 {
-    s->core_address    = (uint16_t)(s->mem_addr & 0xFFFFu);
-    s->core_address_hi = (uint16_t)((s->mem_addr >> 16) & 0xFFu);
-    s->word_counter    = 0;
-    s->word_counter_hi = 0;
+    s->phase = ND_SMD_PHASE_END_PENDING;
 }
 
-/* A transfer failed part way. The address counter and the word counter are one
- * chain that steps with every word moved, so a driver that reads them after the
- * failed command sees how far it got. They used to keep the values loaded
- * before the GO, which are only replaced at normal completion. */
+/* Write the running address and the residual count back into the registers.
+ * The address counter and the word counter are one chain that steps with every
+ * word moved (nd100x increment_core_address / decrement_word_counter, once per
+ * word), so a driver that reads them after the command - a failed one too -
+ * sees how far it got. */
 static void smd_sync_progress(nd_smd *s)
 {
     s->core_address    = (uint16_t)(s->mem_addr & 0xFFFFu);
@@ -395,10 +675,162 @@ static void smd_sync_progress(nd_smd *s)
     s->word_counter_hi = (uint16_t)((s->words_left >> 16) & 0xFFu);
 }
 
+/* A data transfer (M0-M3) moved its last word. A test-mode M0/M3 ends with
+ * data error b9 (sec 4.4, see smd_test_pattern_word), and so does a long-mode
+ * read, parity or compare: ND-11.020.01 sec 5.4 (BIGFUNC) item 11, "Status bit
+ * 9 is checked by reading with word count 1004B and bit 2 in ECC control
+ * loaded (long bit)" - the extra 64 bits are read as part of the data field,
+ * so the field no longer divides by the polynomial (nd100x, same rule). */
+static void smd_transfer_done(nd_smd *s)
+{
+    smd_sync_progress(s);
+    if (s->op != ND_SMD_OP_WRITE && (s->long_mode ||
+        (s->test_mode && (s->op == ND_SMD_OP_READ || s->op == ND_SMD_OP_COMPARE))))
+        s->crc_error = true;
+    smd_end_later(s);
+}
+
+/* The block in flight is done: step the counters and the disk position, then
+ * the next block or the end. */
+static void smd_chunk_done(nd_smd *s)
+{
+    s->mem_addr   += s->chunk_words;
+    s->words_left -= s->chunk_words;
+    s->position   += (uint64_t)s->chunk_sectors * ND_SMD_SECTOR_BYTES;
+    smd_sync_progress(s);
+
+    if (s->words_left > 0)
+        smd_start_chunk(s);
+    else
+        smd_transfer_done(s);
+}
+
+/* The media could not be read or written: the unit reports not ready (b13,
+ * nd100x handle_error READ_ERROR / WRITE_ERROR) and the operation ends at once
+ * with abnormal completion, as nd100x ends it (finish_operation). */
+static void smd_media_fault(nd_smd *s)
+{
+    s->disk_unit_not_ready[s->unit] = true;
+    s->abnormal_completion = true;
+    smd_sync_progress(s);
+    smd_end_now(s);
+}
+
+/* A memory cycle failed. ND-11.020.01 sec 2.5: status bit 11 is "FIFO
+ * over/underrun or ND-100 Bus error". The address and word counters stop at the
+ * failing word (the engine reports the words moved before it). The operation
+ * ends at once with abnormal completion, as nd100x ends a failed memory read
+ * (finish_operation); whether the card stops on a bus error is not in the
+ * manual (Fig. 14 does not list b11 among the abnormal ends) - see the SMD open
+ * items in HANDOFF.md. DIVERGENCE: nd100x reports a failed memory read as a
+ * read error (or as a compare error in M3), not as b11. */
+static void smd_bus_error(nd_smd *s, const nd_dma_request *req)
+{
+    s->mem_addr   += req->words_moved;
+    s->words_left -= req->words_moved;
+    smd_sync_progress(s);
+    s->dma_error = true;
+    s->abnormal_completion = true;
+    smd_end_now(s);
+}
+
+/* --- the blocks of a transfer ------------------------------------------- */
+
+/* Size the next block. Normal mode: up to one ND page (1024 words, two
+ * sectors), always WHOLE sectors on the disk - a word count that is not a
+ * whole number of sectors still reads (or writes) the last sector it starts
+ * (nd100x execute_go, block_counter rounds up). Long mode: one sector at a
+ * time, 516 words in memory. Test mode M0/M3 never touches the disk. */
+static void smd_size_chunk(nd_smd *s)
+{
+    if (s->long_mode)
+    {
+        s->chunk_words = (s->words_left < ND_SMD_LONG_SECTOR_WORDS)
+                             ? s->words_left : ND_SMD_LONG_SECTOR_WORDS;
+        s->chunk_sectors = 1u;
+    }
+    else
+    {
+        s->chunk_words = (s->words_left < ND_DMA_MAX_WORDS) ? s->words_left
+                                                            : ND_DMA_MAX_WORDS;
+        s->chunk_sectors = (s->chunk_words + SMD_SECTOR_WORDS - 1u) / SMD_SECTOR_WORDS;
+    }
+}
+
+static void smd_submit_dma(nd_smd *s, nd_dma_dir dir, uint16_t *buffer,
+                           nd_smd_phase phase)
+{
+    s->dreq.dir         = dir;
+    s->dreq.mem_addr    = s->mem_addr;
+    s->dreq.buffer      = buffer;
+    s->dreq.word_count  = s->chunk_words;
+    s->dreq.requester   = s;
+    s->dreq.on_complete = smd_dma_complete;
+
+    s->phase = phase;
+    nd_dma_submit(s->dma, &s->dreq);
+}
+
+static void smd_submit_storage(nd_smd *s, nd_storage_op op, nd_smd_phase phase)
+{
+    s->sreq.op          = op;
+    s->sreq.unit        = s->unit;
+    s->sreq.position    = s->position;
+    s->sreq.buffer      = (uint8_t *)s->block_buf;
+    s->sreq.byte_count  = s->chunk_sectors * ND_SMD_SECTOR_BYTES;
+    s->sreq.requester   = s;
+    s->sreq.on_complete = smd_storage_complete;
+
+    s->phase = phase;
+    nd_storage_submit(s->store, &s->sreq);
+}
+
+/* Start the next block of the transfer in s->op. */
+static void smd_start_chunk(nd_smd *s)
+{
+    smd_size_chunk(s);
+
+    if (s->test_mode && s->op == ND_SMD_OP_READ)
+    {
+        /* Test mode M0: the pattern generator, not the disk, feeds memory. */
+        uint32_t i;
+        for (i = 0; i < s->chunk_words; i++)
+            s->block_buf[i] = smd_test_pattern_word(s->test_index + i);
+        s->chunk_sectors = 0;
+        smd_submit_dma(s, ND_DMA_TO_MEMORY, s->block_buf, ND_SMD_PHASE_TEST_TO_MEM);
+        return;
+    }
+    if (s->test_mode && s->op == ND_SMD_OP_COMPARE)
+    {
+        /* Test mode M3: memory is compared with the same stream. */
+        s->chunk_sectors = 0;
+        smd_submit_dma(s, ND_DMA_FROM_MEMORY, s->cmp_buf, ND_SMD_PHASE_TEST_COMPARE);
+        return;
+    }
+    if (s->op == ND_SMD_OP_WRITE)
+    {
+        /* M1: ND memory -> block_buf, then to the disk. */
+        smd_submit_dma(s, ND_DMA_FROM_MEMORY, s->block_buf, ND_SMD_PHASE_DMA_FROM_MEM);
+        return;
+    }
+    /* M0, M2, M3: read the block's sectors from the disk first. */
+    smd_submit_storage(s, ND_STORAGE_READ_BLOCK, ND_SMD_PHASE_STORAGE_READ);
+}
+
+/* Write Format: fetch the next track's address fields (2 words per sector)
+ * from ND memory into cmp_buf. */
+static void smd_start_format_fetch(nd_smd *s)
+{
+    s->chunk_words = 2u * s->geo_spt;
+    s->chunk_sectors = 0;
+    smd_submit_dma(s, ND_DMA_FROM_MEMORY, s->cmp_buf, ND_SMD_PHASE_FORMAT_FETCH);
+}
+
 /* ExecuteGO: the guest has loaded Core Address / Word Count / Block Address and
- * just wrote a control word with bit 2 (active). Mirrors the oracle's
- * ExecuteGO(): attach check, write-protect check, CHS->LBA, address-mismatch
- * check, then dispatch the operation. */
+ * just wrote a control word with bit 2 (active), on a selected unit with a pack
+ * mounted (smd_write_control_word checked that). Mirrors nd100x execute_go, in
+ * its order: per-operation status bits, geometry, CHS->LBA, address check,
+ * write protect, address fields, then the operation. */
 static void smd_execute_go(nd_smd *s)
 {
     uint64_t image_bytes = 0;
@@ -408,10 +840,8 @@ static void smd_execute_go(nd_smd *s)
     long lba, max_lba;
     uint64_t position, max_position;
     uint32_t word_count;
-
-    /* Guaranteed non-NULL selection by the caller, but keep the guard. */
-    if (!s->disk_selected)
-        return;
+    uint8_t unit_bit;
+    bool transfer;
 
     /* b12 reports on THIS operation. */
     s->abnormal_completion = false;
@@ -422,19 +852,19 @@ static void smd_execute_go(nd_smd *s)
      * from ND-11.020.01, which only says what sets b5. */
     s->illegal_load = false;
 
-    /* --- attach check (oracle: HandleError(NO_DISK_ATTACHED)) ----------- */
-    if (!smd_unit_info(s, s->selected_unit, &image_bytes, &read_only, &attached) ||
-        !attached)
-    {
-        s->disk_unit_not_ready[s->selected_unit] = true;
-        smd_handle_error(s); /* NO_DISK_ATTACHED -> diskUnitNotReady */
-        return;
-    }
+    /* Timeout (b6) likewise: it reports on the operation that timed out, not
+     * on everything after it (nd100x execute_go). */
+    s->time_out = false;
 
-    /* Detect geometry from the unit's image size (per the task's size table). */
+    (void)smd_unit_info(s, s->selected_unit, &image_bytes, &read_only, &attached);
+
+    /* Detect geometry from the unit's image size (nd100x rule, see above). */
     smd_select_geometry(s, image_bytes);
 
     s->unit = s->selected_unit;
+    s->op   = s->device_operation;
+    unit_bit = (uint8_t)(1u << s->unit);
+    transfer = (s->op <= ND_SMD_OP_COMPARE);
 
     /* CHS latched into the "active" disk fields when GO was written. */
     sector   = s->block_address_i & 0xFF;
@@ -444,8 +874,13 @@ static void smd_execute_go(nd_smd *s)
     lba      = smd_chs_to_lba(s, cylinder, head, sector);
     position = (uint64_t)lba * s->geo_bps;
 
-    /* Clear this unit's seek-complete bit for the duration of the transfer. */
-    s->seek_complete_bits &= ~(1 << s->selected_unit);
+    /* Only a transfer (M0-M3) consumes the unit's seek-complete condition: "the
+     * condition will last until a transfer command is given" (ND-11.020.01,
+     * seek-condition register). nd100x found that clearing it on every GO made
+     * an M6 on a unit whose seek had already completed wipe the very bit it was
+     * about to search for. */
+    if (transfer)
+        s->seek_complete_bits &= ~(int32_t)unit_bit;
 
     /* --- address-mismatch check (oracle ExecuteGO bounds) --------------- *
      * Compare against the geometry's maximum position, and reject a cylinder,
@@ -471,7 +906,8 @@ static void smd_execute_go(nd_smd *s)
          * model (and nd100x) also clears it on M4 and M6 - see the M7 case. See
          * docs/design/DISC-TEMA-CONFORMANCE.md item 6 in the LOKI repository. */
         s->seek_error = true;
-        smd_handle_error(s);
+        s->abnormal_completion = true;
+        smd_end_now(s);
         return;
     }
 
@@ -479,15 +915,14 @@ static void smd_execute_go(nd_smd *s)
      * DIVERGENCE: the C# oracle, on a write-protected disk, only sets
      * diskUnitNotReady and RETURNS - leaving active set and queuing NO
      * completion, which would HANG the guest. We follow the nd100x C reference
-     * instead: HandleError(WRITE_PROTECT) sets diskUnitNotReady AND clears
-     * active/ready, so the guest never hangs (and gets an error interrupt if
-     * error interrupts are enabled). */
+     * instead: diskUnitNotReady, abnormal completion, and the operation ends
+     * (finish_operation), so the guest never hangs. */
     if (read_only &&
-        (s->device_operation == ND_SMD_OP_WRITE ||
-         s->device_operation == ND_SMD_OP_WRITE_FORMAT))
+        (s->op == ND_SMD_OP_WRITE || s->op == ND_SMD_OP_WRITE_FORMAT))
     {
-        s->disk_unit_not_ready[s->selected_unit] = true;
-        smd_handle_error(s);
+        s->disk_unit_not_ready[s->unit] = true;
+        s->abnormal_completion = true;
+        smd_end_now(s);
         return;
     }
 
@@ -495,84 +930,45 @@ static void smd_execute_go(nd_smd *s)
     s->mem_addr    = ((uint32_t)s->core_address_hi << 16) | s->core_address;
     s->position    = position;
     s->words_left  = word_count;
+    s->test_index  = 0;
+    s->end_delay   = ND_SMD_END_DELAY_TICKS;
 
-    switch (s->device_operation)
+    /* Long mode applies to M0-M3 and not in test mode (sec 2.8 bit 2). */
+    s->long_mode = bit_set(s->ecc_control, ECC_LONG) && transfer && !s->test_mode;
+
+    /* A transfer operation CONSUMES any outstanding seek: a later M6 with no
+     * NEW seek must time out (nd100x, DISC-TEMA section 6). */
+    if (transfer)
+        s->seek_issued_mask &= (uint8_t)~unit_bit;
+
+    /* Every transfer checks the address field of each sector it touches
+     * (ND-11.020.01 sec 3.3.1 phase 2). nd100x: DISC-TEMA FUNCTION test 5
+     * formats a track with its sectors numbered 040-061 and requires the read
+     * of sector 0 to end in address mismatch. The operation still ends later,
+     * like any transfer (sec 3.7.2 abnormal end 2: "Address mismatch (SB8)
+     * occurs when not formatting"). The sector count is nd100x's: the word
+     * count in 512-word sectors, rounded up, in long mode too. */
+    if (transfer && !s->test_mode &&
+        !smd_address_fields_found(s, s->unit, (uint32_t)cylinder, (uint32_t)head,
+                                  (uint32_t)sector,
+                                  (word_count + SMD_SECTOR_WORDS - 1u) / SMD_SECTOR_WORDS))
+    {
+        s->address_mismatch = true;
+        s->abnormal_completion = true;
+        smd_end_later(s);
+        return;
+    }
+
+    switch (s->op)
     {
     case ND_SMD_OP_READ:
-        /* M0: read disk blocks into ND memory. */
-        if (s->words_left > 0)
-            smd_start_read_chunk(s);
-        else
-            smd_read_end(s);       /* zero-length transfer still completes */
-        break;
-
     case ND_SMD_OP_WRITE:
-        /* M1: write ND memory to disk blocks. */
-        if (s->words_left > 0)
-            smd_start_write_chunk(s);
-        else
-            smd_read_end(s);
-        break;
-
-    /* SEEK TIMING MODEL (M4/M6/M7): we do NOT model the physical drive timing
-     * (CDC 976x / Fujitsu Eagle: 3600 RPM = 16.67 ms/rev, ~30 ms avg seek, 500 ms
-     * seek-timeout) - a fast emulated seek is fine. What matters for conformance
-     * is the on-cylinder (status b14) STATE TRANSITION, not the duration:
-     * DISC-TEMA requires b14 to be 0 WHILE seeking and return to 1 when the heads
-     * are positioned (its failures are "b14 remained 1" / "became 1 immediately").
-     * TODO(DISC-TEMA item 2): today the seek "completes" instantly, so b14 never
-     * drops - non-conformant. (b14 is no longer forced on at unit select; it
-     * is drive state, true from reset.) The fix is to drop
-     * on_cylinder at M4/M7 start and restore it on the completion event; WHICH
-     * event DISC-TEMA polls for (M6 seek-complete-search vs a fixed poll count vs
-     * the seek-complete interrupt) is being pinned from a captured DISC-TEMA
-     * trace before implementing. See docs/design/DISC-TEMA-CONFORMANCE.md in
-     * the LOKI repository. */
-    case ND_SMD_OP_INITIATE_SEEK:
-        /* M4: state change only. Seek accepted immediately. */
-        s->seek_error = false;
-        smd_read_end(s);
-        break;
-
-    case ND_SMD_OP_SEEK_COMPLETE:
-        /* M6: report a seek complete on the selected unit. */
-        s->on_cylinder[s->selected_unit] = true;
-        s->seek_error = false;
-        s->seek_complete_bits |= 1 << s->selected_unit;
-        smd_read_end(s);
-        break;
-
-    case ND_SMD_OP_RETURN_TO_ZERO:
-        /* M7: seek to cylinder 0 and clear the seek error. NB: M4 and M6 clear
-         * it too - the oracle (nd100x deviceSMD.c) sets seekError=0 in all of
-         * INITIATE_SEEK / SEEK_COMPLETE / RETURN_TO_ZERO. (An earlier comment
-         * here wrongly said "only M7 does"; the code was always right.) */
-        s->seek_error = false;
-        s->on_cylinder[s->selected_unit] = true;
-        s->seek_complete_bits |= 1 << s->selected_unit;
-        smd_read_end(s);
-        break;
-
-    case ND_SMD_OP_SELECT_RELEASE:
-        /* M9: release the drive selection.
-         * DIVERGENCE: the oracle NULLs the selection and RETURNS with no
-         * completion (active stays set - it would HANG). We null the selection
-         * AND complete so the guest never hangs. */
-        s->disk_selected = false;
-        smd_read_end(s);
-        break;
-
-    case ND_SMD_OP_RUN_ECC:
-        /* M8: run ECC.
-         * DIVERGENCE: the oracle/C reference is buggy - it does `break;` with
-         * NO completion queued, so a real guest waiting for the interrupt would
-         * HANG. We MUST still complete (status + interrupt). No ECC math is
-         * modelled. */
-        smd_read_end(s);
-        break;
-
     case ND_SMD_OP_READ_PARITY:
-        /* M2: the blocks are read from the disk and the words COUNTED, but
+    case ND_SMD_OP_COMPARE:
+        /* M0: read disk blocks into ND memory. M1: write ND memory to disk
+         * blocks.
+         *
+         * M2: the blocks are read from the disk and the words COUNTED, but
          * "No data transfer to the computer memory is performed" (ND-11.020.01,
          * "M2: Read parity transfer"). The card ends an M2 on word count zero
          * (sec 3.7.2: "M1,M2,M3 : SEC x WCZ x FIFOEMPTY"). The address and word
@@ -580,120 +976,185 @@ static void smd_execute_go(nd_smd *s)
          * (card 3044 sheet 3), so mem_addr advances with the count exactly as
          * in an M0 - only the memory cycle is missing. The CRC compare itself
          * is not modelled; a media read fault still ends the command through
-         * the same error path as an M0. */
+         * the same error path as an M0.
+         *
+         * M3: the disk block is read, then the same words are read from ND
+         * memory and compared bit by bit; a mismatch sets compare error (b10).
+         * Nothing is written to memory. The counters step as in M0.
+         *
+         * Test mode: M0 and M3 run against the pattern generator; M1 and M2
+         * use the disk as normal (nd100x). A zero word count still ends later. */
         if (s->words_left > 0)
-            smd_start_read_chunk(s);
+            smd_start_chunk(s);
         else
-            smd_read_end(s);       /* zero-length transfer still completes */
+            smd_transfer_done(s);
         break;
 
-    case ND_SMD_OP_COMPARE:
-        /* M3: the disk block is read, then the same words are read from ND
-         * memory and compared bit by bit; a mismatch sets compare error (b10).
-         * Nothing is written to memory. The counters step as in M0. */
-        if (s->words_left > 0)
-            smd_start_read_chunk(s);
-        else
-            smd_read_end(s);
+    /* SEEKS (M4/M7). Two things happen, on two timescales (nd100x execute_go):
+     *  - the CONTROLLER is finished as soon as the drive accepted the command:
+     *    ND-11.020.01 on M4, "as soon as this function is accepted by the disk,
+     *    the operation will be completed", and sec 3.7.2 normal ends 2 and 4
+     *    (M4 * not ON cyl, RTZ * not ON cyl) - so the operation ends NOW;
+     *  - the DRIVE drops on-cylinder and moves its heads on its own; when they
+     *    arrive it raises on-cylinder again and, for M4, the unit's
+     *    seek-complete pulse (tick(), seek_delay), which is what a Seek
+     *    Complete Search (M6) waits for.
+     * nd100x found that keeping the controller active for the whole head
+     * movement made the M6 that SINTRAN's WSEEK gives right after its status
+     * poll an illegal load. The drive's seek takes ND_SMD_END_DELAY_TICKS here
+     * whatever the distance: nd100x times it with the CDC 976x curve, which
+     * needs a time base this core does not have (HANDOFF.md open items). */
+    case ND_SMD_OP_INITIATE_SEEK:
+        /* The seek address is validated even in TEST MODE (the address check
+         * above is test-mode-exempt): control word bit 2 hands the cylinder to
+         * the drive's servo, and a cylinder outside the recording field is a
+         * SEEK ERROR whatever mode the controller is in ("an address greater
+         * than the maximum number of tracks has been selected", seek-condition
+         * b11). nd100x, DISC-TEMA section 7. */
+        if ((uint32_t)cylinder >= s->geo_max_cyl)
+        {
+            s->seek_error = true;
+            s->address_mismatch = true;
+            s->abnormal_completion = true;
+            smd_end_now(s);
+            break;
+        }
+        s->seek_error = false;
+        s->on_cylinder[s->unit] = false;     /* heads moving */
+        s->seek_rtz[s->unit]    = false;
+        s->seek_delay[s->unit]  = ND_SMD_END_DELAY_TICKS;
+        s->seek_issued_mask    |= unit_bit;
+        smd_end_now(s);
+        break;
+
+    case ND_SMD_OP_RETURN_TO_ZERO:
+        /* M7: seek to cylinder 0 and clear the seek error. NB: M4 and M6 clear
+         * it too - the oracle (nd100x device_smd.c) sets seekError=0 in all of
+         * INITIATE_SEEK / SEEK_COMPLETE / RETURN_TO_ZERO. (An earlier comment
+         * here wrongly said "only M7 does"; the code was always right.)
+         * On-cylinder drops now and comes back when the arm is on cylinder 0;
+         * no seek-complete pulse comes (nd100x smd_rtz_end: the manual ties that
+         * condition to "the initiate seek commands", and DISC-TEMA section 7
+         * reads the seek condition after an RTZ "With no previous
+         * Initiate-Seek" expecting bits 0-7 zero - inferred there, the manuals
+         * do not state the RTZ case). The unit is still marked as having a
+         * seek issued, as nd100x does. */
+        s->seek_error = false;
+        s->on_cylinder[s->unit] = false;
+        s->seek_rtz[s->unit]    = true;
+        s->seek_delay[s->unit]  = ND_SMD_END_DELAY_TICKS;
+        s->seek_issued_mask    |= unit_bit;
+        smd_end_now(s);
+        break;
+
+    case ND_SMD_OP_SEEK_COMPLETE:
+        /* M6: "This function will enable the controller to go into a waiting
+         * state, until any unit has completed a seek. This function is
+         * independent of the unit select code in the control word."
+         * (ND-11.020.01, M6.) The search ends, with an end-of-operation
+         * interrupt, when a unit with a seek outstanding shows its pulse (sec
+         * 3.7.2 normal end 5, M6 * SEEKC); with no pulse inside the window the
+         * controller times out (status b6). With no seek outstanding at all
+         * there is no pulse to find: the controller still stays ACTIVE for the
+         * whole window and only then times out (nd100x; DISC-TEMA section 6,
+         * "Seek Complete Search (with no previous seek), Status Bit 6b
+         * (timeout) is 0 !" and "Status Bit 2b (active) becomes 0
+         * immediately !!"). The seek error is cleared only when a seek is
+         * outstanding, as in nd100x. */
+        if (s->seek_issued_mask != 0u)
+            s->seek_error = false;
+        s->search_ticks = 0;
+        s->phase = ND_SMD_PHASE_SEARCH;
         break;
 
     case ND_SMD_OP_WRITE_FORMAT:
-    default:
-        /* M5 write-format: acknowledged as a no-data completion so the guest
-         * proceeds. Left as a documented stub - a format writes nothing. */
-        smd_read_end(s);
+    {
+        /* M5. ND-11.020.01 sec 2.8: "When executing M5 (Write Format), ... the
+         * Word Count is set to twice the number of sectors to be formatted" -
+         * the controller DMA-reads two words of address field per sector. A
+         * count that is not a whole number of track specifications leaves the
+         * controller waiting for format data that never lines up with the
+         * sector pulses -> the controller timeout, status b6 (nd100x; DISC-TEMA
+         * section 5 provokes this with WC 30000B and demands "Bit 6b
+         * (timeout)"). nd100x ends that case at once. */
+        uint32_t fmt_words = 2u * s->geo_spt;
+        if (fmt_words == 0u || word_count == 0u || (word_count % fmt_words) != 0u)
+        {
+            s->time_out = true;
+            s->abnormal_completion = true;
+            smd_end_now(s);
+            break;
+        }
+        /* Each track gets the address fields the program supplied, track after
+         * track with head advance. The memory address and word count registers
+         * are not stepped (nd100x reads the fields through a copy of the
+         * address). Formatting starts at the index and writes whole
+         * revolutions (sec 3.7.2 normal end 3, "completion of formatting one
+         * track"); that timing is not modelled, the end comes later as for a
+         * transfer. */
+        s->fmt_tracks_left = word_count / fmt_words;
+        s->fmt_cylinder    = (uint32_t)cylinder;
+        s->fmt_head        = (uint32_t)head;
+        if (s->geo_spt > ND_SMD_MAX_SECTORS_PER_TRACK)
+        {
+            /* nd100x stores nothing for a track longer than its table. */
+            smd_end_later(s);
+            break;
+        }
+        smd_start_format_fetch(s);
         break;
     }
-}
 
-/* ReadEnd: a transfer (or a state-only op) finished. Mirrors the oracle's
- * SMDReadEnd: clear active, set ready-for-transfer, clear the flip-flops, set
- * this unit's seek-complete bit, and raise the level-11 interrupt IFF the
- * (not-active) interrupt is enabled. */
-static void smd_read_end(nd_smd *s)
-{
-    s->active = false;
-    s->ready_for_transfer = true;
-    smd_clear_flipflops(s);
-    smd_sync_registers(s);
+    case ND_SMD_OP_RUN_ECC:
+        /* M8: run ECC.
+         * DIVERGENCE: the oracle/C reference used to be buggy - it did `break;`
+         * with NO completion queued, so a real guest waiting for the interrupt
+         * would HANG. nd100x now ends it at once (finish_operation), as this
+         * does. No ECC math is modelled (HANDOFF.md open items). */
+        smd_end_now(s);
+        break;
 
-    /* Only a SEEK raises the unit's seek-complete bit (M4, M6, M7). The
-     * manual says the bit is "only set if an initiate seek command for that
-     * unit has first been issued" and "will last until a transfer command is
-     * given"; a transfer used to set it, and the assignment dropped the other
-     * units' bits. ExecuteGO already cleared this unit's bit for the command. */
-    if (s->device_operation == ND_SMD_OP_INITIATE_SEEK ||
-        s->device_operation == ND_SMD_OP_SEEK_COMPLETE ||
-        s->device_operation == ND_SMD_OP_RETURN_TO_ZERO)
-        s->seek_complete_bits |= 1 << s->unit;
+    case ND_SMD_OP_SELECT_RELEASE:
+        /* M9: release the drive selection.
+         * DIVERGENCE: the oracle NULLs the selection and RETURNS with no
+         * completion (active stays set - it would HANG). We null the selection
+         * AND complete so the guest never hangs; nd100x now does the same. */
+        s->disk_selected = false;
+        smd_end_now(s);
+        break;
 
-    s->phase = ND_SMD_PHASE_IDLE;
-
-    smd_set_interrupt(s, s->int_enabled);
-}
-
-/* HandleError: end an operation in error. Ported from RetroCore's
- * NDBusDiscControllerSMD.cs HandleError (lines 1668-1686), which nd_smd was
- * first ported from: set abnormal completion (b12), clear ready + active,
- * ClearFlipFlops, mark the selected disk not-ready (bit 13), and raise the
- * level-11 interrupt IFF error interrupts are enabled. The specific error
- * status bit (addressMismatch / comparerError / ...) is set by the caller
- * before this runs.
- *
- * Unlike the RetroCore version it does NOT force the disk off-cylinder (bit
- * 14): an error does not move the heads. nd100x (device_smd.c handle_error)
- * leaves on-cylinder alone too.
- *
- * nd100x splits the same work in two: its handle_error sets the status bits
- * (b12 and the one error bit) and leaves active alone, and its read / write /
- * compare error sites then call finish_operation, which ends the command.
- *
- * An ILLEGAL LOAD (a register loaded while active) does NOT come here: it sets
- * b5 and b12, drops the write and leaves the controller ACTIVE (DISC-TEMA
- * Status Register bits test; nd100x and ND_SMD.v in nd-120 do the same). See
- * smd_write_core_address. */
-static void smd_handle_error(nd_smd *s)
-{
-    s->abnormal_completion = true;   /* sec 3.7.2: every error end */
-    s->ready_for_transfer = false;
-    s->active = false;
-    smd_clear_flipflops(s);
-
-    /* An error does not move the heads: on-cylinder is left alone (see the
-     * control-word comment). */
-    if (s->disk_selected)
-        s->disk_unit_not_ready[s->selected_unit] = true;
-
-    s->phase = ND_SMD_PHASE_IDLE;
-
-    if (s->err_int_enabled)
-        smd_set_interrupt(s, true);
+    default:
+        /* Codes 10-15 are not defined (sec 2.6). nd100x does nothing for them,
+         * which leaves the controller active for ever; this core ends them at
+         * once instead, so the guest never hangs. */
+        smd_end_now(s);
+        break;
+    }
 }
 
 /* A DMA request completed. Advance the phase machine. */
 static void smd_dma_complete(void *requester, nd_dma_request *req)
 {
     nd_smd *s = (nd_smd *)requester;
+    uint32_t i;
 
-    /* A bus error on any DMA phase is a read fault (no memory contact). */
     if (req->error)
     {
-        s->disk_unit_not_ready[s->selected_unit] = true; /* oracle READ_ERROR */
-        smd_sync_progress(s);
-        smd_handle_error(s);
+        smd_bus_error(s, req);
         return;
     }
 
     switch (s->phase)
     {
     case ND_SMD_PHASE_DMA_COMPARE:
-    {
         /* M3: one block of memory words arrived in cmp_buf; compare it with the
          * disk words in block_buf. A mismatch sets compare error and the
-         * command still runs to the word count, as in the RTL. */
-        uint32_t n = chunk_words(s);
-        uint32_t i;
-        for (i = 0; i < n; i++)
+         * command still runs to the word count, as in the RTL. ND-11.020.01
+         * M3: "A mismatch causes compare error to be set"; sec 3.7.2 does not
+         * list compare error among the abnormal ends (Fig. 14: SB13, SB8, SB7,
+         * SB6, SB5). DIVERGENCE: nd100x stops at the first difference and ends
+         * with abnormal completion (b12). */
+        for (i = 0; i < s->chunk_words; i++)
         {
             if (s->cmp_buf[i] != s->block_buf[i])
             {
@@ -701,49 +1162,71 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
                 break;
             }
         }
-        s->mem_addr   += n;
-        s->position   += (uint64_t)n * 2u;
-        s->words_left -= n;
-
-        if (s->words_left > 0)
-            smd_start_read_chunk(s);
-        else
-            smd_read_end(s);
+        smd_chunk_done(s);
         break;
-    }
+
+    case ND_SMD_PHASE_TEST_COMPARE:
+        /* Test mode M3: memory against the pattern stream, the same rule as a
+         * disk compare. DIVERGENCE: nd100x stops at the first difference with
+         * compare error, data error and abnormal completion, at once. */
+        for (i = 0; i < s->chunk_words; i++)
+        {
+            if (s->cmp_buf[i] != smd_test_pattern_word(s->test_index + i))
+            {
+                s->comparer_error = true;
+                break;
+            }
+        }
+        s->test_index += s->chunk_words;
+        smd_chunk_done(s);
+        break;
+
+    case ND_SMD_PHASE_TEST_TO_MEM:
+        /* Test mode M0: one block of the pattern reached ND memory. */
+        s->test_index += s->chunk_words;
+        smd_chunk_done(s);
+        break;
 
     case ND_SMD_PHASE_DMA_TO_MEM:
-    {
         /* One M0 block reached ND memory. Advance and loop or finish. */
-        uint32_t n = chunk_words(s);
-        s->mem_addr   += n;
-        s->position   += (uint64_t)n * 2u;
-        s->words_left -= n;
+        smd_chunk_done(s);
+        break;
 
-        if (s->words_left > 0)
-            smd_start_read_chunk(s);   /* next block: disk -> block_buf */
-        else
-            smd_read_end(s);
+    case ND_SMD_PHASE_DMA_FROM_MEM:
+    {
+        /* One M1 block came from ND memory into block_buf. Only the data words
+         * go to the disk: in long mode the 4 words after each 512 are the ECC
+         * and end of record the program supplies, and the image file has
+         * nowhere to keep them (nd100x BUGS.md S3). A count that ends inside a
+         * sector writes zero for the rest of it (nd100x BUGS.md S5: sec 2.8
+         * says the count is a whole number of sectors for M0-M3, so what the
+         * drive writes after the last word is not described). */
+        uint32_t data_words = s->chunk_words;
+        uint32_t sector_words = s->chunk_sectors * SMD_SECTOR_WORDS;
+        if (s->long_mode && data_words > SMD_SECTOR_WORDS)
+            data_words = SMD_SECTOR_WORDS;
+        for (i = data_words; i < sector_words; i++)
+            s->block_buf[i] = 0;
+        unpack_words_to_bytes(s, sector_words);
+        smd_submit_storage(s, ND_STORAGE_WRITE_BLOCK, ND_SMD_PHASE_STORAGE_WRITE);
         break;
     }
 
-    case ND_SMD_PHASE_DMA_FROM_MEM:
-        /* One M1 block came from ND memory into block_buf. Convert to big-endian
-         * media bytes and hand it to storage. */
-        unpack_words_to_bytes(s, chunk_words(s));
+    case ND_SMD_PHASE_FORMAT_FETCH:
+        /* One track's address fields are in cmp_buf: keep them if they are not
+         * the natural ones, then the next track (head advance, then cylinder). */
+        smd_store_track_format(s, s->unit, s->fmt_cylinder, s->fmt_head,
+                               s->cmp_buf, s->geo_spt);
+        s->mem_addr += s->chunk_words;   /* the working copy only */
+        if (++s->fmt_head >= s->geo_heads)
         {
-            uint32_t n = chunk_words(s);
-            s->sreq.op          = ND_STORAGE_WRITE_BLOCK;
-            s->sreq.unit        = s->unit;
-            s->sreq.position    = s->position;
-            s->sreq.buffer      = (uint8_t *)s->block_buf;
-            s->sreq.byte_count  = n * 2u;
-            s->sreq.requester   = s;
-            s->sreq.on_complete = smd_storage_complete;
-
-            s->phase = ND_SMD_PHASE_STORAGE_WRITE;
-            nd_storage_submit(s->store, &s->sreq);
+            s->fmt_head = 0;
+            s->fmt_cylinder++;
         }
+        if (--s->fmt_tracks_left > 0u)
+            smd_start_format_fetch(s);
+        else
+            smd_end_later(s);
         break;
 
     default:
@@ -761,82 +1244,46 @@ static void smd_storage_complete(void *requester, nd_storage_request *req)
     case ND_SMD_PHASE_STORAGE_READ:
         if (req->error)
         {
-            s->disk_unit_not_ready[s->selected_unit] = true; /* READ_ERROR */
-            smd_sync_progress(s);
-            smd_handle_error(s);
+            smd_media_fault(s);    /* READ_ERROR */
             break;
         }
-        if (s->device_operation == ND_SMD_OP_READ_PARITY)
+        /* Raw media bytes are in block_buf; convert to host words. In long
+         * mode the sector's ECC and end of record follow its 512 words. */
+        pack_bytes_to_words(s, s->chunk_sectors * SMD_SECTOR_WORDS);
+        if (s->long_mode)
+            smd_long_extra_words(s->block_buf, &s->block_buf[SMD_SECTOR_WORDS]);
+
+        if (s->op == ND_SMD_OP_READ_PARITY)
         {
             /* M2: the block is read and the words counted, but nothing goes
              * to ND memory. Step the address and word counters as a pair, as
              * an M0 does after its DMA, and read the next block or finish. */
-            uint32_t n = chunk_words(s);
-            s->mem_addr   += n;
-            s->position   += (uint64_t)n * 2u;
-            s->words_left -= n;
-
-            if (s->words_left > 0)
-                smd_start_read_chunk(s);
-            else
-                smd_read_end(s);
+            smd_chunk_done(s);
             break;
         }
-        /* Raw media bytes are in block_buf; convert to host words, then DMA
-         * them into ND memory. */
-        pack_bytes_to_words(s, chunk_words(s));
 
-        if (s->device_operation == ND_SMD_OP_COMPARE)
+        if (s->op == ND_SMD_OP_COMPARE)
         {
             /* M3: read the same words from ND memory into cmp_buf. */
-            uint32_t n = chunk_words(s);
-            s->dreq.dir         = ND_DMA_FROM_MEMORY;
-            s->dreq.mem_addr    = s->mem_addr;
-            s->dreq.buffer      = s->cmp_buf;
-            s->dreq.word_count  = n;
-            s->dreq.requester   = s;
-            s->dreq.on_complete = smd_dma_complete;
-
-            s->phase = ND_SMD_PHASE_DMA_COMPARE;
-            nd_dma_submit(s->dma, &s->dreq);
+            smd_submit_dma(s, ND_DMA_FROM_MEMORY, s->cmp_buf, ND_SMD_PHASE_DMA_COMPARE);
             break;
         }
 
-        {
-            uint32_t n = chunk_words(s);
-            s->dreq.dir         = ND_DMA_TO_MEMORY;
-            s->dreq.mem_addr    = s->mem_addr;
-            s->dreq.buffer      = s->block_buf;
-            s->dreq.word_count  = n;
-            s->dreq.requester   = s;
-            s->dreq.on_complete = smd_dma_complete;
-
-            s->phase = ND_SMD_PHASE_DMA_TO_MEM;
-            nd_dma_submit(s->dma, &s->dreq);
-        }
+        /* M0: the words go to ND memory. */
+        smd_submit_dma(s, ND_DMA_TO_MEMORY, s->block_buf, ND_SMD_PHASE_DMA_TO_MEM);
         break;
 
     case ND_SMD_PHASE_STORAGE_WRITE:
         if (req->error)
         {
-            /* Media write fault -> comparer error (oracle WriteBlock false). */
-            s->comparer_error = true;
-            smd_sync_progress(s);
-            smd_handle_error(s);
+            /* Media write fault -> the unit reports not ready (nd100x
+             * handle_error WRITE_ERROR). It used to be compare error, from the
+             * oracle's WriteBlock; b10 is the M3 result (sec 2.5, M3). */
+            smd_media_fault(s);
             break;
         }
-        {
-            /* One M1 block written. Advance and loop or finish. */
-            uint32_t n = chunk_words(s);
-            s->mem_addr   += n;
-            s->position   += (uint64_t)n * 2u;
-            s->words_left -= n;
-
-            if (s->words_left > 0)
-                smd_start_write_chunk(s);  /* next block: ND memory -> block_buf */
-            else
-                smd_read_end(s);
-        }
+        /* One M1 block written. Advance and loop or finish. */
+        smd_chunk_done(s);
         break;
 
     default:
@@ -846,28 +1293,58 @@ static void smd_storage_complete(void *requester, nd_storage_request *req)
 
 /* --- register writes --------------------------------------------------- */
 
+/* Illegal load (status b5): the write is dropped, b5 and abnormal completion
+ * (b12) are set, and the controller is NOT stopped - an in-flight transfer
+ * runs on (DISC-TEMA Status Register bits test; nd100x handle_error for
+ * DISK_ERR_ILLEGAL_WHILE_ACTIVE and ND_SMD.v in nd-120 do the same). b5 is
+ * per-operation - cleared at the next GO (smd_execute_go). See
+ * docs/design/DISC-TEMA-CONFORMANCE.md item 5 in the LOKI repository.
+ * NOTE: the RetroCore oracle currently calls HandleError here and must take the
+ * same fix to stay aligned.
+ *
+ * Status bit 4 follows b5, and Fig. 14 of ND-11.020.01 takes the error
+ * interrupt straight from status bit 4 AND control bit 1, so the line is raised
+ * when error interrupts are enabled. DIVERGENCE: nd100x raises no interrupt on
+ * an illegal load. */
+static void smd_illegal_load(nd_smd *s)
+{
+    s->illegal_load = true;
+    s->abnormal_completion = true;
+    if (s->err_int_enabled)
+        smd_set_interrupt(s, true);
+}
+
+/* Is loading a data register (memory address, block address, word counter,
+ * ECC control) illegal right now? nd100x load_is_illegal, two conditions:
+ *  - ND-11.020.01 sec 2.5 bit 5: "Load of any register while STATUS BIT 2 is
+ *    true" - the controller is ACTIVE;
+ *  - ND-830005.3 (DISC-TEMA) status-bit table, bit 5: "Illegal load, i.e. load
+ *    while the unit is NOT ON CYLINDER" - DISC-TEMA section 5 loads a register
+ *    right after a seek, while the heads move. Only with a real, mounted unit
+ *    selected: with no drive there is no on-cylinder signal at all.
+ * The CONTROL WORD is NOT gated by on-cylinder (only by active, with device
+ * clear excepted): it has to be loadable off cylinder, or the seek commands
+ * that MOVE the heads could never be given. */
+static bool smd_load_is_illegal(nd_smd *s)
+{
+    if (s->active)
+        return true;
+    if (s->disk_selected && smd_unit_attached(s, s->selected_unit) &&
+        !s->on_cylinder[s->selected_unit])
+        return true;
+    return false;
+}
+
 /* Load Core Address (+1, CWR=0), through the memory address / word count
  * flip-flop ma_wc_ff (see nd_smd.h). The first access of a pair loads all 24
  * bits - bits 16-23 from A bits 0-7 (through the 11B byte swapper on card
  * 3044), bits 0-15 from A; the second loads bits 0-15 only. Loading while
- * active is an illegal load. */
+ * active or off cylinder is an illegal load. */
 static void smd_write_core_address(nd_smd *s, uint16_t value)
 {
-    if (s->active)
+    if (smd_load_is_illegal(s))
     {
-        /* DISC-TEMA (Status Register bits test): an illegal load (loading a
-         * transfer register while active) sets illegal-load (b5) + OR (b4) and
-         * DISCARDS the write, but the controller stays ACTIVE (b2) - the in-flight
-         * transfer must not be aborted. So NOT smd_handle_error here (which would
-         * clear active). b5 is per-operation - cleared at the next GO
-         * (smd_execute_go). See docs/design/DISC-TEMA-CONFORMANCE.md item 5
-         * in the LOKI repository.
-         * NOTE: the RetroCore oracle currently calls HandleError here too and must
-         * take the same fix to stay aligned.
-         * Abnormal completion (b12) is set with b5, as nd100x (handle_error for
-         * DISK_ERR_ILLEGAL_WHILE_ACTIVE) and ND_SMD.v in nd-120 both do. */
-        s->illegal_load = true;
-        s->abnormal_completion = true;
+        smd_illegal_load(s);
         return;
     }
 
@@ -909,39 +1386,45 @@ static void smd_write_word_counter(nd_smd *s, uint16_t value)
     s->ma_wc_ff = !s->ma_wc_ff;
 }
 
-/* Load ECC Control (+7, CWR=1): two writes, HI byte then the control word. */
+/* Load ECC Control (+7, CWR=1): ONE write loads the whole register (bits 0-6,
+ * ND-11.020.01 sec 2.8). Only the word count is "loaded by two successive
+ * instructions"; the ECC control register has no such rule, and the card's
+ * flip-flop does not toggle on it (card 3044 sheet 3, see ma_wc_ff in
+ * nd_smd.h). nd100x does the same: it found that a flip-flop of its own made
+ * the first write - the only one DISC-TEMA and SINTRAN make - go to an unused
+ * upper half, so the long bit was never seen. This register used to take two
+ * writes here (wc_eccw_ff), as ND_SMD.v in nd-120 still does (s_wc_eccw_ff);
+ * that disagreement is an open item in HANDOFF.md. */
 static void smd_write_ecc_control(nd_smd *s, uint16_t value)
 {
-    /* Non-flip-flop cards load in one write; the flip-flop card keeps its own
-     * ECC-control flip-flop (wc_eccw_ff, not the shared ma_wc_ff). This matches
-     * ND_SMD.v in nd-120 (s_wc_eccw_ff). OPEN: nd100x device_smd.c now loads
-     * the ECC control register in ONE write on every card (ND-11.020.01 sec
-     * 2.8: only the word count is "loaded by two successive instructions"),
-     * so the two references disagree here. Not settled; nd_smd matches the
-     * RTL. */
-    if (s->wc_eccw_ff || !s->has_flipflops)
-    {
-        s->ecc_control = value;
-        if (bit_set(value, 0)) s->ecc_count = 0;     /* bit 0: reset ECC     */
-        if (bit_set(value, 1)) s->hw_error2 = true;  /* bit 1: force parity  */
-        /* bit 2 (Long) and bits 3-6 (format) not modelled. */
-        s->wc_eccw_ff = false;
-    }
-    else
-    {
-        s->ecc_control_hi = (uint16_t)(value & 0xFFu);
-        s->wc_eccw_ff = true;
-    }
+    s->ecc_control = value;
+    if (bit_set(value, ECC_RESET))
+        s->ecc_count = 0;                  /* bit 0: reset ECC               */
+    if (bit_set(value, ECC_FORCE_PARITY))
+        s->hw_error2 = true;               /* bit 1: force ECC parity error;
+                                            * status b7 is "... ECC parity
+                                            * error" (sec 2.5)               */
+    /* bit 2 (Long) is used by the next transfer (smd_execute_go); bits 3-6
+     * (sector formats) are not modelled. */
 }
 
 /* Load Control Word (+5): the GO / opcode register. Ported from the oracle's
- * LoadControlWord in program order. */
+ * LoadControlWord in program order, with nd100x's changes. */
 static void smd_write_control_word(nd_smd *s, uint16_t value)
 {
-    /* A control word is ignored while the controller is active (mid-transfer),
-     * matching the oracle's early return. */
-    if (s->active)
+    /* The Control Word is a register like any other, so loading it while
+     * status bit 2 is true is an illegal load and raises b5 (ND-11.020.01 sec
+     * 2.5; nd100x, from DISC-TEMA "Error after Illegal Load (Control Word), Bit
+     * 5b was 0 !"). It used to be ignored without a trace. Device clear
+     * (bit 4) is the one exception: it is the programmed master clear
+     * (ND-11.013.01A: "Programmed master clear, i.e., control word bit 4
+     * (device clear)") and must always reach the controller, or an active
+     * controller could never be recovered. */
+    if (s->active && !bit_set(value, CTL_DEVICE_CLEAR))
+    {
+        smd_illegal_load(s);
         return;
+    }
 
     s->ready_for_transfer = true;
 
@@ -957,7 +1440,8 @@ static void smd_write_control_word(nd_smd *s, uint16_t value)
     /* Non-flip-flop controllers (ECC/BIG-DISC) have no core-address HI flip-flop;
      * they carry core-address bits 16-17 in control-word bits 5-6 instead
      * (flip-flop 10/15MHz cards load bits 16-23 via the ma_wc_ff flip-flop and
-     * ignore bits 5-6). Mirrors nd100x deviceSMD.c:465-468. NB: when this was
+     * ignore bits 5-6). Mirrors nd100x device_smd.c (Load Control Word,
+     * !hasFlipFlops). NB: when this was
      * written it was not yet confirmed in the ECC manual's control-word bit map
      * (bits 7-10 are unit/marginal there); ND_SMD.v in nd-120 now does the same
      * and cites ND-11.013.01 Appendix N, N.3.1 ("5 Address bit 16", "6 Address
@@ -985,7 +1469,10 @@ static void smd_write_control_word(nd_smd *s, uint16_t value)
             s->disk_unit_not_ready[s->selected_unit] = false;
 
         /* A device clear does NOT raise seek-complete: the manual says that bit
-         * is only set once an initiate seek has been issued. */
+         * is only set once an initiate seek has been issued. It forgets the
+         * seeks given (nd100x: DISC-TEMA section 7 reads the seek condition
+         * after a clear "With no previous Initiate-Seek"). */
+        s->seek_issued_mask = 0;
 
         s->active = false;
         s->core_address = 0;
@@ -1005,21 +1492,33 @@ static void smd_write_control_word(nd_smd *s, uint16_t value)
      * which made status b14 permanently 1): on-cylinder is drive state, and a powered-up drive sits on cylinder. Source:
      * nd100x (device_smd.c), whose DISC-TEMA fixes removed the forcing; NOT from
      * ND-11.020.01, which only says it drops on an initiate seek and returns on
-     * arrival (this model positions the heads instantly). */
+     * arrival. */
 
     /* Latch CWR last (the oracle sets it right before dispatch). */
     s->cwr_bit = bit_set(value, CTL_REGISTER_MUX);
 
     if (s->active)
     {
-        /* Cannot run a command with no unit selected. */
-        if (!s->disk_selected)
+        /* A GO on a unit that is not there (4-7) or has no pack mounted is the
+         * "read from a NOT specified unit" case: hardware error (b7) with
+         * not-ready (b13, forced by the status read), abnormal completion, and
+         * the operation must still end (nd100x; DISC-TEMA "Read (from NOT
+         * specified unit), Status Bit 7b is 0 !"). */
+        if (!s->disk_selected || !smd_unit_attached(s, s->selected_unit))
         {
             s->hw_error2 = true;          /* status bit 7 */
-            smd_handle_error(s);          /* DRIVE_NOT_SELECTED */
+            s->abnormal_completion = true;
+            smd_end_now(s);
             return;
         }
         s->disk_unit_not_ready[s->selected_unit] = false;
+
+        /* Status bit 3 is "controller finished with a device operation"
+         * (ND-11.020.01 sec 2.5): it drops at GO and comes back when the
+         * operation ends. nd100x: SINTRAN's WSEEK (IP-P2-DISK-START.NPL) polls
+         * this bit after Initiate Seek before it gives the Seek Complete
+         * Search. */
+        s->ready_for_transfer = false;
 
         smd_execute_go(s);
     }
@@ -1059,18 +1558,21 @@ static void smd_reset(nd_device *dev)
     {
         s->disk_unit_not_ready[u] = false;
         s->on_cylinder[u] = true;   /* powered-up drives sit on cylinder */
+        s->seek_delay[u]  = 0;
+        s->seek_rtz[u]    = false;
     }
 
     s->seek_complete_bits = 0;
+    s->seek_issued_mask   = 0;
 
     s->device_operation = ND_SMD_OP_READ;
+    s->op               = ND_SMD_OP_READ;
 
     s->core_address = 0;
     s->core_address_hi = 0;
     s->word_counter = 0;
     s->word_counter_hi = 0;
     s->ecc_control = 0;
-    s->ecc_control_hi = 0;
     s->ecc_pattern = 0;
     s->ecc_count = 0;
     s->block_address_i = 0;
@@ -1081,19 +1583,73 @@ static void smd_reset(nd_device *dev)
     s->mem_addr = 0;
     s->position = 0;
     s->words_left = 0;
+    s->chunk_words = 0;
+    s->chunk_sectors = 0;
+    s->long_mode = false;
+    s->test_index = 0;
+    s->end_delay = 0;
+    s->search_ticks = 0;
+    s->fmt_tracks_left = 0;
+    s->fmt_cylinder = 0;
+    s->fmt_head = 0;
     s->geo_heads = 0;
     s->geo_spt = 0;
     s->geo_max_cyl = 0;
     s->geo_bps = ND_SMD_SECTOR_BYTES;
+
+    /* The Write Format table is NOT cleared: it stands for the address fields
+     * on the packs, which a master clear does not touch (cleared in
+     * nd_smd_init only; nd100x smd_reset leaves it too). */
 
     nd_device_clear_interrupt(dev, dev->int_level);
 }
 
 static uint16_t smd_tick(nd_device *dev)
 {
-    /* All phase progress is driven by the DMA/storage completion callbacks
-     * (fired from their own ticks). tick() is pure bookkeeping, like the
-     * oracle's SMD_Tick (TickIODelay + return interruptBits). */
+    nd_smd *s = (nd_smd *)dev;
+    uint32_t u;
+
+    /* The drives: heads arrive when their seek time has run out (nd100x
+     * smd_seek_end / smd_rtz_end, queued at the GO). On cylinder again, and
+     * for an initiate seek the unit's seek-complete pulse. No interrupt by
+     * itself: a Seek Complete Search (M6) is what turns the pulse into one. */
+    for (u = 0; u < ND_SMD_MAX_UNITS; u++)
+    {
+        if (s->seek_delay[u] > 0u && --s->seek_delay[u] == 0u)
+        {
+            s->on_cylinder[u] = true;
+            if (!s->seek_rtz[u])
+                s->seek_complete_bits |= (int32_t)(1u << u);
+        }
+    }
+
+    /* The controller. DMA and storage phases progress in their engines'
+     * completion callbacks (fired from their own ticks); this ends a finished
+     * operation once its end delay has run out (nd100x dev_tick_io_delay ->
+     * smd_read_end) and runs the M6 search (nd100x smd_search_tick). */
+    if (s->end_delay > 0u)
+        s->end_delay--;
+
+    if (s->phase == ND_SMD_PHASE_END_PENDING && s->end_delay == 0u)
+    {
+        smd_end_now(s);
+    }
+    else if (s->phase == ND_SMD_PHASE_SEARCH)
+    {
+        if ((s->seek_complete_bits & (int32_t)s->seek_issued_mask) != 0)
+        {
+            smd_end_now(s);
+        }
+        else if (++s->search_ticks >= ND_SMD_TIMEOUT_TICKS)
+        {
+            /* The window has gone by with no pulse: controller timeout (b6),
+             * an abnormal end (sec 3.7.2, SB6). nd100x smd_timeout_end. */
+            s->time_out = true;
+            s->abnormal_completion = true;
+            smd_end_now(s);
+        }
+    }
+
     return dev->interrupt_bits;
 }
 
@@ -1101,12 +1657,13 @@ static uint16_t smd_read(nd_device *dev, uint32_t address)
 {
     nd_smd *s = (nd_smd *)dev;
 
-    /* Oracle Read(): returns 0 when no unit is selected (selectedDisk == null).
-     * The status/seek registers below therefore only report once a control word
-     * has selected a unit 0..3. */
-    if (!s->disk_selected)
-        return 0;
-
+    /* Every register reads whether or not a unit is selected: the status
+     * register, ECC pattern, seek condition, memory address and word counter
+     * are CONTROLLER registers (cards 3043/3044). Only the drive bits
+     * (on-cylinder b14, not-ready b13) depend on a unit, and smd_status_word
+     * handles that. The oracle returned 0 with no unit selected, so the error
+     * a GO on a not-specified unit raises could not be seen (nd100x smd_read;
+     * DISC-TEMA "Read (from NOT specified unit), Status Bit 7b is 0 !"). */
     switch (nd_device_register(dev, address))
     {
     case REG_MEM_ADDR:
@@ -1178,13 +1735,11 @@ static void smd_write(nd_device *dev, uint32_t address, uint16_t value)
         break;
 
     case REG_LOAD_BLOCK:
-        /* Illegal load (see smd_write_core_address): set b5, discard the write,
-         * keep the controller ACTIVE - do NOT smd_handle_error. Per DISC-TEMA
-         * item 5. b12 is set with b5, as at the core address. */
-        if (s->active)
+        /* Illegal load (see smd_illegal_load): set b5, discard the write, keep
+         * the controller ACTIVE. Per DISC-TEMA item 5. */
+        if (smd_load_is_illegal(s))
         {
-            s->illegal_load = true;
-            s->abnormal_completion = true;
+            smd_illegal_load(s);
             return;
         }
         if (s->cwr_bit)
@@ -1198,6 +1753,12 @@ static void smd_write(nd_device *dev, uint32_t address, uint16_t value)
         break;
 
     case REG_LOAD_WORDCNT:
+        /* Both registers on +7 are gated (nd100x tests before the multiplex). */
+        if (smd_load_is_illegal(s))
+        {
+            smd_illegal_load(s);
+            return;
+        }
         if (s->cwr_bit)
             smd_write_ecc_control(s, value);
         else
@@ -1235,7 +1796,7 @@ static const nd_device_vt SMD_VT = {
 
 /* True iff a controller model has the HI/LO register-load flip-flops. The 15MHz
  * (ND632) and 10MHz SMD do; the older ECC and BIG-DISC controllers do not.
- * Mirrors nd100x deviceSMD.c: hasFlipFlops = (type == 10MHZ || type == 15MHZ). */
+ * Mirrors nd100x device_smd.c: hasFlipFlops = (type == 10MHZ || type == 15MHZ). */
 static bool smd_type_has_flipflops(nd_smd_controller controller)
 {
     return (controller == ND_SMD_CTRL_SMD_15MHZ) ||
@@ -1315,6 +1876,9 @@ bool nd_smd_init(nd_smd *s,
      * CLEAR / device clear. */
     s->controller    = ND_SMD_CTRL_SMD_15MHZ;
     s->has_flipflops = true;
+
+    /* No pack has been formatted yet: the table starts empty. */
+    s->format_count = 0;
 
     smd_reset(&s->base);
     return true;

@@ -29,8 +29,15 @@
 **     fault still ends the command not-ready                           **
 **   - status: ready after completion; diskUnitNotReady forced with no   **
 **     attached disk; illegalLoad when loading a register while active   **
-**   - seek: M4/M6/M7 set seekComplete/onCylinder, M7 clears seekError   **
-**   - interrupt only when enabled; IDENT returns 017 and clears it      **
+**     or off cylinder, the control word included while active          **
+**   - seek: M4/M7 end at once, the drive drops on-cylinder and raises   **
+**     it after its seek, M4 gives the seek-complete pulse; M6 waits for **
+**     a pulse or times out (b6); M7 clears seekError                    **
+**   - transfers end later, through tick(); whole sectors; test mode    **
+**     (pattern generator, status 041030); long mode (516 words, ECC);  **
+**     Write Format keeps non-natural address fields -> address mismatch **
+**   - interrupt only when enabled (Fig. 14: end AND bit 0, or error    **
+**     AND bit 1); IDENT returns 017 and clears it                       **
 **   - device clear resets state                                         **
 **   - M8 run-ECC COMPLETES (does not hang) - the anti-hang divergence   **
 **   - MASS autoload (boot): the microcode block-0 -> memory-0 M0 read is  **
@@ -50,6 +57,7 @@
 #include <string.h>
 
 #include "nd_smd.h"
+#include "nd_trace.h"
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -98,7 +106,18 @@ typedef struct
     int      irq_calls;
     bool     irq_last_active;
     int      dma_starts;    /* memory cycles the controller asked for */
+
+    /* Trace sink: counts ND_TRACE_SMD_FORMAT_FULL records. */
+    int      format_full_traces;
 } fake_bus;
+
+static void fk_trace(void *ctx, uint16_t evt, uint32_t a, uint32_t b, uint32_t c)
+{
+    fake_bus *bus = (fake_bus *)ctx;
+    (void)a; (void)b; (void)c;
+    if (evt == ND_TRACE_SMD_FORMAT_FULL)
+        bus->format_full_traces++;
+}
 
 static bool fk_dma_start(void *ctx, uint32_t address, bool is_write, uint16_t wdata)
 {
@@ -160,7 +179,8 @@ static const nd_bus_hal FAKE_HAL = {
     .dma_start = fk_dma_start,
     .dma_poll  = fk_dma_poll,
     .dma_busy  = fk_dma_busy,
-    .ticks     = NULL
+    .ticks     = NULL,
+    .trace     = fk_trace
 };
 
 /* --- Fake SMD image (block backend), from test_storage.c ---------------- *
@@ -332,18 +352,35 @@ static void rig_init(rig *r, uint8_t thumbwheel)
     r->dev = nd_smd_device(&r->smd);
 }
 
-/* Tick {device, engine, storage} until the phase machine is idle. */
+/* True while any drive is still moving its heads (a seek given by M4/M7). */
+static bool rig_drive_seeking(const rig *r)
+{
+    unsigned u;
+    for (u = 0; u < ND_SMD_MAX_UNITS; u++)
+        if (r->smd.seek_delay[u] != 0u)
+            return true;
+    return false;
+}
+
+/* One tick of {device, engine, storage}. */
+static void rig_tick(rig *r)
+{
+    r->dev->vt->tick(r->dev);
+    nd_dma_engine_tick(&r->eng);
+    nd_storage_queue_tick(&r->queue);
+}
+
+/* Tick until the phase machine is idle and every drive has stopped seeking. */
 static void rig_run(rig *r)
 {
     int guard = 0;
     while ((r->smd.phase != ND_SMD_PHASE_IDLE ||
             !nd_dma_engine_idle(&r->eng) ||
-            !nd_storage_queue_idle(&r->queue)) &&
+            !nd_storage_queue_idle(&r->queue) ||
+            rig_drive_seeking(r)) &&
            guard < 2000000)
     {
-        r->dev->vt->tick(r->dev);
-        nd_dma_engine_tick(&r->eng);
-        nd_storage_queue_tick(&r->queue);
+        rig_tick(r);
         guard++;
     }
 }
@@ -451,8 +488,10 @@ static void test_register_multiplex(void)
      * the test independent of that). */
     nd_smd_set_controller(&r.smd, ND_SMD_CTRL_SMD_15MHZ);
 
-    /* Reads return 0 until a unit is selected. */
-    CHECK_EQ(rreg(&r, R_STATUS), 0, "no read before a unit is selected");
+    /* The status register reads with no unit selected: only not-ready (b13),
+     * 020000. It used to read 0 (the oracle's "no disk => return 0"); nd100x
+     * reads every controller register whatever the selection. */
+    CHECK_EQ(rreg(&r, R_STATUS), 020000, "status with no unit selected: b13 only");
 
     /* Select unit 0, CWR=0. */
     wreg(&r, R_CONTROL, cw(0, 0, 0));
@@ -846,16 +885,20 @@ static void test_seek_ops(void)
     CHECK(!r.smd.active, "M4 completes (not active)");
     CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "M4 raises interrupt when enabled");
 
-    /* M6 seek-complete-search: onCylinder + seek-complete, ALSO clears a pending
-     * seek error (oracle SEEK_COMPLETE sets seekError=0). */
+    /* M6 seek-complete-search after an M4 on the unit: it finds the pulse and
+     * ALSO clears a pending seek error (oracle SEEK_COMPLETE sets
+     * seekError=0; nd100x only when a seek is outstanding). */
     rig_init(&r, 0);
-    r.smd.seek_error = true;
     smd_program(&r, 1, 0, 0, 0, 0, 0);
+    smd_go(&r, 1, ND_SMD_OP_INITIATE_SEEK, 0);
+    rig_run(&r);
+    r.smd.seek_error = true;
     smd_go(&r, 1, ND_SMD_OP_SEEK_COMPLETE, 0);
     rig_run(&r);
-    CHECK(r.smd.on_cylinder[1], "M6 sets on-cylinder");
-    CHECK(r.smd.seek_complete_bits & (1 << 1), "M6 sets seek-complete for the unit");
+    CHECK(r.smd.on_cylinder[1], "M6 after M4: on-cylinder");
+    CHECK(r.smd.seek_complete_bits & (1 << 1), "M6 leaves the unit's seek-complete bit");
     CHECK(!r.smd.seek_error, "M6 clears the seek error (oracle: M4/M6/M7 all do)");
+    CHECK(!(rreg(&r, R_STATUS) & (1u << 6)), "M6 with a seek outstanding: no timeout");
 
     /* M7 return-to-zero: clears the seek error (as do M4/M6, per the oracle). */
     rig_init(&r, 0);
@@ -1195,12 +1238,58 @@ static void test_geometry_by_size(void)
     rig_run(&r);
     CHECK(r.smd.geo_heads == 10u, "150 MB padded: still 10 heads");
 
+    /* nd100x's old size window: more than 16 MiB up to 32 MiB is the 150 MB
+     * layout (smd_disk_type_for_size). It used to be the smallest entry. */
     rig_init(&r, 0);
-    r.store.size[0] = 20u * 1024u * 1024u;      /* smaller than every drive */
+    r.store.size[0] = 20u * 1024u * 1024u;
     smd_program(&r, 0, 0, 0, 0, 0, 0);
     smd_go(&r, 0, ND_SMD_OP_READ, 0);
     rig_run(&r);
-    CHECK(r.smd.geo_heads == 5u && r.smd.geo_max_cyl == 411u, "20 MiB: smallest entry (5/411)");
+    CHECK(r.smd.geo_heads == 10u && r.smd.geo_max_cyl == 823u, "20 MiB: nd100x window, 150 MB");
+
+    /* Smaller than every layout and outside the windows: the 75 MB drive. */
+    rig_init(&r, 0);
+    r.store.size[0] = 10u * 1024u * 1024u;
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(r.smd.geo_heads == 5u && r.smd.geo_max_cyl == 823u, "10 MiB: nothing fits, 75 MB");
+
+    /* A file exactly one non-default layout long is that layout: DT135,
+     * 10 heads 17 sectors 823 cylinders. */
+    rig_init(&r, 0);
+    r.store.size[0] = 10u * 17u * 823u * 1024u;
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(r.smd.geo_heads == 10u && r.smd.geo_spt == 17u, "exact DT135 size: DT135");
+
+    /* Between layouts: the default of the largest class that fits. A DT135
+     * file plus 8 KB is no longer an exact match, so the 75 MB default. */
+    rig_init(&r, 0);
+    r.store.size[0] = 10u * 17u * 823u * 1024u + 8192u;
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(r.smd.geo_heads == 5u && r.smd.geo_spt == 18u, "DT135 + 8 KB: largest default (75 MB)");
+
+    /* 0x33900000 bytes or more: nd100x's window for the 825 MB XMD. */
+    rig_init(&r, 0);
+    r.store.size[0] = 0x33900000u;
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(r.smd.geo_heads == 16u && r.smd.geo_spt == 44u && r.smd.geo_max_cyl == 1024u,
+          "0x33900000 bytes: 825 MB XMD");
+
+    /* The Eagle by its exact size (this core's addition, see SMD_LAYOUTS). */
+    rig_init(&r, 0);
+    r.store.size[0] = 20u * 24u * 842u * 1024u;
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(r.smd.geo_heads == 20u && r.smd.geo_spt == 24u && r.smd.geo_max_cyl == 842u,
+          "exact Eagle size: 474 MB Eagle");
 }
 
 /* M9 SELECT_RELEASE: the oracle returns with NO completion (a real guest would
@@ -1257,8 +1346,17 @@ static void test_dma_error_isolation(void)
 
     CHECK(!r.smd.active, "DMA bus error clears active (no hang)");
     CHECK_EQ(r.smd.phase, ND_SMD_PHASE_IDLE, "DMA bus error returns to IDLE");
-    CHECK(r.smd.disk_unit_not_ready[0],
-          "DMA bus error flags the unit not-ready (READ_ERROR)");
+    /* ND-11.020.01 sec 2.5: status bit 11 is "FIFO over/underrun or ND-100
+     * Bus error". It used to be reported as not-ready (b13). */
+    {
+        uint16_t st = rreg(&r, R_STATUS);
+        CHECK(st & (1u << 11), "DMA bus error: status b11 (ND-100 bus error)");
+        CHECK(!(st & ST_NOTREADY), "DMA bus error: not reported as not-ready");
+        CHECK(st & ST_ABNORMAL, "DMA bus error: abnormal completion b12");
+        CHECK(st & ST_INCL_OR, "DMA bus error: error OR b4");
+    }
+    CHECK_EQ(r.smd.core_address, MEM + 3u, "DMA bus error: address stops at the failing word");
+    CHECK_EQ(r.smd.word_counter, WC - 3u, "DMA bus error: count of the words not moved");
     CHECK_EQ(r.dev->interrupt_bits, (1u << 11),
              "DMA bus error raises the error interrupt");
     CHECK_EQ(r.bus.ram[MEM + 3u], 0, "the faulting word never reached ND memory");
@@ -1494,6 +1592,633 @@ static void test_controller_discriminator_bit(void)
     CHECK(rreg(&r, R_STATUS) & (1u << 14), "ECC: ECC-pattern bit 14 SET (is-ECC)");
 }
 
+/* ===================================================================== *
+ * Behaviour ported from nd100x device_smd.c (2026-10-30). Each test names
+ * the nd100x function or the ND-11.020.01 section it comes from.
+ * ===================================================================== */
+
+#define ST_TIMEOUT  (1u << 6)
+#define ST_HWERR    (1u << 7)
+#define ST_DATAERR  (1u << 9)
+#define ST_DMAERR   (1u << 11)
+
+/* Tick n times. */
+static void rig_ticks(rig *r, unsigned n)
+{
+    unsigned i;
+    for (i = 0; i < n; i++)
+        rig_tick(r);
+}
+
+/* A GO on a unit that is not there (4) or has no pack mounted: hardware error
+ * b7, not ready b13, abnormal b12, and the operation ends at once with b3 set
+ * (nd100x smd_write, "GO on a not-specified unit"). The registers read with no
+ * unit selected (nd100x smd_read). */
+static void test_go_on_missing_unit(void)
+{
+    static rig r;
+    uint16_t st;
+    printf("test_go_on_missing_unit\n");
+
+    rig_init(&r, 0);
+    smd_go(&r, 4, ND_SMD_OP_READ, CW_INT_EN);
+    st = rreg(&r, R_STATUS);
+    CHECK(st & ST_HWERR, "unit 4: hardware error b7");
+    CHECK(st & ST_NOTREADY, "unit 4: not ready b13");
+    CHECK(st & ST_ABNORMAL, "unit 4: abnormal completion b12");
+    CHECK(st & ST_READY, "unit 4: finished b3");
+    CHECK(!(st & ST_ACTIVE), "unit 4: not active");
+    CHECK(!(st & ST_ONCYL), "unit 4: not on cylinder");
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "unit 4: end interrupt (bit 0)");
+    CHECK_EQ((rreg(&r, R_SEEK) >> 8) & 7u, 4, "seek condition shows unit 4");
+
+    rig_init(&r, 0);
+    r.store.attached[2] = false;
+    smd_program(&r, 2, 0, 0, 0, 1, 512);
+    smd_go(&r, 2, ND_SMD_OP_READ, 0);
+    st = rreg(&r, R_STATUS);
+    CHECK(st & ST_HWERR, "no pack: hardware error b7");
+    CHECK(st & ST_NOTREADY, "no pack: not ready b13");
+    CHECK(!(st & ST_ACTIVE), "no pack: the operation ended");
+    CHECK(!(st & ST_ONCYL), "no pack: b14 is 0 whatever the drive flag says");
+    CHECK(r.smd.on_cylinder[2], "no pack: (the per-unit flag itself is still set)");
+    CHECK_EQ(r.store.reads, 0, "no pack: nothing read");
+}
+
+/* A data transfer ends LATER, through tick(), at least ND_SMD_END_DELAY_TICKS
+ * after the GO (nd100x dev_queue_io_delay with IODELAY_HDD_SMD). Status bit 3
+ * drops at the GO and returns at the end (nd100x smd_write). */
+static void test_transfer_ends_later(void)
+{
+    static rig r;
+    printf("test_transfer_ends_later\n");
+    rig_init(&r, 0);
+
+    smd_program(&r, 0, 100, 0, 0, 1, 0);      /* zero words: no data phase */
+    CHECK(rreg(&r, R_STATUS) & ST_READY, "b3 set before the GO");
+    smd_go(&r, 0, ND_SMD_OP_READ, CW_INT_EN);
+    {
+        uint16_t st = rreg(&r, R_STATUS);
+        CHECK(st & ST_ACTIVE, "active straight after the GO");
+        CHECK(!(st & ST_READY), "b3 drops at the GO");
+    }
+    CHECK_EQ(r.smd.phase, ND_SMD_PHASE_END_PENDING, "zero words: waiting to end");
+    rig_ticks(&r, ND_SMD_END_DELAY_TICKS - 1u);
+    CHECK(r.smd.active, "still active one tick before the end delay");
+    CHECK_EQ(r.dev->interrupt_bits, 0, "no interrupt before the end");
+    rig_tick(&r);
+    CHECK(!r.smd.active, "ends when the end delay has run out");
+    CHECK(rreg(&r, R_STATUS) & ST_READY, "b3 back at the end");
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "end interrupt at the end");
+}
+
+/* The control word is a register too: loading it while active is an illegal
+ * load (b5), the controller stays active. Device clear is the exception and
+ * stops the controller (nd100x smd_write, Load Control Word). */
+static void test_control_word_while_active(void)
+{
+    static rig r;
+    uint16_t st;
+    printf("test_control_word_while_active\n");
+    rig_init(&r, 0);
+
+    smd_program(&r, 0, 100, 0, 0, 1, 0);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    wreg(&r, R_CONTROL, cw(1, 0, CW_INT_EN));   /* not a device clear */
+    st = rreg(&r, R_STATUS);
+    CHECK(st & ST_ILLEGAL, "control word while active: illegal load b5");
+    CHECK(st & ST_ACTIVE, "control word while active: still active");
+    CHECK_EQ(r.smd.selected_unit, 0, "control word while active: dropped");
+
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    CHECK(!r.smd.active, "device clear while active: accepted, not active");
+    CHECK(!r.smd.illegal_load, "device clear while active: errors cleared");
+    rig_run(&r);
+}
+
+/* Illegal load while a unit is off cylinder (nd100x load_is_illegal, from
+ * DISC-TEMA's status-bit table), on every data register including the ECC
+ * control; and the error interrupt of Fig. 14 when control bit 1 is set. */
+static void test_illegal_load_off_cylinder(void)
+{
+    static rig r;
+    printf("test_illegal_load_off_cylinder\n");
+    rig_init(&r, 0);
+
+    smd_program(&r, 0, 0, 10, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_INITIATE_SEEK, CW_ERR_INT);
+    CHECK(!r.smd.active, "M4 ended at once");
+    CHECK(!(rreg(&r, R_STATUS) & ST_ONCYL), "M4: off cylinder while the heads move");
+    CHECK_EQ(r.dev->interrupt_bits, 0, "M4 without bit 0: no end interrupt");
+
+    wreg(&r, R_LOAD_BLOCK, 0x0005);
+    CHECK(r.smd.illegal_load, "block address off cylinder: illegal load");
+    CHECK_EQ(r.smd.block_address_i, 0, "block address off cylinder: dropped");
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "illegal load with bit 1: error interrupt");
+
+    r.smd.illegal_load = false;
+    wreg(&r, R_LOAD_MEM, 0x0123);
+    CHECK(r.smd.illegal_load, "core address off cylinder: illegal load");
+    r.smd.illegal_load = false;
+    wreg(&r, R_LOAD_WC, 0x0010);
+    CHECK(r.smd.illegal_load, "word count off cylinder: illegal load");
+    r.smd.illegal_load = false;
+    wreg(&r, R_CONTROL, cw(0, 0, CW_CWR | CW_ERR_INT));  /* control word is allowed */
+    CHECK(!r.smd.illegal_load, "control word off cylinder: allowed");
+    wreg(&r, R_LOAD_WC, 0x0004);
+    CHECK(r.smd.illegal_load, "ECC control off cylinder: illegal load");
+    CHECK_EQ(r.smd.ecc_control, 0, "ECC control off cylinder: dropped");
+
+    rig_run(&r);                                 /* the heads arrive */
+    r.smd.illegal_load = false;
+    wreg(&r, R_CONTROL, cw(0, 0, 0));
+    wreg(&r, R_LOAD_BLOCK, 0x0005);
+    CHECK(!r.smd.illegal_load, "on cylinder again: loads are legal");
+    CHECK_EQ(r.smd.block_address_i, 0x0005, "on cylinder again: loaded");
+}
+
+/* M4 and M7 end at once; the drive drops on-cylinder and raises it again
+ * after its seek; only M4 gives a seek-complete pulse (nd100x execute_go,
+ * smd_seek_end, smd_rtz_end). M4 checks the cylinder even in test mode. */
+static void test_seek_timing(void)
+{
+    static rig r;
+    uint16_t sc;
+    printf("test_seek_timing\n");
+
+    rig_init(&r, 0);
+    smd_program(&r, 1, 0, 100, 0, 0, 0);
+    smd_go(&r, 1, ND_SMD_OP_INITIATE_SEEK, CW_INT_EN);
+    {
+        uint16_t st = rreg(&r, R_STATUS);
+        CHECK(!(st & ST_ACTIVE), "M4: ends inside the activating IOX");
+        CHECK(st & ST_READY, "M4: finished b3");
+        CHECK(!(st & ST_ONCYL), "M4: on-cylinder drops at once");
+    }
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "M4: end interrupt with bit 0");
+    CHECK_EQ(rreg(&r, R_SEEK) & 0xFFu, 0, "M4: no seek-complete before the heads arrive");
+    rig_ticks(&r, ND_SMD_END_DELAY_TICKS - 1u);
+    CHECK(!r.smd.on_cylinder[1], "M4: still seeking one tick early");
+    rig_tick(&r);
+    CHECK(r.smd.on_cylinder[1], "M4: on cylinder when the heads arrive");
+    sc = rreg(&r, R_SEEK);
+    CHECK_EQ(sc & 0xFFu, 1u << 1, "M4: seek-complete pulse for unit 1");
+
+    /* M7: on cylinder again, no seek-complete pulse. */
+    rig_init(&r, 0);
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_RETURN_TO_ZERO, 0);
+    CHECK(!r.smd.active, "M7: ends at once");
+    CHECK(!(rreg(&r, R_STATUS) & ST_ONCYL), "M7: on-cylinder drops (DISC-TEMA 'remained 1')");
+    rig_run(&r);
+    CHECK(rreg(&r, R_STATUS) & ST_ONCYL, "M7: on cylinder at cylinder 0");
+    CHECK_EQ(rreg(&r, R_SEEK) & 0xFFu, 0, "M7: no seek-complete pulse");
+
+    /* M4 to a cylinder past the last one, in test mode: seek error. */
+    rig_init(&r, 0);
+    smd_program(&r, 0, 0, 411, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_INITIATE_SEEK, CW_TEST);
+    CHECK(rreg(&r, R_SEEK) & (1u << 11), "M4 test mode, cylinder 411: seek error");
+    CHECK(rreg(&r, R_STATUS) & ST_ADDR_MISMATCH, "M4 test mode, cylinder 411: b8");
+    CHECK(r.smd.on_cylinder[0], "M4 rejected: the heads did not move");
+    CHECK_EQ(r.smd.word_counter, 0, "M4: registers not touched");
+}
+
+/* M6 (nd100x execute_go, smd_search_tick, smd_timeout_end; ND-11.020.01 M6
+ * and sec 3.7.2 normal end 5). */
+static void test_seek_complete_search(void)
+{
+    static rig r;
+    uint16_t st;
+    printf("test_seek_complete_search\n");
+
+    /* M6 while an M4's heads are still moving: active until they arrive. */
+    rig_init(&r, 0);
+    smd_program(&r, 0, 0, 20, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_INITIATE_SEEK, 0);
+    smd_go(&r, 0, ND_SMD_OP_SEEK_COMPLETE, CW_INT_EN);
+    CHECK(r.smd.active, "M6: active while the search waits");
+    rig_ticks(&r, ND_SMD_END_DELAY_TICKS - 1u);
+    CHECK(r.smd.active, "M6: still waiting before the pulse");
+    rig_run(&r);
+    st = rreg(&r, R_STATUS);
+    CHECK(!(st & ST_ACTIVE), "M6: ends on the seek-complete pulse");
+    CHECK(!(st & ST_TIMEOUT), "M6: no timeout");
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "M6: end interrupt");
+
+    /* M6 is "independent of the unit select code": a seek on unit 1, M6 given
+     * with unit 0 selected, still finds it. */
+    rig_init(&r, 0);
+    smd_program(&r, 1, 0, 5, 0, 0, 0);
+    smd_go(&r, 1, ND_SMD_OP_INITIATE_SEEK, 0);
+    rig_run(&r);
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_SEEK_COMPLETE, 0);
+    rig_run(&r);
+    CHECK(!(rreg(&r, R_STATUS) & ST_TIMEOUT), "M6 on unit 0 finds unit 1's seek");
+    CHECK(r.smd.seek_complete_bits & 2, "M6 does not consume the pulse");
+
+    /* M6 with no seek given: active for the whole window, then timeout b6. */
+    rig_init(&r, 0);
+    r.smd.seek_error = true;
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_SEEK_COMPLETE, CW_ERR_INT);
+    rig_ticks(&r, ND_SMD_TIMEOUT_TICKS - 1u);
+    CHECK(r.smd.active, "M6 no seek: active until the window ends (DISC-TEMA)");
+    rig_tick(&r);
+    st = rreg(&r, R_STATUS);
+    CHECK(!(st & ST_ACTIVE), "M6 no seek: ends at the window");
+    CHECK(st & ST_TIMEOUT, "M6 no seek: timeout b6");
+    CHECK(st & ST_ABNORMAL, "M6 no seek: abnormal completion b12");
+    CHECK(st & ST_INCL_OR, "M6 no seek: error OR b4");
+    CHECK(r.smd.seek_error, "M6 no seek: the seek error is not cleared (nd100x)");
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "M6 timeout: error interrupt (bit 1)");
+
+    /* A transfer uses up the seek: M6 after it times out. */
+    rig_init(&r, 0);
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_INITIATE_SEEK, 0);
+    rig_run(&r);
+    smd_program(&r, 0, 100, 0, 0, 1, 512);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK_EQ(r.smd.seek_issued_mask, 0, "a transfer uses up the seek");
+    smd_go(&r, 0, ND_SMD_OP_SEEK_COMPLETE, 0);
+    rig_run(&r);
+    CHECK(rreg(&r, R_STATUS) & ST_TIMEOUT, "M6 after a transfer: timeout");
+    CHECK(rreg(&r, R_STATUS) & ST_TIMEOUT, "status read keeps b6 (cleared at the next GO)");
+    smd_program(&r, 0, 100, 0, 0, 1, 512);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    CHECK(!r.smd.time_out, "the next GO clears b6");
+    rig_run(&r);
+
+    /* Device clear forgets the seeks given. */
+    rig_init(&r, 0);
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_INITIATE_SEEK, 0);
+    rig_run(&r);
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    CHECK_EQ(r.smd.seek_issued_mask, 0, "device clear forgets the seek");
+
+    /* M7 marks a seek given but gives no pulse, so M6 after it times out. */
+    rig_init(&r, 0);
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_RETURN_TO_ZERO, 0);
+    rig_run(&r);
+    smd_go(&r, 0, ND_SMD_OP_SEEK_COMPLETE, 0);
+    rig_run(&r);
+    CHECK(rreg(&r, R_STATUS) & ST_TIMEOUT, "M6 after M7: no pulse, timeout (nd100x)");
+}
+
+/* The interrupt of Fig. 14: (end AND bit 0) OR (status bit 4 AND bit 1). */
+static void test_error_interrupt_rule(void)
+{
+    static rig r;
+    printf("test_error_interrupt_rule\n");
+
+    rig_init(&r, 0);
+    smd_program(&r, 0, 0, 0, 5, 0, 0);          /* head 5: address mismatch */
+    smd_go(&r, 0, ND_SMD_OP_READ, CW_ERR_INT);
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "error end, bit 1 only: interrupt");
+
+    rig_init(&r, 0);
+    smd_program(&r, 0, 0, 0, 5, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    CHECK_EQ(r.dev->interrupt_bits, 0, "error end, neither bit: no interrupt");
+
+    rig_init(&r, 0);
+    smd_program(&r, 0, 0, 0, 5, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_READ, CW_INT_EN);
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "error end, bit 0 only: end interrupt");
+
+    rig_init(&r, 0);
+    smd_program(&r, 0, 100, 0, 0, 1, 512);
+    smd_go(&r, 0, ND_SMD_OP_READ, CW_ERR_INT);
+    rig_run(&r);
+    CHECK_EQ(r.dev->interrupt_bits, 0, "good end, bit 1 only: no interrupt");
+}
+
+/* Whole sectors (nd100x execute_go block_counter; BUGS.md S5): a short read
+ * moves only the words counted; a short write fills the sector with zero. */
+static void test_whole_sectors(void)
+{
+    static rig r;
+    uint32_t i;
+    int bad;
+    printf("test_whole_sectors\n");
+    rig_init(&r, 0);
+
+    put_pattern(&r, 0, 1024u, 512u);
+    for (i = 0; i < 600u; i++) r.bus.ram[100u + i] = 0xBEEFu;
+    smd_program(&r, 0, 100, 0, 0, 1, 100);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK_EQ(r.bus.ram[199], wpat(99), "short read: word 99 moved");
+    CHECK_EQ(r.bus.ram[200], 0xBEEFu, "short read: nothing past the count");
+    CHECK_EQ(r.smd.core_address, 200, "short read: address on by the count");
+
+    for (i = 0; i < 100u; i++) r.bus.ram[3000u + i] = (uint16_t)(0x4000u + i);
+    smd_program(&r, 0, 3000, 0, 0, 1, 100);
+    smd_go(&r, 0, ND_SMD_OP_WRITE, 0);
+    rig_run(&r);
+    CHECK_EQ(((uint16_t)r.store.media[0][1024u + 198u] << 8) | r.store.media[0][1024u + 199u],
+             0x4000u + 99u, "short write: word 99 written");
+    bad = 0;
+    for (i = 200u; i < 1024u; i++)
+        if (r.store.media[0][1024u + i] != 0u) bad++;
+    CHECK_EQ(bad, 0, "short write: the rest of the sector is zero");
+    CHECK_EQ(r.store.media[0][2048u], 0u, "short write: the next sector untouched (was 0)");
+}
+
+/* Media write fault: not-ready b13, as nd100x handle_error WRITE_ERROR (it
+ * used to be compare error b10). */
+static void test_write_fault(void)
+{
+    static rig r;
+    uint16_t st;
+    printf("test_write_fault\n");
+    rig_init(&r, 0);
+    smd_program(&r, 0, 100, 0, 3, 9, 512);       /* LBA 63, the last fake sector */
+    smd_go(&r, 0, ND_SMD_OP_WRITE, 0);
+    rig_run(&r);
+    CHECK(!(rreg(&r, R_STATUS) & ST_INCL_OR), "write to the last fake sector works");
+
+    smd_program(&r, 0, 100, 0, 4, 0, 512);       /* LBA 72, past the fake media */
+    smd_go(&r, 0, ND_SMD_OP_WRITE, 0);
+    rig_run(&r);
+    st = rreg(&r, R_STATUS);
+    CHECK(st & ST_NOTREADY, "write fault: not ready b13");
+    CHECK(!(st & ST_COMPARE), "write fault: not a compare error");
+    CHECK(st & ST_ABNORMAL, "write fault: abnormal completion");
+    CHECK(!(st & ST_ACTIVE), "write fault: ended");
+}
+
+/* M3 compare: a mismatch is not an abnormal end (sec 3.7.2, Fig. 14). */
+static void test_compare_not_abnormal(void)
+{
+    static rig r;
+    uint16_t st;
+    printf("test_compare_not_abnormal\n");
+    rig_init(&r, 0);
+    put_pattern(&r, 0, 1024u, 512u);
+    for (uint32_t i = 0; i < 512u; i++) r.bus.ram[100u + i] = wpat(i);
+    r.bus.ram[100u + 7u] ^= 1u;
+    smd_program(&r, 0, 100, 0, 0, 1, 512);
+    smd_go(&r, 0, ND_SMD_OP_COMPARE, 0);
+    rig_run(&r);
+    st = rreg(&r, R_STATUS);
+    CHECK(st & ST_COMPARE, "compare mismatch: b10");
+    CHECK(!(st & ST_ABNORMAL), "compare mismatch: no abnormal completion b12");
+}
+
+/* TEST MODE (sec 4.4, nd100x smd_test_pattern_word): M0 delivers 052525,
+ * 125252, ... and ends with status 041030; M3 compares memory with the same
+ * stream. No disk access, no address check. */
+static void test_test_mode(void)
+{
+    static rig r;
+    uint32_t i;
+    int bad;
+    uint16_t st;
+    printf("test_test_mode\n");
+    rig_init(&r, 0);
+
+    smd_program(&r, 0, 1000, 0, 7, 0, 1100);     /* head 7: illegal, not checked */
+    smd_go(&r, 0, ND_SMD_OP_READ, CW_TEST);
+    CHECK(r.smd.active, "test M0: active after the GO");
+    rig_run(&r);
+    bad = 0;
+    for (i = 0; i < 1100u; i++)
+        if (r.bus.ram[1000u + i] != ((i & 1u) ? 0125252u : 0052525u)) bad++;
+    CHECK_EQ(bad, 0, "test M0: memory holds 052525, 125252, ...");
+    CHECK_EQ(r.store.reads, 0, "test M0: the disk is not read");
+    st = rreg(&r, R_STATUS);
+    CHECK_EQ(st, 041030, "test M0: status 041030 (sec 4.4)");
+    CHECK_EQ(r.smd.core_address, 1000u + 1100u, "test M0: address on by the count");
+    CHECK_EQ(r.smd.word_counter, 0, "test M0: word count 0");
+
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    smd_program(&r, 0, 1000, 0, 7, 0, 1100);
+    smd_go(&r, 0, ND_SMD_OP_COMPARE, CW_TEST);
+    rig_run(&r);
+    CHECK_EQ(rreg(&r, R_STATUS), 041030, "test M3 on the pattern: status 041030");
+
+    r.bus.ram[1000u + 1050u] ^= 0x10u;
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    smd_program(&r, 0, 1000, 0, 7, 0, 1100);
+    smd_go(&r, 0, ND_SMD_OP_COMPARE, CW_TEST);
+    rig_run(&r);
+    st = rreg(&r, R_STATUS);
+    CHECK(st & ST_COMPARE, "test M3 mismatch: compare error b10");
+    CHECK(st & ST_DATAERR, "test M3 mismatch: data error b9");
+    CHECK_EQ(r.smd.core_address, 1000u + 1100u, "test M3 mismatch: ran to the count");
+}
+
+/* ECC control: ONE write loads it (sec 2.8; nd100x). Long mode (bit 2): 516
+ * words per sector in memory, the ECC of sec 3.4.1, data error b9 at the end
+ * (sec 5.4 item 11). */
+static void test_long_mode(void)
+{
+    static rig r;
+    uint32_t i;
+    int bad;
+    uint16_t st;
+    /* The remainder of X^56 by G(X) is G(X) without its X^56 term, so a data
+     * field whose only 1 is its very last bit has exactly those terms as its
+     * ECC. Terms from ND-11.020.01 sec 3.4.1. */
+    static const unsigned terms[] = { 55, 49, 45, 41, 39, 38, 37, 36, 31, 22, 19,
+                                      17, 16, 15, 14, 12, 11, 9, 5, 1, 0 };
+    uint64_t ecc = 0, all;
+    printf("test_long_mode\n");
+    for (i = 0; i < sizeof(terms) / sizeof(terms[0]); i++)
+        ecc |= (uint64_t)1u << terms[i];
+    all = (ecc << 8) | 0xFFu;
+
+    rig_init(&r, 0);
+    memset(r.store.media[0] + 1024u, 0, 1024u);
+    r.store.media[0][1024u + 1023u] = 0x01u;     /* the last bit of sector 1 */
+    for (i = 0; i < 600u; i++) r.bus.ram[100u + i] = 0xBEEFu;
+
+    wreg(&r, R_CONTROL, cw(0, 0, CW_CWR));
+    wreg(&r, R_LOAD_WC, 1u << 2);                /* ONE write: long */
+    CHECK_EQ(r.smd.ecc_control, 4, "ECC control loaded by one write");
+    smd_program(&r, 0, 100, 0, 0, 1, 516);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK_EQ(r.bus.ram[100u + 511u], 1, "long M0: data word 511");
+    CHECK_EQ(r.bus.ram[100u + 512u], (uint16_t)(all >> 48), "long M0: ECC word 0");
+    CHECK_EQ(r.bus.ram[100u + 513u], (uint16_t)(all >> 32), "long M0: ECC word 1");
+    CHECK_EQ(r.bus.ram[100u + 514u], (uint16_t)(all >> 16), "long M0: ECC word 2");
+    CHECK_EQ(r.bus.ram[100u + 515u], (uint16_t)all, "long M0: ECC low + end of record 377");
+    CHECK_EQ(r.bus.ram[100u + 516u], 0xBEEFu, "long M0: nothing past 516 words");
+    st = rreg(&r, R_STATUS);
+    CHECK(st & ST_DATAERR, "long M0: data error b9 (sec 5.4 item 11)");
+    CHECK(!(st & ST_ABNORMAL), "long M0: not an abnormal end");
+
+    /* All-zero data: ECC 0, end of record 377. Two sectors, 1032 words. */
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    wreg(&r, R_CONTROL, cw(0, 0, CW_CWR));
+    wreg(&r, R_LOAD_WC, 1u << 2);
+    memset(r.store.media[0] + 2048u, 0, 2048u);
+    smd_program(&r, 0, 2000, 0, 0, 2, 1032);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(r.bus.ram[2000u + 512u] == 0 && r.bus.ram[2000u + 515u] == 0x00FFu,
+          "long M0 zero sector: ECC 0, end of record 377");
+    CHECK(r.bus.ram[2000u + 516u + 515u] == 0x00FFu, "long M0: second sector has its own 4 words");
+
+    /* Long M3 against what M0 delivered: equal, data error only. */
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    wreg(&r, R_CONTROL, cw(0, 0, CW_CWR));
+    wreg(&r, R_LOAD_WC, 1u << 2);
+    smd_program(&r, 0, 100, 0, 0, 1, 516);
+    smd_go(&r, 0, ND_SMD_OP_COMPARE, 0);
+    rig_run(&r);
+    st = rreg(&r, R_STATUS);
+    CHECK(!(st & ST_COMPARE), "long M3 on the long read: equal");
+    CHECK(st & ST_DATAERR, "long M3: data error b9");
+
+    /* Long M1: 516 words, the 4 extra are not kept (BUGS.md S3). */
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    wreg(&r, R_CONTROL, cw(0, 0, CW_CWR));
+    wreg(&r, R_LOAD_WC, 1u << 2);
+    for (i = 0; i < 516u; i++) r.bus.ram[4000u + i] = (uint16_t)(0x1100u + i);
+    smd_program(&r, 0, 4000, 0, 0, 4, 516);
+    smd_go(&r, 0, ND_SMD_OP_WRITE, 0);
+    rig_run(&r);
+    bad = 0;
+    for (i = 0; i < 512u; i++)
+        if ((((uint16_t)r.store.media[0][4096u + 2u * i] << 8) |
+             r.store.media[0][4096u + 2u * i + 1u]) != (uint16_t)(0x1100u + i)) bad++;
+    CHECK_EQ(bad, 0, "long M1: the 512 data words reach the disk");
+    CHECK_EQ(r.smd.core_address, 4000u + 516u, "long M1: address on by 516");
+    CHECK(!(rreg(&r, R_STATUS) & ST_DATAERR), "long M1: no data error");
+}
+
+/* Write Format, M5 (nd100x execute_go DEVICE_OP_WRITE_FORMAT,
+ * smd_store_track_format, smd_address_fields_found; sec 2.8). 38 MB: 18
+ * sectors, so one track of fields is 36 words. */
+static void test_write_format(void)
+{
+    static rig r;
+    uint32_t i, t;
+    uint16_t st;
+    printf("test_write_format\n");
+    rig_init(&r, 0);
+
+    /* A count that is not a whole number of tracks: timeout b6 at once. */
+    smd_program(&r, 0, 100, 0, 0, 0, 30);
+    smd_go(&r, 0, ND_SMD_OP_WRITE_FORMAT, 0);
+    st = rreg(&r, R_STATUS);
+    CHECK(st & ST_TIMEOUT, "M5 count 30: timeout b6");
+    CHECK(st & ST_ABNORMAL, "M5 count 30: abnormal completion");
+    CHECK(!(st & ST_ACTIVE), "M5 count 30: ended at once");
+
+    /* Track C0 H1 with its sectors numbered 040-061 (DISC-TEMA FUNCTION 5). */
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    for (i = 0; i < 18u; i++)
+    {
+        r.bus.ram[100u + 2u * i]      = 0;
+        r.bus.ram[100u + 2u * i + 1u] = (uint16_t)((1u << 8) | (040u + i));
+    }
+    smd_program(&r, 0, 100, 0, 1, 0, 36);
+    smd_go(&r, 0, ND_SMD_OP_WRITE_FORMAT, 0);
+    CHECK(r.smd.active, "M5: active after the GO");
+    rig_run(&r);
+    st = rreg(&r, R_STATUS);
+    CHECK(!(st & ST_INCL_OR), "M5 good count: no error");
+    CHECK_EQ(r.smd.format_count, 1, "M5: the non-natural track is kept");
+    CHECK_EQ(r.smd.core_address, 100, "M5: memory address register not stepped");
+    CHECK_EQ(r.smd.word_counter, 36, "M5: word count register not stepped");
+
+    smd_program(&r, 0, 2000, 0, 1, 0, 512);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    CHECK(r.smd.active, "read of the renumbered track: active (ends later)");
+    rig_run(&r);
+    st = rreg(&r, R_STATUS);
+    CHECK(st & ST_ADDR_MISMATCH, "read C0 H1 S0 after renumbering: address mismatch");
+    CHECK(st & ST_ABNORMAL, "address mismatch: abnormal completion");
+    CHECK_EQ(r.smd.core_address, 2000, "address mismatch: no data moved");
+
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    smd_program(&r, 0, 2000, 0, 1, 040, 512);    /* sector 040 is past the track */
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(rreg(&r, R_STATUS) & ST_ADDR_MISMATCH, "sector 040 is out of range anyway");
+
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    smd_program(&r, 0, 2000, 0, 0, 17, 1024);    /* C0 H0 S17 then on to H1 S0 */
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(rreg(&r, R_STATUS) & ST_ADDR_MISMATCH, "a transfer running onto H1: mismatch");
+
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    smd_program(&r, 0, 2000, 0, 2, 0, 512);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(!(rreg(&r, R_STATUS) & ST_INCL_OR), "another track reads as before");
+
+    /* Formatting the natural fields back forgets the track. */
+    for (i = 0; i < 18u; i++)
+        r.bus.ram[100u + 2u * i + 1u] = (uint16_t)((1u << 8) | i);
+    smd_program(&r, 0, 100, 0, 1, 0, 36);
+    smd_go(&r, 0, ND_SMD_OP_WRITE_FORMAT, 0);
+    rig_run(&r);
+    CHECK_EQ(r.smd.format_count, 0, "natural fields again: the track is forgotten");
+    smd_program(&r, 0, 2000, 0, 1, 0, 512);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(!(rreg(&r, R_STATUS) & ST_ADDR_MISMATCH), "natural fields: the read works");
+
+    /* Two tracks in one M5 from head 4: H4, then the next cylinder's H0. */
+    for (t = 0; t < 2u; t++)
+        for (i = 0; i < 18u; i++)
+        {
+            r.bus.ram[100u + 36u * t + 2u * i]      = 0x7777u;
+            r.bus.ram[100u + 36u * t + 2u * i + 1u] = (uint16_t)i;
+        }
+    smd_program(&r, 0, 100, 0, 4, 0, 72);
+    smd_go(&r, 0, ND_SMD_OP_WRITE_FORMAT, 0);
+    rig_run(&r);
+    CHECK_EQ(r.smd.format_count, 2, "M5 two tracks: both kept");
+    CHECK(r.smd.formats[0].cylinder == 0 && r.smd.formats[0].head == 4, "first track C0 H4");
+    CHECK(r.smd.formats[1].cylinder == 1 && r.smd.formats[1].head == 0, "then C1 H0");
+
+    /* The table holds ND_SMD_MAX_FORMATTED_TRACKS; one more is not kept and
+     * is reported on the trace. */
+    for (t = 0; t < ND_SMD_MAX_FORMATTED_TRACKS - 1u; t++)
+    {
+        smd_program(&r, 0, 100, (uint16_t)(10u + t), 0, 0, 36);
+        smd_go(&r, 0, ND_SMD_OP_WRITE_FORMAT, 0);
+        rig_run(&r);
+    }
+    CHECK_EQ(r.smd.format_count, ND_SMD_MAX_FORMATTED_TRACKS, "table full");
+    CHECK_EQ(r.bus.format_full_traces, 1, "the format that did not fit was traced");
+
+    /* Write protect: not ready b13, ended at once. */
+    rig_init(&r, 0);
+    r.store.read_only[0] = true;
+    smd_program(&r, 0, 100, 0, 0, 0, 36);
+    smd_go(&r, 0, ND_SMD_OP_WRITE_FORMAT, 0);
+    st = rreg(&r, R_STATUS);
+    CHECK(st & ST_NOTREADY, "M5 write protected: not ready b13");
+    CHECK(!(st & ST_ACTIVE), "M5 write protected: ended");
+    CHECK_EQ(r.smd.format_count, 0, "M5 write protected: nothing kept");
+
+    /* The table outlives a master clear (it stands for the packs). */
+    rig_init(&r, 0);
+    for (i = 0; i < 18u; i++)
+    {
+        r.bus.ram[100u + 2u * i]      = 5u;
+        r.bus.ram[100u + 2u * i + 1u] = (uint16_t)i;
+    }
+    smd_program(&r, 0, 100, 0, 0, 0, 36);
+    smd_go(&r, 0, ND_SMD_OP_WRITE_FORMAT, 0);
+    rig_run(&r);
+    r.dev->vt->reset(r.dev);
+    CHECK_EQ(r.smd.format_count, 1, "master clear keeps the format table");
+}
+
 int main(void)
 {
     printf("=== NDDeviceCore: SMD DISC CONTROLLER (15MHz) ===\n");
@@ -1527,6 +2252,19 @@ int main(void)
     test_default_is_15mhz();
     test_15mhz_single_write_loads_24_bits();
     test_controller_discriminator_bit();
+    test_go_on_missing_unit();
+    test_transfer_ends_later();
+    test_control_word_while_active();
+    test_illegal_load_off_cylinder();
+    test_seek_timing();
+    test_seek_complete_search();
+    test_error_interrupt_rule();
+    test_whole_sectors();
+    test_write_fault();
+    test_compare_not_abnormal();
+    test_test_mode();
+    test_long_mode();
+    test_write_format();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");

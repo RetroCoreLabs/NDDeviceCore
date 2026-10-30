@@ -11,7 +11,7 @@
 **                                                                        **
 ** Ported from the authoritative C# oracle                               **
 **   RetroCore/Emulated.HW/ND/CPU/NDBUS/NDBusDiscControllerSMD.cs         **
-** cross-checked against nd100x src/devices/smd/deviceSMD.c + diskSMD.c.  **
+** cross-checked against nd100x src/devices/smd/device_smd.c + disk_smd.c.**
 ** Where the two references disagree the C# oracle wins, and the          **
 ** divergence is noted at the point of code (search "DIVERGENCE:").       **
 **                                                                        **
@@ -64,12 +64,14 @@
 **                                                                        **
 ** Status register (read +4, CWR=0):                                      **
 **   0  interrupt enabled          8  address mismatch                    **
-**   1  error interrupt enabled    10 comparer error                      **
-**   2  active                     13 disk unit NOT ready (FORCED 1 when   **
-**   3  ready for transfer            no disk selected / attached)        **
-**   4  hardware error = inclusive 14 on cylinder                         **
-**      OR of bits 5,6,7,8,seekErr 15 register multiplex bit (CWR)        **
-**   5  illegal load               6  time out    7  hardware error 2     **
+**   1  error interrupt enabled    9  data error (test / long mode)       **
+**   2  active                     10 comparer error                      **
+**   3  finished with an operation 11 DMA channel (ND-100 bus) error      **
+**   4  hardware error = inclusive 12 abnormal completion                 **
+**      OR of 5-11 and seekErr     13 disk unit NOT ready (FORCED 1 when   **
+**   5  illegal load                  no disk selected / attached)        **
+**   6  time out                   14 on cylinder (0 with no pack)        **
+**   7  hardware error 2           15 register multiplex bit (CWR)        **
 **                                                                        **
 ** Seek condition word (read +2, CWR=0):                                  **
 **   b0-7  seek complete bitmask (one bit per unit)                       **
@@ -116,32 +118,62 @@ extern "C" {
  *  exactly TWO sectors; a larger transfer is chunked through it block-by-block. */
 #define ND_SMD_SECTOR_BYTES 1024u
 
+/** Device ticks from activation to the end of a data transfer, at the least,
+ *  and the time a seek takes the drive. It is nd100x's IODELAY_HDD_SMD (one
+ *  tick per instruction there). The drive's real times (seek curve, rotation)
+ *  are NOT modelled: the HAL tick has no defined rate. See the SMD open items
+ *  in HANDOFF.md. */
+#define ND_SMD_END_DELAY_TICKS 10u
+
+/** Device ticks a Seek Complete Search (M6) waits for a seek-complete pulse
+ *  before the controller timeout (status bit 6). nd100x's SMD_TIMEOUT_TICKS:
+ *  500 ms at nd100x's 527.5 instructions per ms. Same unit caveat as
+ *  ND_SMD_END_DELAY_TICKS. */
+#define ND_SMD_TIMEOUT_TICKS 263750u
+
+/** Largest sectors per track a Write Format table entry holds (nd100x
+ *  SMD_MAX_SECTORS_PER_TRACK). Every layout in nd_smd.c has fewer. */
+#define ND_SMD_MAX_SECTORS_PER_TRACK 64u
+
+/** Tracks with non-natural address fields (written by M5) the controller can
+ *  keep, for all units together. nd100x grows its table without limit; this
+ *  library does not allocate. See the SMD open items in HANDOFF.md. */
+#define ND_SMD_MAX_FORMATTED_TRACKS 16u
+
+/** Words per sector in memory in long mode (ECC control bit 2, ND-11.020.01
+ *  sec 2.8): 512 data words, the 56-bit ECC and the 8-bit end of record. */
+#define ND_SMD_LONG_SECTOR_WORDS 516u
+
 /**
  * Device operation codes (control word bits 11-14). Mirrors the oracle's
  * DeviceOperation enum M0..M9.
  *
- * IMPLEMENTED with real data movement + interrupt: M0 (read), M1 (write),
- *   M2 read-parity (words counted, no memory cycle, no CRC check) and M3
- *   compare (one memory read per word, compare error b10 on a mismatch).
- * IMPLEMENTED as state changes only (+ completion + interrupt, no data):
- *   M4 initiate-seek, M6 seek-complete, M7 return-to-zero, M9 select-release.
- * STUBBED (complete with status + interrupt, minimal/no data):
- *   M5 write-format, M8 run-ECC. See nd_smd.c for the per-op
- *   divergences (notably: the oracle leaves M8/M9 with no completion, which
- *   would HANG a guest - this port completes them instead).
+ * Data transfers: M0 read, M1 write, M2 read parity (words counted, no memory
+ *   cycle) and M3 compare (compare error b10 on a mismatch). Each sector's
+ *   address field is checked against the Write Format table first; test mode
+ *   (control bit 3) runs M0 and M3 against the pattern generator; long mode
+ *   (ECC control bit 2) moves 516 words per sector.
+ * M4 initiate seek and M7 return to zero end at once; the drive then drops
+ *   on-cylinder and raises it again when its heads arrive.
+ * M5 write format keeps non-natural address fields (ND_SMD_MAX_FORMATTED_TRACKS).
+ * M6 seek complete search waits for a seek-complete pulse or times out.
+ * M8 run ECC ends at once with no ECC computation (not modelled).
+ * M9 select release drops the unit selection.
+ * See nd_smd.c for the per-op divergences (notably: the oracle leaves M8/M9
+ * with no completion, which would HANG a guest - this port completes them).
  */
 typedef enum
 {
-    ND_SMD_OP_READ            = 0,  /**< M0 read transfer         (implemented) */
-    ND_SMD_OP_WRITE           = 1,  /**< M1 write transfer        (implemented) */
-    ND_SMD_OP_READ_PARITY     = 2,  /**< M2 read-parity transfer  (read, no memory) */
-    ND_SMD_OP_COMPARE         = 3,  /**< M3 compare transfer      (stub)       */
-    ND_SMD_OP_INITIATE_SEEK   = 4,  /**< M4 initiate seek         (state only) */
-    ND_SMD_OP_WRITE_FORMAT    = 5,  /**< M5 write format          (stub)       */
-    ND_SMD_OP_SEEK_COMPLETE   = 6,  /**< M6 seek-complete search  (state only) */
-    ND_SMD_OP_RETURN_TO_ZERO  = 7,  /**< M7 return-to-zero seek   (state only) */
-    ND_SMD_OP_RUN_ECC         = 8,  /**< M8 run ECC operation     (stub)       */
-    ND_SMD_OP_SELECT_RELEASE  = 9   /**< M9 select release        (state only) */
+    ND_SMD_OP_READ            = 0,  /**< M0 read transfer                 */
+    ND_SMD_OP_WRITE           = 1,  /**< M1 write transfer                */
+    ND_SMD_OP_READ_PARITY     = 2,  /**< M2 read-parity transfer (no memory) */
+    ND_SMD_OP_COMPARE         = 3,  /**< M3 compare transfer              */
+    ND_SMD_OP_INITIATE_SEEK   = 4,  /**< M4 initiate seek                 */
+    ND_SMD_OP_WRITE_FORMAT    = 5,  /**< M5 write format                  */
+    ND_SMD_OP_SEEK_COMPLETE   = 6,  /**< M6 seek-complete search          */
+    ND_SMD_OP_RETURN_TO_ZERO  = 7,  /**< M7 return-to-zero seek           */
+    ND_SMD_OP_RUN_ECC         = 8,  /**< M8 run ECC operation (no ECC math) */
+    ND_SMD_OP_SELECT_RELEASE  = 9   /**< M9 select release                */
 } nd_smd_op;
 
 /**
@@ -179,9 +211,10 @@ typedef enum
 /**
  * The device's phase machine. Exactly one nd_dma_request OR nd_storage_request
  * is outstanding at a time; each phase submits the next from the previous one's
- * completion callback. Non-data operations (seek / stubs) complete synchronously
- * inside ExecuteGO and never leave IDLE. tick() itself does no work beyond
- * returning the interrupt bits.
+ * completion callback. M4, M7, M8, M9 and the errors found at activation end
+ * inside the IOX that activated them and never leave IDLE. A data transfer and
+ * M5 end LATER, through tick(), in END_PENDING; M6 waits in SEARCH. tick() also
+ * runs the drives' seeks (seek_delay).
  */
 typedef enum
 {
@@ -190,8 +223,27 @@ typedef enum
     ND_SMD_PHASE_DMA_TO_MEM,     /**< writing one block: block_buf -> ND mem  */
     ND_SMD_PHASE_DMA_FROM_MEM,   /**< reading one block: ND mem -> block_buf  */
     ND_SMD_PHASE_DMA_COMPARE,    /**< M3: ND mem -> cmp_buf, then compared    */
-    ND_SMD_PHASE_STORAGE_WRITE   /**< writing one block: block_buf -> disk     */
+    ND_SMD_PHASE_STORAGE_WRITE,  /**< writing one block: block_buf -> disk     */
+    ND_SMD_PHASE_TEST_TO_MEM,    /**< test mode M0: pattern -> ND mem          */
+    ND_SMD_PHASE_TEST_COMPARE,   /**< test mode M3: ND mem -> cmp_buf vs pattern */
+    ND_SMD_PHASE_FORMAT_FETCH,   /**< M5: one track's address fields -> cmp_buf */
+    ND_SMD_PHASE_SEARCH,         /**< M6: waiting for a seek-complete pulse    */
+    ND_SMD_PHASE_END_PENDING     /**< done; ends when end_delay has run out    */
 } nd_smd_phase;
+
+/**
+ * One track whose address fields, written by Write Format (M5), are not the
+ * natural ones (word 0 = cylinder, word 1 = head << 8 | sector). nd100x
+ * SmdTrackFormat (disk_smd.h). The fields live in memory only: the image file
+ * holds data fields (nd100x BUGS.md S4).
+ */
+typedef struct
+{
+    uint8_t  unit;                                      /**< drive unit 0-3  */
+    uint8_t  head;                                      /**< surface         */
+    uint16_t cylinder;                                  /**< cylinder        */
+    uint16_t field[ND_SMD_MAX_SECTORS_PER_TRACK][2];   /**< per sector      */
+} nd_smd_track_format;
 
 /**
  * Instance state. Allocate it yourself; this library never allocates.
@@ -225,10 +277,12 @@ typedef struct nd_smd
     bool     active;              /**< bit 2  - controller busy (GO latched)  */
     bool     ready_for_transfer;  /**< bit 3  - ready for transfer            */
     bool     illegal_load;        /**< bit 5  - loaded a register while active*/
-    bool     time_out;            /**< bit 6  - (never set in this port)      */
+    bool     time_out;            /**< bit 6  - M6 search / M5 count timeout  */
     bool     hw_error2;           /**< bit 7  - hardware error 2              */
     bool     address_mismatch;    /**< bit 8  - block address out of bounds   */
+    bool     crc_error;           /**< bit 9  - data error (test / long mode) */
     bool     comparer_error;      /**< bit 10 - M3 compare mismatch           */
+    bool     dma_error;           /**< bit 11 - ND-100 bus error on a DMA     */
     bool     abnormal_completion; /**< bit 12 - an error ended the command    */
     bool     cwr_bit;             /**< bit 15 - register multiplex (latched)  */
 
@@ -244,15 +298,26 @@ typedef struct nd_smd
     int32_t  seek_complete_bits;  /**< seek-condition bits 0-7 (one per unit) */
     bool     seek_error;          /**< seek-condition bit 11 (M7 clears it)   */
 
+    /* Units with a seek (M4/M7) given and not yet used by a transfer (nd100x
+     * seekIssuedMask). M6 waits for a seek-complete pulse of one of these;
+     * with none there is no pulse to find and M6 times out. */
+    uint8_t  seek_issued_mask;
+
+    /* The drives' own seeks: ticks until the heads arrive (0 = not seeking)
+     * and whether it is a return to zero, which raises on-cylinder but no
+     * seek-complete pulse (nd100x smd_seek_end / smd_rtz_end). */
+    uint32_t seek_delay[ND_SMD_MAX_UNITS];
+    bool     seek_rtz[ND_SMD_MAX_UNITS];
+
     nd_smd_op device_operation;   /**< control word bits 11-14                */
+    nd_smd_op op;                 /**< the operation latched at activation    */
 
     /* --- register values ---------------------------------------------- */
     uint16_t core_address;        /**< core address bits 0-15                 */
     uint16_t core_address_hi;     /**< core address bits 16-23                */
     uint16_t word_counter;        /**< word count bits 0-15                   */
     uint16_t word_counter_hi;     /**< word count bits 16-23                  */
-    uint16_t ecc_control;         /**< ECC control (bit 0 reset, bit 1 force) */
-    uint16_t ecc_control_hi;      /**< ECC control HI byte                    */
+    uint16_t ecc_control;         /**< ECC control (bit 0 reset, 1 force, 2 long) */
     uint16_t ecc_pattern;         /**< ECC pattern register                   */
     uint16_t ecc_count;           /**< ECC count register                     */
     int32_t  block_address_i;     /**< head b8-15, sector b0-7                */
@@ -270,8 +335,9 @@ typedef struct nd_smd
     /* bits 0-15 from A), the second bits 0-15 only. The first read gives  */
     /* bits 0-15, the second bits 16-23. Reset by device clear, a status   */
     /* read and the end of a transfer.                                     */
+    /* The ECC control register (+7, CWR=1) is loaded in ONE write and has */
+    /* no flip-flop (see smd_write_ecc_control).                           */
     bool     ma_wc_ff;            /**< memory address / word count flip-flop  */
-    bool     wc_eccw_ff;         /**< ECC-control WRITE flip-flop            */
 
     /* --- live command geometry (latched on GO from the selected unit) - */
     nd_smd_phase phase;           /**< current phase                          */
@@ -279,10 +345,23 @@ typedef struct nd_smd
     uint32_t mem_addr;            /**< running ND word address                */
     uint64_t position;            /**< running BYTE position in the media     */
     uint32_t words_left;          /**< words still to move                    */
+    uint32_t chunk_words;         /**< words in the block now in flight       */
+    uint32_t chunk_sectors;       /**< whole sectors the block covers on disk */
+    bool     long_mode;           /**< this transfer runs in long mode        */
+    uint32_t test_index;          /**< test mode: next pattern word number    */
+    uint32_t end_delay;           /**< ticks before END_PENDING may end       */
+    uint32_t search_ticks;        /**< M6: ticks searched so far              */
     uint32_t geo_heads;           /**< heads per cylinder (from unit size)    */
     uint32_t geo_spt;             /**< sectors per track                      */
     uint32_t geo_max_cyl;         /**< maximum cylinder count                 */
     uint32_t geo_bps;             /**< bytes per sector (always 1024)         */
+
+    /* --- Write Format (M5) -------------------------------------------- */
+    uint32_t fmt_tracks_left;     /**< tracks still to fetch                  */
+    uint32_t fmt_cylinder;        /**< cylinder of the track being fetched    */
+    uint32_t fmt_head;            /**< head of the track being fetched        */
+    nd_smd_track_format formats[ND_SMD_MAX_FORMATTED_TRACKS]; /**< all units */
+    uint32_t format_count;        /**< entries in use in formats[]            */
 
     /* --- buffers ------------------------------------------------------- */
     uint16_t block_buf[ND_DMA_MAX_WORDS]; /**< the ONE block data buffer      */
