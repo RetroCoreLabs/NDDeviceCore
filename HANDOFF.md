@@ -60,6 +60,16 @@ Floppy/SMD=11 · Terminal=10(TX)+12(RX) · HDLC(later)=12(TX)+13(RX). Terminal p
 - **NDFS browser** in the Pico `dos` mode (`E:\Dev\Ronny\norskdata-ndfs`): file-IO port is trivial (lib does zero file IO), but it's load-whole-image-into-RAM → large SMD images need a paged-cache retrofit. Memory `ndfs-dos-mode-backlog`.
 - **ESP32 WiFi/telnet bridge** over SPI: mux N terminal + HDLC channels; ESP32 = TCP/telnet front-end, Pico = the devices. Memory `terminal-connect-plan`.
 
+## Open items (known not done - each one stays here until it is fixed)
+
+### Winchester (`src/nd_winchester.c`, ND-11.015.01; nd100x `device_winchester.c`)
+- **WD-T1 Drive timing is not modelled.** nd100x keeps an operation active for the drive's real time (Micropolis 1320 figures: seek curve 6/28/62 ms, 3600 rpm, one sector time per sector; nd100x BUGS.md W9). Here an operation ends when its data has moved and at least `ND_WD_END_DELAY_TICKS` (10, nd100x's `IODELAY_HDD`) device ticks have passed since the activate. Reason: the HAL `ticks` counter has no defined rate ("cores must only ever compare differences, never assume a rate"), so milliseconds cannot be turned into ticks. nd100x ticks once per instruction; a consumer that ticks once per clock ends operations far sooner than nd100x does. Needs a time base with a known rate in `nd_bus_hal`.
+- **WD-T2 The table of formatted address fields is fixed size.** `ND_WD_MAX_FORMATTED_TRACKS` (16) tracks per unit can hold non-natural fields written by M5; nd100x grows its table without limit. A format that does not fit is not kept: `ND_TRACE_WD_FORMAT_FULL` is emitted and the track reads as natural. The fields also live in memory only, as in nd100x (BUGS.md W2).
+- **WD-T3 Activation while an operation is still running.** nd100x runs every GO in full and queues one completion each. Here a GO while a DMA or storage request is in flight resubmits a request the engine still owns (the engine refuses it and the phase machine stops), and a GO during the end delay replaces the pending end. What the card does is not in the manual.
+- **WD-T4 A control word without activate sets status bit 3 even while active.** Ported as nd100x does it, so status can read active (b2) and finished (b3) together. ND_WINCHESTER.v in nd-120 sets b3 only when idle, arguing from a silicon trace that no real card reports both. Not settled.
+- **WD-T5 Status bit 12** reads 1 on a real 3041 after control word 100000; nd100x and this core always give 0 (nd100x BUGS.md W10). Not understood.
+- **WD-T6 Over/underrun (status bit 11)** can only come from a failed memory cycle, never from the FIFO (nd100x BUGS.md W1): data is not moved at the drive's rate.
+
 ## Memory index (cross-session, `.claude/.../memory/`)
 - `nddevicecore-oracle.md` — the oracle + full build state + device table
 - `terminal-connect-plan.md` — terminal/serial + connect UX + ESP32 + pin budget + /BINT

@@ -320,6 +320,8 @@ static void test_bus_error_does_not_stall_queue(void)
     CHECK(g_last_error[0], "error reported to requester 0");
     CHECK(rGood.done && !rGood.error, "good request still ran after the error");
     CHECK(!g_last_error[1], "good request had no error");
+    CHECK_EQ(rBad.words_moved, 3, "bad request reports 3 words moved before the fault");
+    CHECK_EQ(rGood.words_moved, 8, "good request reports all 8 words moved");
     /* The bad transfer stopped at the faulting word: 100..102 written, 103 not. */
     CHECK_EQ(bus.ram[300], pat(300), "word before fault was written");
     CHECK_EQ(bus.ram[303], 0, "faulting word was NOT written");

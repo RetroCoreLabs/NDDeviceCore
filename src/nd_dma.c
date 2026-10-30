@@ -84,6 +84,7 @@ static void finish_head(nd_dma_engine *e, bool error)
     req->_next   = NULL;
     req->_queued = false;
     req->error   = error;
+    req->words_moved = req->_index;   /* the failing word is not counted */
     req->done    = true;
     e->_inflight = false;
 

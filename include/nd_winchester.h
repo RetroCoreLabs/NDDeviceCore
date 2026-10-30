@@ -10,8 +10,8 @@
 ** keeps exactly ONE request outstanding and submits the next phase from  **
 ** the previous request's completion callback.                            **
 **                                                                        **
-** Ported from nd100x src/devices/winchester/deviceWinchester.c +         **
-** diskWinchester.c, which was itself built from the manual and           **
+** Ported from nd100x src/devices/winchester/device_winchester.c +        **
+** disk_winchester.c, which was itself built from the manual and          **
 ** cross-checked against the C# oracle                                    **
 **   RetroCore/Emulated.HW/ND/CPU/NDBUS/NDBusDiscControllerWinchester.cs. **
 ** Primary source: ND-11.015.01 Winchester Disk Controller, sections      **
@@ -158,24 +158,58 @@ extern "C" {
 /**
  * Device operation codes (control word bits 11-13), sec 3.4.
  *
- * IMPLEMENTED with real data movement + interrupt: M0 (read), M1 (write).
+ * IMPLEMENTED with real data movement + interrupt: M0 (read), M1 (write),
+ *   M2 read-parity (sectors read, no memory cycles, counters step - nd100x
+ *   BUGS.md W8), M3 compare (sectors read, memory read back and compared).
  * IMPLEMENTED as state changes only (+ completion + interrupt, no data):
  *   M4 seek (RELATIVE step seek), M7 return-to-zero.
- * STUBBED (complete with status + interrupt, no data): M2 read-parity,
- *   M3 compare, M5 write-format.
+ * M5 write-format reads its address fields from memory and keeps the ones
+ *   that are not the natural ones (nd100x BUGS.md W2: in memory only).
  * M6 load-control-bits is 3038-only and is NEVER activated (sec 3.4).
+ * Test mode (control bit 3) runs M0-M3 against the card's own pattern
+ *   generator, with no drive (sec 5.4).
  */
 typedef enum
 {
     ND_WD_OP_READ           = 0, /**< M0 read transfer          (implemented) */
     ND_WD_OP_WRITE          = 1, /**< M1 write transfer         (implemented) */
-    ND_WD_OP_READ_PARITY    = 2, /**< M2 read parity            (stub)       */
-    ND_WD_OP_COMPARE        = 3, /**< M3 compare                (stub)       */
+    ND_WD_OP_READ_PARITY    = 2, /**< M2 read parity            (implemented) */
+    ND_WD_OP_COMPARE        = 3, /**< M3 compare                (implemented) */
     ND_WD_OP_SEEK           = 4, /**< M4 seek, step count in +7 (state only) */
-    ND_WD_OP_WRITE_FORMAT   = 5, /**< M5 write format           (stub)       */
+    ND_WD_OP_WRITE_FORMAT   = 5, /**< M5 write format, address fields only   */
     ND_WD_OP_LOAD_CTRL_BITS = 6, /**< M6 3038 only, NOT activated            */
     ND_WD_OP_RETURN_TO_ZERO = 7  /**< M7 return to zero         (state only) */
 } nd_wd_op;
+
+/**
+ * The sector field of the block address is 5 bits (sec 3.3), so no track has
+ * more than 32 sectors. Sizes one track's table of address fields.
+ */
+#define ND_WD_MAX_SECTORS_PER_TRACK 32u
+
+/**
+ * How many tracks per unit can hold address fields other than the natural
+ * ones (as written by M5, sec 3.4.6). The image file holds data fields only,
+ * so such fields live in this table (nd100x BUGS.md W2; nd100x grows its table
+ * with realloc, this library never allocates). A format of natural fields
+ * frees its entry. A format that would need an entry when the table is full
+ * is NOT kept: the core emits ND_TRACE_WD_FORMAT_FULL and the track keeps
+ * reading as natural. Listed as an open item in HANDOFF.md.
+ */
+#define ND_WD_MAX_FORMATTED_TRACKS 16u
+
+/**
+ * Device ticks an operation stays active at the least, counted from its
+ * activation. This is nd100x's IODELAY_HDD (devices_types.h, 10), the flat
+ * delay its every operation ends on at the earliest; nd100x ticks its devices
+ * once per executed instruction. It keeps an operation active long enough for
+ * the status read a driver makes straight after the activate (SINTRAN
+ * WINCHESTER:NPL, WDACT: "CONTROLLER NOT ACTIVE AFTER ACTIVATE"). It is NOT
+ * the drive's real time: the seek curve, the rotation and the sector time of
+ * nd100x (BUGS.md W9) are not modelled here, because the HAL tick counter has
+ * no defined rate. Open item in HANDOFF.md.
+ */
+#define ND_WD_END_DELAY_TICKS 10u
 
 /**
  * Which card. Status bit 13 distinguishes them on a status read: the 3041
@@ -200,18 +234,41 @@ typedef enum
 /**
  * The device's phase machine. Exactly one nd_dma_request OR nd_storage_request
  * is outstanding at a time; each phase submits the next from the previous one's
- * completion callback. Non-data operations (seek / stubs) complete
- * synchronously inside ExecuteGO and never leave IDLE. tick() itself does no
- * work beyond returning the interrupt bits. Identical shape to nd_smd_phase.
+ * completion callback.
+ *
+ * EVERY activated operation ends LATER, never inside the IOX that activated
+ * it: its last step moves it to END_PENDING, and tick() ends it once
+ * ND_WD_END_DELAY_TICKS have passed since the activation (nd100x
+ * device_winchester.c wd_end_later / wd_transfer_end).
  */
 typedef enum
 {
     ND_WD_PHASE_IDLE = 0,       /**< no command running                     */
-    ND_WD_PHASE_STORAGE_READ,   /**< reading one block: disk -> block_buf   */
-    ND_WD_PHASE_DMA_TO_MEM,     /**< reading one block: block_buf -> ND mem */
-    ND_WD_PHASE_DMA_FROM_MEM,   /**< writing one block: ND mem -> block_buf */
-    ND_WD_PHASE_STORAGE_WRITE   /**< writing one block: block_buf -> disk   */
+    ND_WD_PHASE_STORAGE_READ,   /**< reading sectors: disk -> block_buf     */
+    ND_WD_PHASE_DMA_TO_MEM,     /**< M0: block_buf -> ND memory             */
+    ND_WD_PHASE_DMA_FROM_MEM,   /**< M1: ND memory -> block_buf             */
+    ND_WD_PHASE_STORAGE_WRITE,  /**< writing sectors: block_buf -> disk     */
+    ND_WD_PHASE_DMA_COMPARE,    /**< M3: ND memory -> cmp_buf, compared     */
+    ND_WD_PHASE_FORMAT_FETCH,   /**< M5: address fields ND memory -> buffer */
+    ND_WD_PHASE_TEST_TO_MEM,    /**< test mode M0: pattern -> ND memory     */
+    ND_WD_PHASE_TEST_FROM_MEM,  /**< test mode M1/M3: ND memory -> cmp_buf  */
+    ND_WD_PHASE_END_PENDING     /**< done; tick() ends it after the delay   */
 } nd_wd_phase;
+
+/**
+ * One track whose address fields, as last written by M5, are not the natural
+ * ones. Sec 3.4.6: each sector's field is two words,
+ *     first word:  bits 15-5 zero, bit 4 bad track flag, bits 3-0 head
+ *     second word: bits 15-5 cylinder, bits 4-0 sector
+ * and sec 4.4 phase 2 compares it "bit for bit" on every read and write.
+ * Mirrors nd100x WDTrackFormat (disk_winchester.h).
+ */
+typedef struct
+{
+    uint16_t cylinder;
+    uint8_t  head;
+    uint16_t field[ND_WD_MAX_SECTORS_PER_TRACK][2];
+} nd_wd_track_format;
 
 /**
  * Instance state. Allocate it yourself; this library never allocates.
@@ -252,12 +309,22 @@ typedef struct nd_winchester
     uint8_t  selected_unit;       /**< control word b9 (0 or 1)              */
     uint8_t  head;                /**< control word b5-8                     */
     nd_wd_seek_dir seek_dir;      /**< control word b14                      */
-    bool     on_cylinder[ND_WD_MAX_UNITS];  /**< status b14, per unit        */
+    /* Status b14, per unit. Master clear puts every arm on cylinder 0 and on
+     * cylinder (sec 3.4.8, sec 5.5); M4 and M7 drop it while the arm travels
+     * and every completion puts it back (sec 3.4.5). */
+    bool     on_cylinder[ND_WD_MAX_UNITS];
 
     /* M4 is a RELATIVE step seek (step count in the word-count register,
      * direction in control bit 14), so the controller must remember where
-     * each arm is. */
+     * each arm is. A transfer only finds its sectors on the cylinder the arm
+     * is on (sec 2.2, sec 4.4 phase 2, sec 5.5). */
     int32_t  cylinder_pos[ND_WD_MAX_UNITS];
+
+    /* Tracks formatted with address fields other than the natural ones, per
+     * unit (see nd_wd_track_format and ND_WD_MAX_FORMATTED_TRACKS). The pack
+     * keeps its address fields, so master clear does NOT clear these. */
+    nd_wd_track_format formats[ND_WD_MAX_UNITS][ND_WD_MAX_FORMATTED_TRACKS];
+    uint8_t  format_count[ND_WD_MAX_UNITS];
 
     nd_wd_op device_operation;    /**< control word b11-13                   */
 
@@ -266,7 +333,7 @@ typedef struct nd_winchester
     uint8_t  memory_address_hi;   /**< HI 8 bits -> a 24-bit address         */
     uint16_t word_counter;        /**< also the STEP COUNT for M4            */
     uint16_t block_address;       /**< cylinder b15-5, sector b4-0           */
-    uint16_t sector_counter;      /**< read +2                               */
+    uint16_t sector_counter;      /**< not programmer visible (+2 reads 0)   */
     uint16_t cylinder;            /**< decoded from block_address b15-5      */
     uint16_t sector;              /**< decoded from block_address b4-0       */
 
@@ -279,6 +346,12 @@ typedef struct nd_winchester
     /* --- live command geometry (latched on GO from the selected unit) --- */
     nd_wd_phase phase;            /**< current phase                         */
     uint8_t  unit;                /**< selected drive for this command       */
+    nd_wd_op op;                  /**< operation latched at activation: a    */
+                                  /*   later control word must not change it */
+    uint8_t  op_head;             /**< head latched at activation (M5)       */
+    uint16_t end_delay;           /**< ticks left of ND_WD_END_DELAY_TICKS   */
+    uint32_t sectors_total;       /**< sectors this transfer touches         */
+    uint32_t test_index;          /**< test mode: words done (pattern phase) */
     uint32_t mem_addr;            /**< running ND word address               */
     uint64_t position;            /**< running BYTE position in the media    */
     uint32_t words_left;          /**< words still to move                   */
@@ -289,6 +362,7 @@ typedef struct nd_winchester
 
     /* --- buffers -------------------------------------------------------- */
     uint16_t block_buf[ND_DMA_MAX_WORDS]; /**< the ONE block data buffer     */
+    uint16_t cmp_buf[ND_DMA_MAX_WORDS];   /**< M3 / test mode: memory side   */
 
     /* --- request structs borrowed by the shared engines ----------------- */
     nd_dma_request     dreq;      /**< at most one DMA request in flight     */

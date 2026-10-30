@@ -91,6 +91,12 @@ struct nd_dma_request
     /* ---- result, valid once done == true ---- */
     bool done;                      /**< set true when the transfer finishes    */
     bool error;                     /**< true on a bus error/timeout            */
+    /** Words that completed before the request ended. word_count on success;
+     *  on a bus error, the index of the word that failed (that word did not
+     *  move). A device whose address counter steps with every word moved -
+     *  the Winchester compare, for one - reads this to leave its counters at
+     *  the failing word, as the card does. */
+    uint32_t words_moved;
 
     /* ---- engine-private; do not read or write ---- */
     nd_dma_request *_next;          /**< FIFO link                              */

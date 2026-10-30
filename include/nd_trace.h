@@ -40,6 +40,7 @@ extern "C" {
  *    0x0200-0x02FF  floppy-DMA 3112
  *    0x0300-0x03FF  SMD          (not instrumented yet)
  *    0x0400-0x04FF  character devices (terminal, line printer)
+ *    0x0500-0x05FF  Winchester 3041/3038
  *
  * NEVER renumber an existing id: consumers and captured logs refer to them.
  * Append instead.
@@ -78,7 +79,14 @@ typedef enum
 
     /* --- character devices ---------------------------------------------- */
     ND_TRACE_CHAR_PUT      = 0x0401, /**< a=channel, b=byte                  */
-    ND_TRACE_CHAR_GET      = 0x0402  /**< a=channel, b=byte (-1 = none)      */
+    ND_TRACE_CHAR_GET      = 0x0402, /**< a=channel, b=byte (-1 = none)      */
+
+    /* --- Winchester 3041/3038 ------------------------------------------- */
+    /** A Write Format (M5) laid down address fields other than the natural
+     *  ones, and the unit's table of such tracks was already full, so the
+     *  fields were NOT kept: a later read of that track finds the natural
+     *  fields. a=unit, b=cylinder, c=head. See ND_WD_MAX_FORMATTED_TRACKS. */
+    ND_TRACE_WD_FORMAT_FULL = 0x0501
 } nd_trace_event;
 
 /** Reasons carried by ND_TRACE_FLP_BOOT_FAIL. */

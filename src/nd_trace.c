@@ -44,6 +44,7 @@ const char *nd_trace_event_name(uint16_t evt)
     /* character devices */
     case ND_TRACE_CHAR_PUT:          return "CHAR-PUT";
     case ND_TRACE_CHAR_GET:          return "CHAR-GET";
+    case ND_TRACE_WD_FORMAT_FULL:    return "WD-FORMAT-FULL";
     }
     return "?";
 }
