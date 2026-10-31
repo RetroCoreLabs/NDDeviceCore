@@ -304,7 +304,7 @@ enum { R_READ_MA = 0, R_LOAD_MA = 1, R_READ_SECT = 2, R_LOAD_BLOCK = 3,
 #define ST_CRC_ERR    (1u << 9)
 #define ST_CMP_ERR    (1u << 10)
 #define ST_DMA_ERR    (1u << 11)
-#define ST_NOT_USED12 (1u << 12)
+#define ST_TRACK0     (1u << 12)
 #define ST_CONTR_ID   (1u << 13)
 #define ST_ON_CYL     (1u << 14)
 #define ST_BIT15      (1u << 15)
@@ -550,13 +550,16 @@ int main(void)
     st = status(&r);
     CHECK((st & ST_BIT15) == 0,
           "status bit 15 is always 0 - distinguishes from the 10Mb controller");
-    CHECK((st & ST_NOT_USED12) == 0, "status bit 12 is always 0");
+    CHECK((st & ST_TRACK0) != 0,
+          "3041: status bit 12 is TR00, set with unit 0 on cylinder 0");
     CHECK((st & ST_CONTR_ID) != 0, "3041: status bit 13 always 1");
 
     nd_winchester_set_controller(&r.wd, ND_WD_CONTR_3038);
     st = status(&r);
     CHECK((st & ST_CONTR_ID) == 0,
           "3038: status bit 13 follows the r/w gate, idle = 0");
+    CHECK((st & ST_TRACK0) == 0,
+          "3038: status bit 12 stays 0 (its latch source is not traced)");
     nd_winchester_set_controller(&r.wd, ND_WD_CONTR_3041);
 
     /* The status register must stay readable with nothing selected, or a probe
@@ -1053,17 +1056,33 @@ int main(void)
     /* --- 26. power-on: arms at cylinder 0 and ON CYLINDER (sec 3.4.8, 5.5) */
     {
         rig_init(&r, 0);
-        CHECK_EQ(status(&r), 060000,
-                 "status after master clear is 060000: bit 13 (3041) + on cylinder");
+        CHECK_EQ(status(&r), 070000,
+                 "status after master clear is 070000: bit 13 (3041) + on cylinder"
+                 " + TR00 (unit 0 on cylinder 0)");
         CHECK(r.wd.cylinder_pos[0] == 0 && r.wd.cylinder_pos[1] == 0,
               "master clear: both arms on cylinder 0");
 
-        /* The real 3041 trace (nd100x test_winchester_units.c, DISC-TEMA start
-         * up for DISC-74MB-1): after power-on, control 000011 -> status 060011.
-         * Its next two lines need status bit 12, which is not understood
-         * (nd100x BUGS.md W10) and is not checked here. */
+        /* The real 3041 trace (RetroCore NDBusDiscControllerWinchester.cs,
+         * "tested on a real 3041 controller with an Micropolis 1325"; nd100x
+         * test_winchester_units.c, DISC-TEMA start up for DISC-74MB-1). Bit
+         * 12 is TR00, the selected drive's Track 000 line (sec 7.9/7.11). */
         wreg(&r, R_CONTROL, 000011);
-        CHECK_EQ(status(&r), 060011, "real 3041: control 000011 gives status 060011");
+        CHECK_EQ(status(&r), 060011,
+                 "real 3041: control 000011 gives 060011 (test mode selects no drive: no TR00)");
+        wreg(&r, R_CONTROL, 0100000);
+        CHECK_EQ(status(&r), 070010,
+                 "real 3041: control 100000 gives 070010 (unit 0 on cylinder 0: TR00)");
+        wreg(&r, R_CONTROL, 000000);
+        CHECK_EQ(status(&r), 070010, "real 3041: control 000000 gives 070010");
+        r.store.attached[1] = false;
+        wreg(&r, R_CONTROL, 0177600);
+        CHECK_EQ(status(&r), 020010,
+                 "real 3041: control 177600 gives 020010 (unit 1, no drive: no TR00, not on cylinder)");
+
+        /* TR00 follows the heads: off cylinder 0, or travelling, it is 0. */
+        rig_init(&r, 0);
+        step(&r, 0, 5, true);
+        CHECK((status(&r) & ST_TRACK0) == 0, "TR00 is 0 with the heads on cylinder 5");
 
         /* A unit with no pack is never on cylinder. */
         rig_init(&r, 0);

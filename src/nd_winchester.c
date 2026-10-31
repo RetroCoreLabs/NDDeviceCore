@@ -85,8 +85,8 @@ enum
     ST_CRC_ERROR        = 9,
     ST_COMPARE_ERROR    = 10,
     ST_DMA_CHAN_ERROR   = 11,
-    /* bit 12 always 0 - but a real 3041 reads 1 there after control word
-     * 100000; what drives it is not known (nd100x BUGS.md W10)              */
+    ST_TRACK0           = 12, /* 3041: drive's Track 000 line (TR00); see
+                               * wd_status_word. "Not used" in sec 3.5.      */
     ST_CONTROLLER_ID    = 13, /* 3041: always 1;  3038: r/w gate active      */
     ST_ON_CYLINDER      = 14
     /* bit 15 always 0 - distinguishes this from the 10Mb controller         */
@@ -273,10 +273,35 @@ static uint16_t wd_status_word(const nd_winchester *w)
 
         if (attached && w->on_cylinder[w->selected_unit])
             v |= (uint16_t)(1u << ST_ON_CYLINDER);
+
+        /* Bit 12 on the 3041 is the selected drive's Track 000 line, TR00.
+         * Sec 3.5 calls the bit "not used", but the logic diagrams wire it:
+         * sec 7.11 (PDF page 39), 74LS244 11F pin 13 is TR00 (active high)
+         * and drives DB12 (pin 7); the bit-12 latch in 11E is not connected.
+         * Sec 7.9 (PDF page 37): TR00 comes from drive cable pin Ra5 through
+         * receiver 25A, and a drive answers only while it is selected - US0 =
+         * NOT CR9 AND TEST, US1 = CR9 AND TEST, so control bit 3 (test mode)
+         * selects no drive and the line reads 0.
+         *
+         * A real 3041 with a Micropolis 1325 on unit 0 (trace in RetroCore
+         * NDBusDiscControllerWinchester.cs): control 000011 -> 060011 (test
+         * mode, no drive), 100000 -> 070010, 000000 -> 070010, 177600
+         * (unit 1, no drive there) -> 020010. TR00 gives all four.
+         *
+         * The drive raises TR00 once its heads are settled on cylinder 0, so
+         * it follows cylinder_pos (set to the target when a seek starts) and
+         * on_cylinder (false while the heads travel). An unattached unit is a
+         * drive that is not there: no TR00.
+         *
+         * The 3038 (8 inch) card takes bit 12 from a latch (sec 7.4, PDF page
+         * 32) whose source is not traced (nd100x BUGS.md W10); it stays 0. */
+        if (w->controller == ND_WD_CONTR_3041 && !w->test_mode && attached &&
+            w->cylinder_pos[w->selected_unit] == 0 && w->on_cylinder[w->selected_unit])
+            v |= (uint16_t)(1u << ST_TRACK0);
     }
 
-    /* Bit 12 and bit 15 are always 0 - bit 15 is what tells this card apart
-     * from the 10Mb controller. Nothing to add. */
+    /* Bit 15 is always 0 - it is what tells this card apart from the 10Mb
+     * controller. Nothing to add. */
     return v;
 }
 
