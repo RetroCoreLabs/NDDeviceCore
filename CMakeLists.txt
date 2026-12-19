@@ -25,6 +25,7 @@ add_library(nddevicecore STATIC
     src/nd_winchester.c
     src/nd_terminal.c
     src/nd_lineprinter.c
+    src/nd_memcard.c
 )
 
 target_include_directories(nddevicecore PUBLIC
@@ -97,6 +98,10 @@ if(NDDEVICECORE_BUILD_TESTS)
     target_link_libraries(test_lineprinter PRIVATE nddevicecore)
     add_test(NAME lineprinter COMMAND test_lineprinter)
 
+    add_executable(test_memcard test/test_memcard.c)
+    target_link_libraries(test_memcard PRIVATE nddevicecore)
+    add_test(NAME memcard COMMAND test_memcard)
+
     # Scripted CPU: every core on one bus, driven with the IOX / IDENT
     # sequences the microcode loaders and real programs send.
     add_executable(test_bus_script test/test_bus_script.c)
@@ -104,7 +109,7 @@ if(NDDEVICECORE_BUILD_TESTS)
     add_test(NAME bus_script COMMAND test_bus_script)
 
     # A test that can pass silently can fail silently (nd-120 convention).
-    set_tests_properties(tape400 demo_dma dma storage char floppy smd winchester terminal lineprinter bus_script PROPERTIES
+    set_tests_properties(tape400 demo_dma dma storage char floppy smd winchester terminal lineprinter memcard bus_script PROPERTIES
         PASS_REGULAR_EXPRESSION "TB_RESULT: PASS"
         FAIL_REGULAR_EXPRESSION "TB_RESULT: FAIL"
     )
