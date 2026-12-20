@@ -26,6 +26,9 @@ add_library(nddevicecore STATIC
     src/nd_terminal.c
     src/nd_lineprinter.c
     src/nd_memcard.c
+    src/nd_hdlc.c
+    src/nd_hdlc_com5025.c
+    src/nd_hdlc_dma.c
 )
 
 target_include_directories(nddevicecore PUBLIC
@@ -108,8 +111,14 @@ if(NDDEVICECORE_BUILD_TESTS)
     target_link_libraries(test_bus_script PRIVATE nddevicecore)
     add_test(NAME bus_script COMMAND test_bus_script)
 
+    # HDLC DMA card (port of nd100x src/devices/hdlc): registers, IDENT, the
+    # receive and transmit buffer lists, through the asynchronous DMA engine.
+    add_executable(test_hdlc test/test_hdlc.c)
+    target_link_libraries(test_hdlc PRIVATE nddevicecore)
+    add_test(NAME hdlc COMMAND test_hdlc)
+
     # A test that can pass silently can fail silently (nd-120 convention).
-    set_tests_properties(tape400 demo_dma dma storage char floppy smd winchester terminal lineprinter memcard bus_script PROPERTIES
+    set_tests_properties(tape400 demo_dma dma storage char floppy smd winchester terminal lineprinter memcard bus_script hdlc PROPERTIES
         PASS_REGULAR_EXPRESSION "TB_RESULT: PASS"
         FAIL_REGULAR_EXPRESSION "TB_RESULT: FAIL"
     )
