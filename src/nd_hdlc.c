@@ -140,15 +140,8 @@ static void hdlc_reset_card(nd_hdlc *h)
     h->rtts = 0;
     h->ttc = 0;
 
-    /* Reset HDLC chip registers */
-    h->rx_data_register = 0;
-    h->rx_status_register = 0;
-    h->tx_data_register = 0;
-    h->tx_status_register = 0;
-    h->parameter_control_register = 0;
-    h->sync_address_register = 0;
-    h->character_length = 0;
-    h->tx_control_register = 0;
+    /* The chip registers SINTRAN sees (mode, sync, transmit control) live in
+     * h->sig and are reset by hdlc_sig_power_clear below. */
 
     /* Reset DMA state */
     h->dma_address = 0;
@@ -332,22 +325,19 @@ static void hdlc_write(nd_device *d, uint32_t address, uint16_t value)
     switch (nd_device_register(d, address))
     {
     case ND_HDLC_REG_PARAMETER_CONTROL: /* IOX +1 */
-        h->parameter_control_register = (uint8_t)value;
         h->sig.mode = (uint8_t)value; /* stored for DUMP DATA MODULE */
         break;
 
     case ND_HDLC_REG_SYNC_ADDRESS: /* IOX +3 */
-        h->sync_address_register = (uint8_t)value;
         h->sig.sync = (uint8_t)value; /* stored for DUMP DATA MODULE */
         break;
 
     case ND_HDLC_REG_TX_DATA: /* IOX +5 */
-        h->tx_data_register = (uint8_t)value;
+        (void)value; /* nothing takes a programmed-I/O byte: TBMT just drops */
         hdlc_sig_write_tx_data(h);
         break;
 
     case ND_HDLC_REG_TX_CONTROL: /* IOX +7 */
-        h->tx_control_register = (uint8_t)value;
         hdlc_sig_write_tx_control(h, (uint8_t)value);
         break;
 

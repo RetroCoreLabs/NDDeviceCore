@@ -340,14 +340,6 @@ typedef struct nd_hdlc
     uint8_t  rx_bank_bits;         /**< bank last latched by a RECEIVER command */
     uint8_t  tx_bank_bits;         /**< bank last latched by a TRANSMITTER command */
     uint8_t  dma_command;          /**< IOX+16 bits 8-10                       */
-    uint8_t  rx_data_register;
-    uint8_t  rx_status_register;
-    uint8_t  tx_data_register;
-    uint8_t  tx_status_register;
-    uint8_t  parameter_control_register;
-    uint8_t  sync_address_register;
-    uint8_t  character_length;
-    uint8_t  tx_control_register;
     bool     maintenance_mode;
     uint16_t rx_modem_flags;       /**< SD / DSR / RI from the modem            */
     uint16_t tx_modem_flags;       /**< ready for sending (CTS) from the modem  */
