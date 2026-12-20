@@ -3,8 +3,8 @@
 **                                                                        **
 ** Port of nd100x src/devices/hdlc/device_hdlc.c and the line-signal part **
 ** of modem.c. See include/nd_hdlc.h for what differs from nd100x and     **
-** why. The DMA module is in nd_hdlc_dma.c, the COM5025 chip in           **
-** nd_hdlc_com5025.c.                                                     **
+** why. The DMA module is in nd_hdlc_dma.c, the few COM5025 chip signals **
+** the DMA path uses in nd_hdlc_signals.c.                                **
 **                                                                        **
 ** Ronny Hansen                                                           **
 ***************************************************************************/
@@ -160,9 +160,8 @@ static void hdlc_reset_card(nd_hdlc *h)
     /* Reset internal state */
     h->maintenance_mode = false;
 
-    /* Initialize COM5025 chip (init clears it, reset pulses MR) */
-    hdlc_chip_init(h);
-    hdlc_chip_reset(h);
+    /* The chip signals: all 0 without a report, then TBMT rises */
+    hdlc_sig_power_clear(h);
 
     /* Modem signal flags and masks */
     h->rx_modem_flags = 0;
@@ -170,10 +169,6 @@ static void hdlc_reset_card(nd_hdlc *h)
     h->rx_modem_mask = ND_HDLC_RRTS_SIGNAL_DETECTOR | ND_HDLC_RRTS_DATA_SET_READY |
                        ND_HDLC_RRTS_RING_INDICATOR;
     h->tx_modem_mask = ND_HDLC_RTTS_READY_FOR_SENDING;
-
-    /* Clock timing */
-    h->cpu_ticks = 0;
-    h->cpu_ticks_per_tx = 625; /* Default timing divider */
 
     h->baud_rate = 6; /* HDLC_BAUD_9600 */
 }
@@ -192,22 +187,9 @@ static uint16_t hdlc_tick(nd_device *d)
     nd_hdlc *h = (nd_hdlc *)d;
 
     /* nd100x: modem_tick (frames now arrive through nd_hdlc_receive_frame),
-     * then the DMA engine: receiver before transmitter. */
+     * then the DMA engine: receiver before transmitter. The chip has no
+     * clock to run: its serial side is not modelled. */
     hdlc_dma_tick(h);
-
-    /* Clock COM5025 only before DMA is initialized (needed for maintenance test).
-     * After INITIALIZE, burst/DMA mode handles all framing - COM5025 is unused. */
-    if (!h->dma_enabled)
-    {
-        h->cpu_ticks++;
-        if (h->cpu_ticks >= h->cpu_ticks_per_tx)
-        {
-            h->cpu_ticks = 0;
-            hdlc_chip_clock_transmitter(h);
-            hdlc_chip_clock_receiver(h);
-            hdlc_chip_reg_clock(h);
-        }
-    }
 
     return h->base.interrupt_bits;
 }
@@ -224,21 +206,22 @@ static uint16_t hdlc_read(nd_device *d, uint32_t address)
     switch (nd_device_register(d, address))
     {
     case ND_HDLC_REG_RX_DATA: /* IOX +0: Read Receiver Data Register */
-        value = hdlc_chip_read_byte(h, COM_REG_RECEIVER_DATA_BUFFER);
+        /* Only programmed-I/O reception ever filled it; that is not modelled. */
+        value = 0;
         break;
 
     case ND_HDLC_REG_RX_STATUS: /* IOX +2: Read Receiver Status Register */
-        value = hdlc_chip_read_byte(h, COM_REG_RECEIVER_STATUS);
+        value = hdlc_sig_read_rx_status(h);
         break;
 
     case ND_HDLC_REG_CHAR_LENGTH: /* IOX +4: Character Length (read operation) */
-        /* nd100x writes 0 to the chip's data length select and returns 0. */
-        hdlc_chip_write_byte(h, COM_REG_DATA_LENGTH_SELECT, 0);
+        /* nd100x clears the character length and returns 0. */
+        h->sig.length = 0;
         value = 0;
         break;
 
     case ND_HDLC_REG_TX_STATUS: /* IOX +6: Read Transmitter Status Register */
-        value = hdlc_chip_read_byte(h, COM_REG_TX_STATUS_CONTROL);
+        value = h->sig.tx_control;
         break;
 
     case ND_HDLC_REG_RX_TRANSFER_STATUS: /* IOX +10 */
@@ -350,22 +333,22 @@ static void hdlc_write(nd_device *d, uint32_t address, uint16_t value)
     {
     case ND_HDLC_REG_PARAMETER_CONTROL: /* IOX +1 */
         h->parameter_control_register = (uint8_t)value;
-        hdlc_chip_write_byte(h, COM_REG_MODE_CONTROL, (uint8_t)value);
+        h->sig.mode = (uint8_t)value; /* stored for DUMP DATA MODULE */
         break;
 
     case ND_HDLC_REG_SYNC_ADDRESS: /* IOX +3 */
         h->sync_address_register = (uint8_t)value;
-        hdlc_chip_write_byte(h, COM_REG_SYNC_ADDRESS, (uint8_t)value);
+        h->sig.sync = (uint8_t)value; /* stored for DUMP DATA MODULE */
         break;
 
     case ND_HDLC_REG_TX_DATA: /* IOX +5 */
         h->tx_data_register = (uint8_t)value;
-        hdlc_chip_write_byte(h, COM_REG_TRANSMITTER_DATA, (uint8_t)value);
+        hdlc_sig_write_tx_data(h);
         break;
 
     case ND_HDLC_REG_TX_CONTROL: /* IOX +7 */
         h->tx_control_register = (uint8_t)value;
-        hdlc_chip_write_byte(h, COM_REG_TX_STATUS_CONTROL, (uint8_t)value);
+        hdlc_sig_write_tx_control(h, (uint8_t)value);
         break;
 
     case ND_HDLC_REG_RX_TRANSFER_CTRL: /* IOX +11 */
@@ -381,15 +364,13 @@ static void hdlc_write(nd_device *d, uint32_t address, uint16_t value)
             h->maintenance_mode = true;
         }
 
-        /* Configure COM5025 receiver enable pin */
-        hdlc_chip_set_input_pin(h, COM_PIN_IN_RXENA, (h->rtc & ND_HDLC_RTC_ENABLE_RECEIVER) != 0);
+        /* Receiver enable to the chip */
+        hdlc_sig_set_rxe(h, (h->rtc & ND_HDLC_RTC_ENABLE_RECEIVER) != 0);
 
-        /* Set maintenance select pin */
+        /* Maintenance forces request to send (the chip's maintenance-select
+         * loopback is programmed I/O and not modelled) */
         if (h->maintenance_mode)
-        {
-            hdlc_chip_set_input_pin(h, COM_PIN_IN_MSEL, true);
             update_rqts(h);
-        }
 
         /* DTR signal to the modem */
         modem_set_dtr(h, (h->rtc & ND_HDLC_RTC_DTR) != 0);
@@ -403,9 +384,8 @@ static void hdlc_write(nd_device *d, uint32_t address, uint16_t value)
         h->iox13_write_count++;
         h->ttc = value;
 
-        /* Configure COM5025 transmitter enable pin */
-        hdlc_chip_set_input_pin(h, COM_PIN_IN_TXENA,
-                                (h->ttc & ND_HDLC_TTC_TRANSMITTER_ENABLED) != 0);
+        /* Transmitter enable to the chip; transmitter active follows */
+        hdlc_sig_set_txe(h, (h->ttc & ND_HDLC_TTC_TRANSMITTER_ENABLED) != 0);
 
         /* Update RQTS signal logic */
         update_rqts(h);
@@ -592,51 +572,43 @@ static void set_bit(uint16_t *reg, uint16_t bit, bool value)
         *reg &= (uint16_t)~bit;
 }
 
-void hdlc_on_pin_changed(nd_hdlc *h, int pin, bool value)
+void hdlc_on_signal_changed(nd_hdlc *h, int signal, bool value)
 {
-    /* Matches C# Com5025_OnPinValueChanged exactly:
-     * - SFR, RXACT: update status only, NO CheckTriggerInterrupt
-     * - RDA, RSA: update status + CheckTriggerInterrupt (rising edge only)
-     * - TXACT: update status + UpdateRQTS, NO CheckTriggerInterrupt
-     * - TBMT, TSA: update status + CheckTriggerInterrupt */
-    switch (pin)
+    /* As the old chip model's pin handler (C# Com5025_OnPinValueChanged):
+     * - RXA: status only, no interrupt check
+     * - RSA: status + interrupt check (rising edge only)
+     * - TXA: status + request-to-send update, no interrupt check
+     * - TBMT, TXU: status + interrupt check
+     * The chip's sync/flag-received and data-available pins are gone: DMA
+     * traffic never raised them. */
+    switch (signal)
     {
-    case COM_PIN_OUT_SFR:
-        set_bit(&h->rrts, ND_HDLC_RRTS_SYNC_FLAG, value);
-        break;
-
-    case COM_PIN_OUT_RXACT:
+    case HDLC_SIG_RXA:
         set_bit(&h->rrts, ND_HDLC_RRTS_RECEIVER_ACTIVE, value);
         break;
 
-    case COM_PIN_OUT_RDA:
-        set_bit(&h->rrts, ND_HDLC_RRTS_DATA_AVAILABLE, value);
-        if (value)
-            check_trigger_interrupt(h);
-        break;
-
-    case COM_PIN_OUT_TXACT:
+    case HDLC_SIG_TXA:
         set_bit(&h->rtts, ND_HDLC_RTTS_ACTIVE, value);
         update_rqts(h);
         break;
 
-    case COM_PIN_OUT_TBMT:
+    case HDLC_SIG_TBMT:
         set_bit(&h->rtts, ND_HDLC_RTTS_BUFFER_EMPTY, value);
         check_trigger_interrupt(h);
         break;
 
-    case COM_PIN_OUT_TSA:
+    case HDLC_SIG_TXU:
         set_bit(&h->rtts, ND_HDLC_RTTS_UNDERRUN, value);
         check_trigger_interrupt(h);
         break;
 
-    case COM_PIN_OUT_RSA:
+    case HDLC_SIG_RSA:
         set_bit(&h->rrts, ND_HDLC_RRTS_STATUS_AVAILABLE, value);
         if (value)
             check_trigger_interrupt(h);
         break;
 
-    default: /* TSO */
+    default:
         break;
     }
 }

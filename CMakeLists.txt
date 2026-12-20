@@ -27,7 +27,7 @@ add_library(nddevicecore STATIC
     src/nd_lineprinter.c
     src/nd_memcard.c
     src/nd_hdlc.c
-    src/nd_hdlc_com5025.c
+    src/nd_hdlc_signals.c
     src/nd_hdlc_dma.c
 )
 

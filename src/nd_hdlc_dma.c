@@ -497,7 +497,7 @@ static int co_set_rxdma_flag(nd_hdlc *h)
     /* LIST_EMPTY: stop the DMA receiver completely.
      * No more processing until SINTRAN issues RECEIVER_CONTINUE. */
     if (c->rxflag & ND_HDLC_RRTS_LIST_EMPTY)
-        h->rrts &= (uint16_t)~ND_HDLC_RRTS_RECEIVER_ACTIVE; /* stop_receiver */
+        hdlc_sig_set_rxa(h, false); /* stop_receiver: receiver active 0 */
 
     /* 2. Add SD/DSR flags (burst mode always active) */
     c->rxflag |= ND_HDLC_RRTS_SIGNAL_DETECTOR | ND_HDLC_RRTS_DATA_SET_READY;
@@ -608,15 +608,15 @@ static int co_set_receiver_state(nd_hdlc *h)
     /* Enable receiver DMA - this allows the receiver to process incoming data */
     h->rtc |= ND_HDLC_RTC_ENABLE_RECEIVER_DMA;
 
-    /* Enable the HDLC receiver hardware (RXENA pin) */
+    /* Enable the HDLC receiver (the chip's receiver enable input) */
     h->rtc |= ND_HDLC_RTC_ENABLE_RECEIVER;
-    hdlc_chip_set_input_pin(h, COM_PIN_IN_RXENA, true);
+    hdlc_sig_set_rxe(h, true);
 
     /* Clear any previous receiver overrun or error states */
     h->rrts &= (uint16_t)~(ND_HDLC_RRTS_RECEIVER_OVERRUN | ND_HDLC_RRTS_LIST_EMPTY);
 
-    /* Set receiver as active and ready to receive */
-    h->rrts |= ND_HDLC_RRTS_RECEIVER_ACTIVE;
+    /* Set receiver as active and ready to receive (receiver active signal) */
+    hdlc_sig_set_rxa(h, true);
 
     /* Find the first empty receive buffer if not already loaded */
     if (!h->rx_dcb.valid)
@@ -713,8 +713,8 @@ static int co_receive_frame(nd_hdlc *h)
 
         if (c->fr_success)
         {
-            /* Update receiver status register RSOM and REOM in COM5025 so SINTRAN can see it */
-            hdlc_chip_set_receiver_status(h, COM_RX_STATUS_RSOM | COM_RX_STATUS_REOM);
+            /* Start and end of message into the chip's receive status byte, so SINTRAN can see it */
+            hdlc_sig_set_rx_status(h, HDLC_RXS_RSOM | HDLC_RXS_REOM);
 
             /* RSOM and REOM */
             c->mark_status = 0x03;
@@ -722,7 +722,7 @@ static int co_receive_frame(nd_hdlc *h)
 
             /* Do NOT include RTS_DATA_AVAILABLE - it's bit 0, never auto-cleared on
              * IOX+10 read, and causes permanent IRQ 13 flood via CheckTriggerInterrupt.
-             * COM5025 is not clocked in DMA mode so nothing clears it.
+             * Nothing in the card clears it.
              * SINTRAN uses DMAModuleRequest (bit 4) for DMA frame notification.
              * (The nd100x code ORs it in all the same, in spite of this comment; so
              * does this port.) */
@@ -903,8 +903,8 @@ static void command_device_clear(nd_hdlc *h)
     h->rx_list_offset = 0;
     h->outbound_size = 0;
 
-    h->dma_enabled = false; /* allow COM5025 clocking for maintenance test */
-    hdlc_chip_reset(h);
+    h->dma_enabled = false;
+    hdlc_sig_reset(h); /* the chip's reset input */
     clear_dma_command(h);
 }
 
@@ -951,11 +951,11 @@ static int co_command(nd_hdlc *h)
         h->p_displacement2 = h->mbuf[4];
         h->p_max_rx_block_length = h->mbuf[5];
 
-        /* Configure COM5025 with parameters */
-        hdlc_chip_write_byte(h, COM_REG_MODE_CONTROL, (uint8_t)(h->p_control_register & 0xFF));
-        hdlc_chip_write_byte(h, COM_REG_SYNC_ADDRESS, (uint8_t)(h->p_sync_address & 0xFF));
-        hdlc_chip_write_byte(h, COM_REG_DATA_LENGTH_SELECT,
-                             (uint8_t)(h->p_character_length & 0xFF));
+        /* The chip's mode, sync/address and character length, stored for
+         * DUMP DATA MODULE */
+        h->sig.mode = (uint8_t)(h->p_control_register & 0377);
+        h->sig.sync = (uint8_t)(h->p_sync_address & 0377);
+        h->sig.length = (uint8_t)(h->p_character_length & 0377);
 
         /* Store displacement parameters in DMA registers */
         h->dma_registers[5] = (uint16_t)h->p_displacement1;
@@ -969,8 +969,7 @@ static int co_command(nd_hdlc *h)
             CO_DMA(c->lc_cmd, ND_DMA_TO_MEMORY, c->cmd_addr + 6u, &c->sw[0], 1);
         }
 
-        /* DMA is now initialized - COM5025 clocking can be stopped
-         * (burst mode handles all framing via the DMA module) */
+        /* DMA is now initialized */
         h->dma_enabled = true;
         clear_dma_command(h);
         CO_RETURN(c->lc_cmd);
@@ -1026,13 +1025,13 @@ static int co_command(nd_hdlc *h)
             CO_RETURN(c->lc_cmd);
         }
 
-        /* The chip reads in nd100x's order (reading the receiver status clears
-         * some of its bits); then the 5 words in one request. */
-        h->mbuf[0] = hdlc_chip_read_byte(h, COM_REG_MODE_CONTROL);
-        h->mbuf[1] = hdlc_chip_read_byte(h, COM_REG_SYNC_ADDRESS);
-        h->mbuf[2] = hdlc_chip_read_byte(h, COM_REG_DATA_LENGTH_SELECT);
-        h->mbuf[3] = hdlc_chip_read_byte(h, COM_REG_RECEIVER_STATUS);
-        h->mbuf[4] = hdlc_chip_read_byte(h, COM_REG_TX_STATUS_CONTROL);
+        /* The chip registers in nd100x's order (reading the receive status
+         * clears some of its bits); then the 5 words in one request. */
+        h->mbuf[0] = h->sig.mode;
+        h->mbuf[1] = h->sig.sync;
+        h->mbuf[2] = h->sig.length;
+        h->mbuf[3] = hdlc_sig_read_rx_status(h);
+        h->mbuf[4] = h->sig.tx_control;
         CO_DMA(c->lc_cmd, ND_DMA_TO_MEMORY, c->cmd_addr, h->mbuf, 5);
 
         /* OR the Receiver Status Register into the Receiver Dataflow Status Register to

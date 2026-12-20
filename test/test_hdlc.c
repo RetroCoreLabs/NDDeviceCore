@@ -387,7 +387,6 @@ static void test_clears(void)
     CHECK_EQ(g_h.dma_address, 0, "device clear: DMA address zero");
     CHECK_EQ(g_h.rtc & ND_HDLC_RTC_DEVICE_CLEAR_MAINT, 0, "device clear bit not kept");
     CHECK(g_h.maintenance_mode, "maintenance mode on");
-    CHECK(g_h.chip.input_pins[5], "COM5025 MSEL (maintenance select) on");
     iox_w(ND_HDLC_REG_RX_TRANSFER_CTRL, 0);
     CHECK(!g_h.maintenance_mode, "IOX+11 = 0 leaves maintenance mode");
 
@@ -447,7 +446,7 @@ static void test_clears(void)
     CHECK_EQ(g_h.dma_registers[0377], 02222, "load reg 377");
     CHECK_EQ(g_bus.nlog, 4, "load: 2 header + 2 registers (first+i < 256 only)");
 
-    /* DMA DEVICE CLEAR: lists and frames gone, COM5025 clocking back on */
+    /* DMA DEVICE CLEAR: lists and frames gone, DMA module off */
     rx_list(010000, 2, 020000, 0400, false);
     iox_w(ND_HDLC_REG_RX_TRANSFER_CTRL, RTC_DMA_RX);
     dma_cmd(ND_HDLC_CMD_RECEIVER_START, 010000);
@@ -899,7 +898,7 @@ static void test_bus_error(void)
  * empty, transmitter active, underrun, receiver active), the stored mode / *
  * sync / length / transmitter control, and the recorded SINTRAN K order.   *
  * The rules are in the nd100x HDLC doc com5025-removal.md; this repository *
- * keeps its own copy of the points that matter in doc/hdlc-signals.md.     *
+ * keeps its own copy of the points that matter in docs/hdlc-signals.md.    *
  * ======================================================================== */
 
 #define BANK(n) ((uint32_t)(n) << 16)
@@ -1047,8 +1046,8 @@ static void test_iox5_tbmt(void)
     iox_w(W_TTC, ND_HDLC_TTC_TRANSMITTER_ENABLED);
     CHECK_EQ(iox_r(R_RTTS), ND_HDLC_RTTS_ACTIVE, "TXE on, buffer still full: 000004");
     run(625);
-    CHECK_EQ(iox_r(R_RTTS), ND_HDLC_RTTS_ACTIVE | ND_HDLC_RTTS_BUFFER_EMPTY,
-             "PIO: the chip took the byte after 625 ticks: 000005");
+    CHECK_EQ(iox_r(R_RTTS), ND_HDLC_RTTS_ACTIVE,
+             "PIO: nothing takes the byte, TBMT stays 0: 000004 (was 000005)");
     CHECK_EQ(g_h.base.interrupt_bits, 0, "no interrupt without enables");
 }
 
@@ -1123,15 +1122,15 @@ static void test_maintenance_loopback(void)
     iox_w(W_TTC, ND_HDLC_TTC_TRANSMITTER_ENABLED);
     iox_w(W_TXD, 0101);
     run(625);
-    CHECK_EQ(iox_r(R_RXDATA), 0101, "PIO: IOX+0 = 0101 looped back");
-    CHECK_EQ(iox_r(R_RTTS), 0105, "PIO: byte taken: 000105");
+    CHECK_EQ(iox_r(R_RXDATA), 0, "PIO: no loopback, IOX+0 = 0 (was 0101)");
+    CHECK_EQ(iox_r(R_RTTS), 0104, "PIO: byte not taken, TBMT stays 0: 000104 (was 000105)");
     iox_w(W_TXD, 0176);
     run(625);
-    CHECK_EQ(iox_r(R_RXDATA), 0101, "PIO: IOX+0 = 0101, second byte not yet taken");
+    CHECK_EQ(iox_r(R_RXDATA), 0, "PIO: no loopback, IOX+0 = 0 (was 0101)");
     CHECK_EQ(iox_r(R_RTTS) & ND_HDLC_RTTS_BUFFER_EMPTY, 0, "TBMT still 0");
     run(625 * 10);
-    CHECK_EQ(iox_r(R_RXDATA), 0176, "PIO: IOX+0 = 0176 looped back");
-    CHECK_EQ(iox_r(R_RTTS), 0105, "PIO: second byte taken: 000105");
+    CHECK_EQ(iox_r(R_RXDATA), 0, "PIO: no loopback of 0176, IOX+0 = 0 (was 0176)");
+    CHECK_EQ(iox_r(R_RTTS), 0104, "PIO: second byte not taken: 000104 (was 000105)");
     /* A second bit-5 write in maintenance does not clear the card again */
     iox_w(W_RTC, ND_HDLC_RTC_DEVICE_CLEAR_MAINT | ND_HDLC_RTC_DTR);
     CHECK(g_h.maintenance_mode, "still in maintenance");
@@ -1139,7 +1138,7 @@ static void test_maintenance_loopback(void)
     iox_w(W_RTC, 0);
     iox_w(W_TTC, 0);
     CHECK(!g_h.maintenance_mode, "IOX+11 = 0 leaves maintenance");
-    CHECK_EQ(iox_r(R_RTTS), 0001, "PIO: out of maintenance, no carrier: 000001");
+    CHECK_EQ(iox_r(R_RTTS), 0, "PIO: out of maintenance, no carrier, TBMT still 0: 000000 (was 000001)");
 }
 
 static void test_dump_data_module(void)

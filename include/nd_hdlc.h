@@ -1,7 +1,7 @@
 /**************************************************************************
-** ND HDLC DMA CONTROLLER (COM5025 data module + DMA module)              **
+** ND HDLC DMA CONTROLLER (data module + DMA module)                      **
 **                                                                        **
-** Ported from nd100x src/devices/hdlc/ (device_hdlc.c, chip_com5025*.c,  **
+** Ported from nd100x src/devices/hdlc/ (device_hdlc.c, hdlc_signals.c,   **
 ** dma_engine.c, dma_control_blocks.c, dma_dcb.c, dma_receiver.c,         **
 ** dma_transmitter.c, dma_param_buf.c), which follows the ND manual       **
 ** ND-12.018.01 and the RetroCore C# card. The card's logic, its order of **
@@ -47,9 +47,14 @@
 **      flight abandons that job at its next memory cycle (jobs_aborted)  **
 **      and drops DMA commands still queued. In nd100x a job never spans  **
 **      an IOX, so it has no such case.                                  **
+**   5. The COM5025 chip is not modelled (nd100x is made the same way):  **
+**      only the few chip signals DMA traffic needs are, in               **
+**      nd_hdlc_signals.c. Programmed I/O (a byte at                      **
+**      IOX+5, IOX+0, the maintenance loopback) does not work. The rules: **
+**      docs/hdlc-signals.md.                                             **
 **                                                                        **
 ** IOX map (offsets from the thumbwheel base; octal):                     **
-**   +0  R receiver data (COM5025 RxDB)  +1  W parameter control (mode)   **
+**   +0  R receiver data (always 0)      +1  W parameter control (mode)   **
 **   +2  R receiver status               +3  W sync/address               **
 **   +4  R character length (see code)   +5  W transmitter data           **
 **   +6  R transmitter status            +7  W transmitter control        **
@@ -100,9 +105,6 @@ extern "C" {
 
 /** DMA commands that can wait behind a running job. */
 #define ND_HDLC_CMD_QUEUE 4u
-
-/** COM5025 receive queue size (nd100x HDLC_MAX_RECEIVE_QUEUE_SIZE). */
-#define ND_HDLC_COM5025_QUEUE 1000u
 
 /* --- IOX register offsets (nd100x HDLCRegister) ----------------------------- */
 #define ND_HDLC_REG_RX_DATA            000u /* R  RxDR                       */
@@ -206,62 +208,28 @@ extern "C" {
 
 /* --- Internal state types. Callers allocate nd_hdlc and must not touch these. */
 
-/** COM5025 register file (nd100x COM5025Registers). The receive queue and
- *  the I/O timers are kept although nothing in the card reads them back,
- *  because nd100x keeps them; see nd_hdlc_com5025.c. */
+/** The COM5025 chip signals the DMA path uses, one block per card
+ *  (nd_hdlc_signals.c). Only these: the chip's serial machinery (bit
+ *  shifter, bit stuffing, checksum, clock) is not modelled, so programmed
+ *  I/O through IOX+0 / IOX+5 does not work. See docs/hdlc-signals.md. */
 typedef struct
 {
-    uint16_t receiver_status;
-    uint16_t tx_status_and_control;
-    uint16_t mode_control;
-    uint16_t data_length_select;
-    uint8_t  txdl;
-    uint8_t  rxdl;
-    uint16_t receiver_data_buffer;
-    uint16_t data_from_receive_queue;
-    uint8_t  transmitter_data_buffer;
-    uint8_t  transmitter_shift_register;
-    uint8_t  transmitter_shift_register_bit;
-    bool     tsr_enable_bit_stuffing;
-    uint8_t  tsr_count_ones;
-    uint8_t  sync_secondary_address;
-    uint8_t  transmitter_state;
-    uint8_t  receiver_state;
-    uint8_t  crc_mode;
-    int32_t  tx_timer_ticks;
-    int32_t  tx_timer_param;
-    bool     tx_timer_active;
-    int32_t  rx_timer_ticks;
-    int32_t  rx_timer_param;
-    bool     rx_timer_active;
-    uint16_t queue[ND_HDLC_COM5025_QUEUE];
-    uint16_t queue_head;
-    uint16_t queue_count;
-    int32_t  ror_count;
-    bool     byte_stuffing_detected;
-    uint16_t rx_crc;
-    uint16_t tx_crc;
-} nd_hdlc_com5025_regs;
-
-/** COM5025 chip (nd100x COM5025State). In nd100x the register file is ONE
- *  static shared by every card; here each card has its own. */
-typedef struct
-{
-    uint8_t  receiver_data_buffer;
-    uint16_t receiver_status_register;
-    bool     input_pins[6];
-    bool     output_pins[8];
-    uint8_t  mode;
-    bool     maintenance_mode;
-    uint16_t crc_register;
-    uint8_t  receiver_shift_register;
-    int32_t  bit_counter;
-    int32_t  character_length;
-    int32_t  clock_counter;
-    bool     flag_detected;
-    bool     abort_detected;
-    nd_hdlc_com5025_regs regs;
-} nd_hdlc_com5025;
+    /* Inputs */
+    bool    rxe;        /**< receiver enable (IOX+11 bit 2, RECEIVER START)  */
+    bool    txe;        /**< transmitter enable (IOX+13 bit 2)               */
+    /* Outputs; each change goes to the card (RXA: every drive)               */
+    bool    rxa;        /**< receiver active        -> IOX+10 bit 2          */
+    bool    rsa;        /**< receiver status available -> IOX+10 bit 1       */
+    bool    txa;        /**< transmitter active     -> IOX+12 bit 2          */
+    bool    tbmt;       /**< transmit buffer empty  -> IOX+12 bit 0          */
+    bool    txu;        /**< transmitter underrun   -> IOX+12 bit 1          */
+    /* Registers                                                              */
+    uint8_t rx_status;  /**< receive status byte (IOX+2, DUMP word 3)        */
+    uint8_t tx_control; /**< IOX+7 byte, bit 7 read as 0 (IOX+6, DUMP word 4) */
+    uint8_t mode;       /**< parameter control (IOX+1, INITIALIZE)           */
+    uint8_t sync;       /**< sync/address (IOX+3, INITIALIZE)                */
+    uint8_t length;     /**< character length (INITIALIZE; IOX+4 read clears) */
+} nd_hdlc_signals;
 
 /** A buffer description loaded from a list (nd100x HdlcDCB). valid = false
  *  where nd100x has a NULL pointer. */
@@ -385,17 +353,15 @@ typedef struct nd_hdlc
     uint16_t tx_modem_flags;       /**< ready for sending (CTS) from the modem  */
     uint16_t rx_modem_mask;
     uint16_t tx_modem_mask;
-    int32_t  cpu_ticks;
-    int32_t  cpu_ticks_per_tx;     /**< COM5025 clock divider, 625             */
 
     /* Modem line signals (nd100x ModemState, signals only). */
     bool     m_connected;          /**< carrier: frames go out only when up    */
     bool     m_dtr, m_rts, m_dsr, m_cts, m_sd;
 
-    nd_hdlc_com5025 chip;
+    nd_hdlc_signals sig;           /**< the chip signals, this card's own      */
 
     /* DMA module (nd100x DMAEngine + DMAControlBlocks + ParameterBuffer). */
-    bool     dma_enabled;          /**< INITIALIZE done; stops COM5025 clocking */
+    bool     dma_enabled;          /**< INITIALIZE done, DEVICE CLEAR undone    */
     uint16_t dma_registers[256];
     uint32_t current_dma_address;
     int32_t  p_control_register, p_sync_address, p_character_length;
@@ -454,7 +420,6 @@ typedef struct nd_hdlc
     uint32_t bus_errors;           /**< DMA cycle ended with a bus error       */
     uint32_t last_bus_error_addr;
     bool     dma_fault;            /**< sticky: a bus error happened          */
-    uint32_t chip_tx_bytes;        /**< COM5025 serial output bytes (discarded) */
 } nd_hdlc;
 
 /**

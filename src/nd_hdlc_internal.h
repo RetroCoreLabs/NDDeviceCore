@@ -1,5 +1,5 @@
 /**************************************************************************
-** ND HDLC - names shared by nd_hdlc.c, nd_hdlc_com5025.c, nd_hdlc_dma.c   **
+** ND HDLC - names shared by nd_hdlc.c, nd_hdlc_signals.c, nd_hdlc_dma.c   **
 **                                                                        **
 ** Not a public header: consumers use include/nd_hdlc.h only.             **
 **                                                                        **
@@ -11,60 +11,57 @@
 
 #include "nd_hdlc.h"
 
-/* --- COM5025 byte registers (BYTE OP = 1; nd100x COM5025RegistersByte) --- */
-#define COM_REG_RECEIVER_DATA_BUFFER   0
-#define COM_REG_RECEIVER_STATUS        1
-#define COM_REG_TRANSMITTER_DATA       2
-#define COM_REG_TX_STATUS_CONTROL      3
-#define COM_REG_SYNC_ADDRESS           4
-#define COM_REG_MODE_CONTROL           5
-#define COM_REG_NOT_USED               6
-#define COM_REG_DATA_LENGTH_SELECT     7
+/* --- Receive status byte (IOX+2, DUMP DATA MODULE word 3), COM5025 layout -- */
+#define HDLC_RXS_RSOM 0001u /* receiver start of message               */
+#define HDLC_RXS_REOM 0002u /* receiver end of message                 */
+#define HDLC_RXS_RAB  0004u /* abort / go-ahead received               */
+#define HDLC_RXS_ROR  0010u /* receiver overrun                        */
+#define HDLC_RXS_ABC  0160u /* assembled bit count                     */
+#define HDLC_RXS_RERR 0200u /* checksum error                          */
 
-/* --- COM5025 receiver status (word view, high byte; nd100x) --- */
-#define COM_RX_STATUS_RSOM    (1u << 8)
-#define COM_RX_STATUS_REOM    (1u << 9)
-#define COM_RX_STATUS_RAB_GA  (1u << 10)
-#define COM_RX_STATUS_ROR     (1u << 11)
-#define COM_RX_STATUS_ABC_A   (1u << 12)
-#define COM_RX_STATUS_ABC_B   (1u << 13)
-#define COM_RX_STATUS_ABC_C   (1u << 14)
-#define COM_RX_STATUS_ERR_CHK (1u << 15)
+/* Bits an IOX+2 read or a receiver-enable fall clears (RSOM and RERR stay). */
+#define HDLC_RXS_CLEARED_BY_READ (HDLC_RXS_REOM | HDLC_RXS_RAB | HDLC_RXS_ROR | HDLC_RXS_ABC)
 
-/* --- COM5025 output pins (nd100x COM5025SignalPinOut) --- */
-#define COM_PIN_OUT_SFR   0  /* sync/flag received            */
-#define COM_PIN_OUT_RSA   1  /* receiver status available     */
-#define COM_PIN_OUT_RXACT 2  /* receiver active               */
-#define COM_PIN_OUT_RDA   3  /* receiver data available       */
-#define COM_PIN_OUT_TXACT 4  /* transmitter active            */
-#define COM_PIN_OUT_TBMT  5  /* transmitter buffer empty      */
-#define COM_PIN_OUT_TSA   6  /* transmitter status available  */
-#define COM_PIN_OUT_TSO   7  /* transmitter serial output     */
-#define COM_MAX_OUT_PINS  8
+/* --- Transmitter control byte (IOX+7 / IOX+6) ------------------------------ */
+#define HDLC_TXC_TSOM 0001u /* transmitter start of message            */
+#define HDLC_TXC_TERR 0200u /* transmitter error: read-only, never set */
 
-/* --- COM5025 input pins (nd100x COM5025SignalPinIn) --- */
-#define COM_PIN_IN_RCP    0
-#define COM_PIN_IN_RSI    1
-#define COM_PIN_IN_RXENA  2
-#define COM_PIN_IN_MR     3
-#define COM_PIN_IN_TXENA  4
-#define COM_PIN_IN_MSEL   5
-#define COM_MAX_IN_PINS   6
+/* --- The chip outputs; each change goes to hdlc_on_signal_changed --------- */
+#define HDLC_SIG_RXA  0 /* receiver active        -> IOX+10 bit 2              */
+#define HDLC_SIG_RSA  1 /* status available       -> IOX+10 bit 1, level 13 check */
+#define HDLC_SIG_TXA  2 /* transmitter active     -> IOX+12 bit 2, RTS logic   */
+#define HDLC_SIG_TBMT 3 /* transmit buffer empty  -> IOX+12 bit 0, level 12 check */
+#define HDLC_SIG_TXU  4 /* transmitter underrun   -> IOX+12 bit 1, level 12 check */
 
-/* --- nd_hdlc_com5025.c ---------------------------------------------------- */
-void    hdlc_chip_init(nd_hdlc *h);
-void    hdlc_chip_reset(nd_hdlc *h);
-uint8_t hdlc_chip_read_byte(nd_hdlc *h, int reg);
-void    hdlc_chip_write_byte(nd_hdlc *h, int reg, uint8_t value);
-void    hdlc_chip_set_input_pin(nd_hdlc *h, int pin, bool value);
-void    hdlc_chip_clock_receiver(nd_hdlc *h);
-void    hdlc_chip_clock_transmitter(nd_hdlc *h);
-void    hdlc_chip_reg_clock(nd_hdlc *h);
-void    hdlc_chip_set_receiver_status(nd_hdlc *h, uint16_t new_rx_status);
+/* --- nd_hdlc_signals.c ----------------------------------------------------- */
+/** Power-on / IOX+11 device clear: every pin and register 0 without a
+ *  report, then TBMT rises (reported). */
+void    hdlc_sig_power_clear(nd_hdlc *h);
+/** The chip's reset input (DMA DEVICE CLEAR): registers and inputs to 0
+ *  without an edge, TBMT to 1. RXA, RSA, TXA and TXU keep their state. */
+void    hdlc_sig_reset(nd_hdlc *h);
+/** Receiver enable. A 1->0 edge clears RSA and the end-of-message group of
+ *  the receive status; RXA is not touched. */
+void    hdlc_sig_set_rxe(nd_hdlc *h, bool value);
+/** Transmitter enable; TXA follows it. */
+void    hdlc_sig_set_txe(nd_hdlc *h, bool value);
+/** Receiver active (RECEIVER START / CONTINUE: 1, list empty: 0). Reported on
+ *  every call, as the DMA receiver also ORs IOX+10 bit 2 in by itself. */
+void    hdlc_sig_set_rxa(nd_hdlc *h, bool value);
+/** Load a new receive status byte; RSA rises when a bit other than RSOM
+ *  goes 0->1. */
+void    hdlc_sig_set_rx_status(nd_hdlc *h, uint8_t status);
+/** IOX+2 / DUMP DATA MODULE: the byte, then the end-of-message group and RSA
+ *  cleared. */
+uint8_t hdlc_sig_read_rx_status(nd_hdlc *h);
+/** IOX+5: TBMT drops. Nothing takes the byte. */
+void    hdlc_sig_write_tx_data(nd_hdlc *h);
+/** IOX+7: stored with bit 7 as 0; start of message clears underrun. */
+void    hdlc_sig_write_tx_control(nd_hdlc *h, uint8_t value);
 
-/* --- nd_hdlc.c: what the chip and the DMA module call back into ---------- */
-/** COM5025 output pin changed (nd100x hdlc_on_com5025_pin_value_changed). */
-void hdlc_on_pin_changed(nd_hdlc *h, int pin, bool value);
+/* --- nd_hdlc.c: what the signal block and the DMA module call back into --- */
+/** A chip output changed (nd100x hdlc_on_signal_changed). */
+void hdlc_on_signal_changed(nd_hdlc *h, int signal, bool value);
 /** The DMA module raises an interrupt (nd100x hdlc_on_dma_set_interrupt_bit). */
 void hdlc_on_dma_interrupt(nd_hdlc *h, uint16_t level);
 /** Hand a finished outbound frame to the transport. Returns false if the
