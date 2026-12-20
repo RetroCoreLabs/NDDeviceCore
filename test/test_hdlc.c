@@ -65,7 +65,7 @@ static int g_checks = 0;
 
 /* --- Fake ND bus: RAM + non-blocking per-word DMA master ---------------- */
 
-#define RAM_WORDS   0x40000u   /* 4 banks of 64K words */
+#define RAM_WORDS   0x80000u   /* 8 banks of 64K words (the SINTRAN K recording uses banks 4 and 5) */
 #define DMA_LATENCY 2
 #define LOG_MAX     8192
 
@@ -893,6 +893,520 @@ static void test_bus_error(void)
     CHECK_EQ(iox_r(ND_HDLC_REG_READ_DMA_COMMAND), 0, "command cleared");
 }
 
+/* ======================================================================== *
+ * IOX-level checks taken over from nd100x tests/test_hdlc_iox.c: the chip  *
+ * signals the DMA path uses (receive status available, transmit buffer     *
+ * empty, transmitter active, underrun, receiver active), the stored mode / *
+ * sync / length / transmitter control, and the recorded SINTRAN K order.   *
+ * The rules are in the nd100x HDLC doc com5025-removal.md; this repository *
+ * keeps its own copy of the points that matter in doc/hdlc-signals.md.     *
+ * ======================================================================== */
+
+#define BANK(n) ((uint32_t)(n) << 16)
+#define R_RXDATA ND_HDLC_REG_RX_DATA
+#define R_RXST   ND_HDLC_REG_RX_STATUS
+#define R_TXST   ND_HDLC_REG_TX_STATUS
+#define R_RRTS   ND_HDLC_REG_RX_TRANSFER_STATUS
+#define R_RTTS   ND_HDLC_REG_TX_TRANSFER_STATUS
+#define R_DMAA   ND_HDLC_REG_READ_DMA_ADDRESS
+#define R_DMAC   ND_HDLC_REG_READ_DMA_COMMAND
+#define W_PCR    ND_HDLC_REG_PARAMETER_CONTROL
+#define W_SAR    ND_HDLC_REG_SYNC_ADDRESS
+#define W_TXD    ND_HDLC_REG_TX_DATA
+#define W_TXC    ND_HDLC_REG_TX_CONTROL
+#define W_RTC    ND_HDLC_REG_RX_TRANSFER_CTRL
+#define W_TTC    ND_HDLC_REG_TX_TRANSFER_CTRL
+#define W_DMAA   ND_HDLC_REG_WRITE_DMA_ADDRESS
+#define W_DMAC   ND_HDLC_REG_WRITE_DMA_COMMAND
+#define IDENT1   0150u
+
+static int level(int l)
+{
+    return (int)((g_h.base.interrupt_bits >> l) & 1u);
+}
+
+/* A fresh card; carrier up or down. */
+static void rig_line(bool carrier)
+{
+    rig_setup();
+    if (!carrier)
+        nd_hdlc_set_carrier(&g_h, false);
+    g_h.base.interrupt_bits = 0;
+}
+
+/* A DMA command, then the ticks its job needs (nd100x runs it at once). */
+static void cmd_run(uint8_t cmd, uint32_t addr)
+{
+    dma_cmd(cmd, addr);
+    run(200);
+}
+
+static void params(uint16_t pcr, uint16_t sar, uint16_t chl, uint16_t max_len)
+{
+    g_bus.ram[PARAM_ADDR + 0] = pcr;
+    g_bus.ram[PARAM_ADDR + 1] = sar;
+    g_bus.ram[PARAM_ADDR + 2] = chl;
+    g_bus.ram[PARAM_ADDR + 3] = 0;
+    g_bus.ram[PARAM_ADDR + 4] = 0;
+    g_bus.ram[PARAM_ADDR + 5] = max_len;
+    g_bus.ram[PARAM_ADDR + 6] = 0;
+    cmd_run(ND_HDLC_CMD_INITIALIZE, PARAM_ADDR);
+}
+
+#define DUMP 04000u
+
+static void test_reset_state(void)
+{
+    printf("test_reset_state\n");
+    rig_line(false);
+    CHECK_EQ(iox_r(R_RRTS), 0, "IOX+10 after reset = 000000");
+    CHECK_EQ(iox_r(R_RTTS), ND_HDLC_RTTS_BUFFER_EMPTY, "IOX+12 after reset = 000001 (TBMT)");
+    CHECK_EQ(iox_r(R_RXDATA), 0, "IOX+0 after reset");
+    CHECK_EQ(iox_r(R_RXST), 0, "IOX+2 after reset");
+    CHECK_EQ(iox_r(R_TXST), 0, "IOX+6 after reset");
+    CHECK_EQ(iox_r(R_DMAA), 0, "IOX+14 after reset");
+    CHECK_EQ(iox_r(R_DMAC), 0, "IOX+16 after reset");
+    CHECK_EQ(g_h.base.interrupt_bits, 0, "no interrupt after reset");
+}
+
+static void test_iox_unused_directions(void)
+{
+    printf("test_iox_unused_directions\n");
+    rig_line(false);
+    static const uint32_t wo[] = {W_PCR, W_SAR, W_TXD, W_TXC, W_RTC, W_TTC, W_DMAA, W_DMAC};
+    for (size_t i = 0; i < sizeof wo / sizeof wo[0]; i++)
+        CHECK_EQ(iox_r(wo[i]), 0, "read of a write-only offset returns 0");
+    CHECK_EQ(iox_r(R_RTTS), ND_HDLC_RTTS_BUFFER_EMPTY, "reads of write-only offsets left IOX+12");
+    static const uint32_t ro[] = {R_RXDATA, R_RXST, R_TXST, R_RRTS, R_RTTS, R_DMAA, R_DMAC};
+    for (size_t i = 0; i < sizeof ro / sizeof ro[0]; i++)
+        iox_w(ro[i], 0177777);
+    CHECK_EQ(iox_r(R_RRTS), 0, "IOX+10 unchanged by writes to read offsets");
+    CHECK_EQ(iox_r(R_RTTS), ND_HDLC_RTTS_BUFFER_EMPTY, "IOX+12 unchanged by writes to read offsets");
+    CHECK_EQ(iox_r(R_TXST), 0, "IOX+6 unchanged");
+    CHECK_EQ(iox_r(R_DMAA), 0, "IOX+14 unchanged by a write to IOX+14");
+    CHECK_EQ(iox_r(R_DMAC), 0, "IOX+16 unchanged by a write to IOX+16");
+    CHECK_EQ(g_h.base.interrupt_bits, 0, "no interrupt from writes to read offsets");
+}
+
+static void test_iox_pcr_sar_length(void)
+{
+    printf("test_iox_pcr_sar_length\n");
+    rig_line(false);
+    iox_w(W_PCR, 0177625);
+    iox_w(W_SAR, 0177452);
+    cmd_run(ND_HDLC_CMD_DUMP_DATA_MODULE, DUMP);
+    CHECK_EQ(g_bus.ram[DUMP + 0], 0225, "DUMP word 0 = IOX+1 low byte");
+    CHECK_EQ(g_bus.ram[DUMP + 1], 0052, "DUMP word 1 = IOX+3 low byte");
+    CHECK_EQ(iox_r(R_DMAA), DUMP, "IOX+14 = the DUMP address");
+
+    /* IOX+4: a read returns 0 and clears the character length; a write does nothing */
+    params(0, 0, 0347, 0200);
+    iox_w(ND_HDLC_REG_CHAR_LENGTH, 0);
+    cmd_run(ND_HDLC_CMD_DUMP_DATA_MODULE, DUMP);
+    CHECK_EQ(g_bus.ram[DUMP + 2], 0347, "an IOX+4 write leaves character length 0347");
+    CHECK_EQ(iox_r(ND_HDLC_REG_CHAR_LENGTH), 0, "an IOX+4 read returns 0");
+    cmd_run(ND_HDLC_CMD_DUMP_DATA_MODULE, DUMP);
+    CHECK_EQ(g_bus.ram[DUMP + 2], 0, "an IOX+4 read clears character length");
+}
+
+static void test_iox7_iox6(void)
+{
+    printf("test_iox7_iox6\n");
+    rig_line(false);
+    iox_w(W_TXC, 0177777);
+    CHECK_EQ(iox_r(R_TXST), 0177, "IOX+6 after IOX+7 = 177777: 000177");
+    iox_w(W_TXC, 0200);
+    CHECK_EQ(iox_r(R_TXST), 0, "IOX+7 bit 7 alone (no start of message) reads back 0");
+    iox_w(W_TXC, 0020);
+    CHECK_EQ(iox_r(R_TXST), 0020, "IOX+6 after IOX+7 = 000020");
+    cmd_run(ND_HDLC_CMD_DUMP_DATA_MODULE, DUMP);
+    CHECK_EQ(g_bus.ram[DUMP + 4], 0020, "DUMP word 4 = transmitter control byte");
+    iox_w(W_TXC, 0001);
+    CHECK_EQ(iox_r(R_TXST), 0001, "IOX+6 after start of message");
+    CHECK_EQ(iox_r(R_RTTS), ND_HDLC_RTTS_BUFFER_EMPTY, "underrun 0 after start of message");
+    /* DMA DEVICE CLEAR clears mode, sync and transmitter control */
+    iox_w(W_TXC, 0020);
+    iox_w(W_PCR, 0033);
+    iox_w(W_SAR, 0044);
+    cmd_run(ND_HDLC_CMD_DEVICE_CLEAR, 0);
+    CHECK_EQ(iox_r(R_TXST), 0, "IOX+6 = 0 after DMA DEVICE CLEAR");
+    cmd_run(ND_HDLC_CMD_DUMP_DATA_MODULE, DUMP);
+    CHECK_EQ(g_bus.ram[DUMP + 0], 0, "DMA DEVICE CLEAR cleared the mode");
+    CHECK_EQ(g_bus.ram[DUMP + 1], 0, "DMA DEVICE CLEAR cleared sync/address");
+}
+
+/* Programmed I/O: an IOX+5 byte. */
+static void test_iox5_tbmt(void)
+{
+    printf("test_iox5_tbmt\n");
+    rig_line(false);
+    iox_w(W_TXD, 0101);
+    CHECK_EQ(iox_r(R_RTTS), 0, "TBMT drops on an IOX+5 write");
+    run(1000);
+    CHECK_EQ(iox_r(R_RTTS), 0, "TBMT stays 0 while the transmitter is not enabled");
+    iox_w(W_TTC, ND_HDLC_TTC_TRANSMITTER_ENABLED);
+    CHECK_EQ(iox_r(R_RTTS), ND_HDLC_RTTS_ACTIVE, "TXE on, buffer still full: 000004");
+    run(625);
+    CHECK_EQ(iox_r(R_RTTS), ND_HDLC_RTTS_ACTIVE | ND_HDLC_RTTS_BUFFER_EMPTY,
+             "PIO: the chip took the byte after 625 ticks: 000005");
+    CHECK_EQ(g_h.base.interrupt_bits, 0, "no interrupt without enables");
+}
+
+static void test_tbmt_level12(void)
+{
+    printf("test_tbmt_level12\n");
+    rig_line(false);
+    iox_w(W_TTC, ND_HDLC_TTC_BUFFER_EMPTY_IE);
+    CHECK_EQ(level(12), 0, "IOX+13 TBMT IE alone raises no level 12");
+    iox_w(W_RTC, 0);
+    CHECK_EQ(level(12), 1, "an IOX+11 write with TBMT and TBMT IE raises level 12");
+    CHECK_EQ(ident(12), IDENT1, "IDENT 12 answers 0150");
+    CHECK_EQ(level(12), 0, "IDENT 12 drops the request");
+    iox_w(W_RTC, 0);
+    CHECK_EQ(level(12), 0, "IDENT cleared TBMT IE");
+    iox_w(W_TTC, ND_HDLC_TTC_BUFFER_EMPTY_IE);
+    iox_w(W_TXD, 0);
+    iox_w(W_RTC, 0);
+    CHECK_EQ(level(12), 0, "TBMT 0 after IOX+5: IOX+11 raises nothing");
+}
+
+static void test_tx_active_rts(void)
+{
+    printf("test_tx_active_rts\n");
+    rig_line(false);
+    iox_w(W_TTC, ND_HDLC_TTC_TRANSMITTER_ENABLED);
+    CHECK_EQ(iox_r(R_RTTS), 0005, "IOX+13 TXE=1: IOX+12 = 000005");
+    iox_w(W_TTC, 0);
+    CHECK_EQ(iox_r(R_RTTS), 0001, "IOX+13 TXE=0: IOX+12 = 000001");
+
+    iox_w(W_TTC, ND_HDLC_TTC_REQUEST_TO_SEND | ND_HDLC_TTC_TRANSMITTER_ENABLED);
+    CHECK_EQ(iox_r(R_RTTS), 0005, "RTS without carrier: no ready for sending");
+    iox_w(W_TTC, 0);
+    nd_hdlc_set_carrier(&g_h, true);
+    CHECK_EQ(iox_r(R_RRTS), 0140, "carrier: IOX+10 = 000140");
+    iox_w(W_TTC, ND_HDLC_TTC_REQUEST_TO_SEND | ND_HDLC_TTC_MODEM_CHANGE_IE);
+    CHECK_EQ(level(12), 1, "RTS -> CTS with modem IE raises level 12");
+    CHECK_EQ(iox_r(R_RTTS), 0101, "IOX+12 = 000101");
+    CHECK_EQ(ident(12), IDENT1, "IDENT 12");
+    iox_w(W_TTC, ND_HDLC_TTC_MODEM_CHANGE_IE);
+    CHECK_EQ(level(12), 1, "RTS off raises level 12 again");
+    CHECK_EQ(iox_r(R_RTTS), 0001, "IOX+12 = 000001 after RTS off");
+    (void)ident(12);
+    iox_w(W_TTC, ND_HDLC_TTC_TRANSMITTER_ENABLED);
+    CHECK_EQ(iox_r(R_RTTS), 0105, "transmitter active raises RTS: 000105");
+    iox_w(W_TTC, ND_HDLC_TTC_TRANSMITTER_ENABLED | ND_HDLC_TTC_HALF_DUPLEX);
+    CHECK_EQ(iox_r(R_RTTS), 0005, "half duplex holds RTS off: 000005");
+}
+
+static void test_dtr_dsr(void)
+{
+    printf("test_dtr_dsr\n");
+    rig_line(false);
+    iox_w(W_RTC, ND_HDLC_RTC_DTR | ND_HDLC_RTC_MODEM_CHANGE_IE);
+    CHECK_EQ(level(13), 1, "DTR -> DSR with modem IE raises level 13");
+    CHECK_EQ(iox_r(R_RRTS), 0100, "IOX+10 = 000100 (DSR)");
+    CHECK_EQ(ident(13), IDENT1, "IDENT 13");
+    iox_w(W_RTC, ND_HDLC_RTC_DTR);
+    CHECK_EQ(level(13), 0, "no change, no level 13");
+    iox_w(W_RTC, 0);
+    CHECK_EQ(iox_r(R_RRTS), 0, "DTR off: IOX+10 = 000000");
+}
+
+/* Maintenance mode (IOX+11 bit 5) and the programmed-I/O loopback. */
+static void test_maintenance_loopback(void)
+{
+    printf("test_maintenance_loopback\n");
+    rig_line(false);
+    iox_w(W_TTC, ND_HDLC_TTC_TRANSMITTER_ENABLED);
+    iox_w(W_RTC, ND_HDLC_RTC_DEVICE_CLEAR_MAINT | ND_HDLC_RTC_ENABLE_RECEIVER);
+    CHECK_EQ(iox_r(R_RTTS), 0101, "device clear: TXE gone, RTS forced: IOX+12 = 000101");
+    iox_w(W_TTC, ND_HDLC_TTC_TRANSMITTER_ENABLED);
+    iox_w(W_TXD, 0101);
+    run(625);
+    CHECK_EQ(iox_r(R_RXDATA), 0101, "PIO: IOX+0 = 0101 looped back");
+    CHECK_EQ(iox_r(R_RTTS), 0105, "PIO: byte taken: 000105");
+    iox_w(W_TXD, 0176);
+    run(625);
+    CHECK_EQ(iox_r(R_RXDATA), 0101, "PIO: IOX+0 = 0101, second byte not yet taken");
+    CHECK_EQ(iox_r(R_RTTS) & ND_HDLC_RTTS_BUFFER_EMPTY, 0, "TBMT still 0");
+    run(625 * 10);
+    CHECK_EQ(iox_r(R_RXDATA), 0176, "PIO: IOX+0 = 0176 looped back");
+    CHECK_EQ(iox_r(R_RTTS), 0105, "PIO: second byte taken: 000105");
+    /* A second bit-5 write in maintenance does not clear the card again */
+    iox_w(W_RTC, ND_HDLC_RTC_DEVICE_CLEAR_MAINT | ND_HDLC_RTC_DTR);
+    CHECK(g_h.maintenance_mode, "still in maintenance");
+    CHECK_EQ(iox_r(R_RRTS), 0100, "second maintenance write: no clear, DTR -> DSR");
+    iox_w(W_RTC, 0);
+    iox_w(W_TTC, 0);
+    CHECK(!g_h.maintenance_mode, "IOX+11 = 0 leaves maintenance");
+    CHECK_EQ(iox_r(R_RTTS), 0001, "PIO: out of maintenance, no carrier: 000001");
+}
+
+static void test_dump_data_module(void)
+{
+    printf("test_dump_data_module\n");
+    rig_line(false);
+    params(0211, 0122, 0340, 0200);
+    iox_w(W_TXC, 0003);
+    for (uint32_t i = 0; i < 6; i++)
+        g_bus.ram[DUMP + i] = 0177777;
+    cmd_run(ND_HDLC_CMD_DUMP_DATA_MODULE, DUMP);
+    CHECK_EQ(g_bus.ram[DUMP + 0], 0211, "DUMP word 0: parameter control");
+    CHECK_EQ(g_bus.ram[DUMP + 1], 0122, "DUMP word 1: sync/address");
+    CHECK_EQ(g_bus.ram[DUMP + 2], 0340, "DUMP word 2: character length");
+    CHECK_EQ(g_bus.ram[DUMP + 3], 0, "DUMP word 3: receive status, nothing received");
+    CHECK_EQ(g_bus.ram[DUMP + 4], 0003, "DUMP word 4: transmitter control");
+    CHECK_EQ(g_bus.ram[DUMP + 5], 0177777, "DUMP writes exactly 5 words");
+
+    rx_list(010000, 2, 020000, 0400, false);
+    cmd_run(ND_HDLC_CMD_RECEIVER_START, 010000);
+    static const uint8_t f[2] = {1, 2};
+    CHECK(offer(f, 2), "frame");
+    (void)iox_r(R_RRTS);
+    cmd_run(ND_HDLC_CMD_DUMP_DATA_MODULE, DUMP);
+    CHECK_EQ(g_bus.ram[DUMP + 3], 0003, "DUMP word 3 after a frame: RSOM+REOM");
+    CHECK_EQ(iox_r(R_RRTS) & 0377u, 0017, "IOX+10 low byte after DUMP: status OR'ed in");
+    cmd_run(ND_HDLC_CMD_DUMP_DATA_MODULE, DUMP);
+    CHECK_EQ(g_bus.ram[DUMP + 3], 0001, "second DUMP: REOM cleared by the first");
+}
+
+static void test_rx_gate_and_rxe(void)
+{
+    printf("test_rx_gate_and_rxe\n");
+    rig_line(false);
+    card_initialize(0, 0, 16);
+    rx_list(010000, 2, 020000, 0400, false);
+    cmd_run(ND_HDLC_CMD_RECEIVER_START, 010000);
+    CHECK_EQ(iox_r(R_RRTS), ND_HDLC_RRTS_RECEIVER_ACTIVE, "receiver active after RECEIVER START");
+    iox_w(W_RTC, ND_HDLC_RTC_ENABLE_RECEIVER | ND_HDLC_RTC_ENABLE_RECEIVER_DMA);
+    iox_w(W_RTC, ND_HDLC_RTC_ENABLE_RECEIVER_DMA);
+    CHECK_EQ(iox_r(R_RRTS), ND_HDLC_RRTS_RECEIVER_ACTIVE, "RXE 1->0 leaves IOX+10 bit 2 set");
+    /* bit 4 is cleared before the value is taken */
+    g_h.rrts |= ND_HDLC_RRTS_DMA_REQUEST;
+    CHECK_EQ(iox_r(R_RRTS) & ND_HDLC_RRTS_DMA_REQUEST, 0, "IOX+10 never shows bit 4");
+}
+
+static void test_rx_status_available(void)
+{
+    printf("test_rx_status_available\n");
+    rig_line(false);
+    card_initialize(0, 0, 16);
+    rx_list(010000, 8, 020000, 0100, false);
+    cmd_run(ND_HDLC_CMD_RECEIVER_START, 010000);
+    const uint16_t arm = ND_HDLC_RTC_ENABLE_RECEIVER | ND_HDLC_RTC_ENABLE_RECEIVER_DMA |
+                         ND_HDLC_RTC_STATUS_AVAILABLE_IE;
+    iox_w(W_RTC, arm);
+    static const uint8_t f[2] = {1, 2};
+    offer(f, 2);
+    CHECK_EQ(level(13), 1, "frame 1: status available raises level 13");
+    CHECK_EQ(iox_r(R_RRTS) & ND_HDLC_RRTS_STATUS_AVAILABLE, 0, "bit 1 not visible in DMA mode");
+    CHECK_EQ(ident(13), IDENT1, "IDENT 13");
+    iox_w(W_RTC, arm);
+    offer(f, 2);
+    CHECK_EQ(g_bus.ram[010004], 01403, "frame 2 received");
+    CHECK_EQ(level(13), 0, "frame 2, no IOX+2 read between: no level 13");
+    CHECK_EQ(iox_r(R_RXST), 0003, "IOX+2 = RSOM+REOM");
+    CHECK_EQ(iox_r(R_RXST), 0001, "IOX+2 read cleared REOM");
+    offer(f, 2);
+    CHECK_EQ(level(13), 1, "frame 3 after an IOX+2 read: level 13 again");
+    (void)ident(13);
+    iox_w(W_RTC, ND_HDLC_RTC_ENABLE_RECEIVER_DMA);
+    iox_w(W_RTC, arm);
+    offer(f, 2);
+    CHECK_EQ(g_bus.ram[010014], 01403, "frame 4 received");
+    CHECK_EQ(level(13), 1, "frame 4 after an RXE fall: level 13 again");
+    (void)ident(13);
+    (void)iox_r(R_RXST);
+    iox_w(W_RTC, ND_HDLC_RTC_ENABLE_RECEIVER | ND_HDLC_RTC_ENABLE_RECEIVER_DMA);
+    offer(f, 2);
+    CHECK_EQ(level(13), 0, "status available with IE off: no level 13");
+    /* An IOX+2 read only clears: with status-available IE on and receive DMA
+     * off (so the bit would interrupt), the read raises nothing. The first
+     * read drops status available left high by the frame above. */
+    (void)iox_r(R_RXST);
+    iox_w(W_RTC, ND_HDLC_RTC_ENABLE_RECEIVER | ND_HDLC_RTC_STATUS_AVAILABLE_IE);
+    CHECK_EQ(level(13), 0, "IE on, nothing pending: no level 13");
+    (void)iox_r(R_RXST);
+    CHECK_EQ(level(13), 0, "an IOX+2 read does not raise status available");
+}
+
+static void test_two_cards(void)
+{
+    printf("test_two_cards\n");
+    rig_line(false);
+    static nd_hdlc h2;
+    CHECK(nd_hdlc_init(&h2, 2, &FAKE_HAL, &g_bus, &g_eng, NULL, NULL), "card 2");
+    nd_device *d2 = nd_hdlc_device(&h2);
+    iox_w(W_TXC, 0021);
+    d2->vt->write(d2, d2->start_address + W_TXC, 0042);
+    CHECK_EQ(iox_r(R_TXST), 0021, "card 1 IOX+6 is its own");
+    CHECK_EQ(d2->vt->read(d2, d2->start_address + R_TXST), 0042, "card 2 IOX+6 is its own");
+    iox_w(W_RTC, ND_HDLC_RTC_DEVICE_CLEAR_MAINT);
+    CHECK_EQ(d2->vt->read(d2, d2->start_address + R_TXST), 0042, "card 1 clear leaves card 2");
+    d2->vt->write(d2, d2->start_address + W_TXD, 0);
+    CHECK_EQ(iox_r(R_RTTS) & 1u, 1, "card 2 IOX+5 leaves card 1 TBMT");
+}
+
+/* --- The recorded SINTRAN K order (nd100x com5025-removal.md section 1) ---- *
+ * 'R' read and compare, 'W' write, 'I' IDENT on level `value`, 'L' level
+ * `value` requested == expect. A write to IOX+17 is followed by the ticks
+ * its DMA job needs (nd100x runs a command inside the IOX). */
+typedef struct
+{
+    char        op;
+    uint32_t    reg;
+    uint16_t    value;
+    int32_t     expect;
+    const char *what;
+} iox_step;
+
+static void steps(const iox_step *s, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+    {
+        switch (s[i].op)
+        {
+        case 'W':
+            iox_w(s[i].reg, s[i].value);
+            if (s[i].reg == W_DMAC)
+                run(200);
+            break;
+        case 'R':
+            CHECK_EQ(iox_r(s[i].reg), s[i].expect, s[i].what);
+            break;
+        case 'I':
+            CHECK_EQ(ident(s[i].value), s[i].expect, s[i].what);
+            break;
+        case 'L':
+            CHECK_EQ(level(s[i].value), s[i].expect, s[i].what);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+#define NSTEPS(t) (sizeof(t) / sizeof((t)[0]))
+
+#define REC_PARAM   0121376u
+#define REC_RX_LIST 0121416u
+#define REC_TX_LIST (BANK(4) + 0152221u)
+#define REC_TX_DATA (BANK(4) + 0152236u)
+
+static const uint32_t REC_RX_BUF[4] = {
+    BANK(5) + 032345u, BANK(5) + 031654u, BANK(5) + 031163u, BANK(5) + 030472u};
+
+static const uint8_t REC_FRAME[3][4] = {
+    {0001, 0077, 0000, 0144}, {0001, 0163, 0000, 0144}, {0011, 0001, 0000, 0144}};
+
+static const iox_step SEQ_INIT[] = {
+    {'R', R_RRTS, 0, 0000140, "start-up: IOX+10 = 000140 (SD+DSR)"},
+    {'W', W_SAR, 000020, -1, "+3 <= 000020"},
+    {'W', W_TXC, 000020, -1, "+7 <= 000020"},
+    {'W', W_TTC, 000020, -1, "+13 <= 000020"},
+    {'W', W_DMAC, 000020, -1, "+17 <= 000020 DEVICE CLEAR"},
+    {'W', W_TXC, 000002, -1, "+7 <= 000002"},
+    {'W', W_RTC, 000100, -1, "+11 <= 000100 DTR"},
+    {'W', W_RTC, 000140, -1, "+11 <= 000140 device clear/maintenance + DTR"},
+    {'W', W_DMAC, 000140, -1, "+17 <= 000140 DEVICE CLEAR"},
+    {'W', W_RTC, 000100, -1, "+11 <= 000100 DTR"},
+    {'W', W_DMAA, 0121376, -1, "+15 <= 121376"},
+    {'W', W_DMAC, 000400, -1, "+17 <= 000400 INITIALIZE"},
+    {'R', R_DMAC, 0, 0, "start-up: IOX+16 = 0"},
+    {'L', 0, 12, 0, "no level 12 during start-up"},
+    {'L', 0, 13, 0, "no level 13 during start-up"},
+};
+
+static const iox_step SEQ_RX_SETUP[] = {
+    {'W', W_RTC, 000100, -1, "+11 <= 000100"},
+    {'W', W_DMAA, 0121416, -1, "+15 <= 121416"},
+    {'W', W_DMAC, 001000, -1, "+17 <= 001000 RECEIVER START"},
+    {'R', R_DMAC, 0, 0, "receiver set-up: IOX+16 = 0"},
+    {'L', 0, 13, 0, "no level 13 before the 001734 write"},
+    {'W', W_RTC, 001734, -1, "+11 <= 001734"},
+    {'L', 0, 13, 1, "level 13: receive modem status change"},
+    {'I', 0, 13, IDENT1, "IDENT 13"},
+    {'R', R_RRTS, 0, 0000104, "IOX+10 = 000104 (receiver active, DSR)"},
+    {'W', W_RTC, 001734, -1, "+11 <= 001734 again"},
+    {'L', 0, 13, 0, "no level 13 after the second 001734"},
+};
+
+static const iox_step SEQ_SEND_START[] = {
+    {'W', W_DMAA, 0152221, -1, "+15 <= 152221"},
+    {'W', W_DMAC, 002004, -1, "+17 <= 002004 TRANSMITTER START bank 4"},
+    {'R', R_DMAC, 0, 0, "send: IOX+16 = 0"},
+    {'W', W_TTC, 001134, -1, "+13 <= 001134"},
+};
+static const iox_step SEQ_SEND_DONE[] = {
+    {'L', 0, 12, 1, "send: level 12"},
+    {'I', 0, 12, IDENT1, "IDENT 12"},
+    {'R', R_RTTS, 0, 0007505, "send: IOX+12 = 007505 (transmitter active stays set)"},
+    {'L', 0, 12, 0, "level 12 gone after IDENT"},
+};
+static const iox_step SEQ_RECEIVE_DONE[] = {
+    {'L', 0, 13, 1, "receive: level 13"},
+    {'I', 0, 13, IDENT1, "IDENT 13"},
+    {'R', R_RRTS, 0, 0001515, "receive: IOX+10 = 001515 (data available set, no SD)"},
+    {'W', W_RTC, 001734, -1, "+11 <= 001734"},
+    {'L', 0, 13, 0, "no level 13 after the re-arm"},
+};
+
+static void seq_start(void)
+{
+    rig_line(true);
+    g_bus.ram[REC_PARAM + 5] = 01160;
+    for (uint32_t i = 0; i < 4; i++)
+    {
+        uint32_t e = REC_RX_LIST + i * 4u;
+        g_bus.ram[e + 0] = ND_HDLC_KEY_EMPTY_RX;
+        g_bus.ram[e + 1] = 0;
+        g_bus.ram[e + 2] = (uint16_t)(REC_RX_BUF[i] >> 16);
+        g_bus.ram[e + 3] = (uint16_t)(REC_RX_BUF[i] & 0xFFFFu);
+    }
+    steps(SEQ_INIT, NSTEPS(SEQ_INIT));
+}
+
+static void test_seq_init(void)
+{
+    printf("test_seq_init\n");
+    seq_start();
+    CHECK_EQ(g_bus.ram[REC_PARAM + 6], 0102164, "INITIALIZE wrote back 0102164");
+    CHECK(g_h.maintenance_mode, "start-up leaves the card in maintenance mode");
+    CHECK_EQ(iox_r(R_RTTS), 0101, "after start-up: IOX+12 = 000101 (maintenance forces RTS)");
+}
+
+static void test_seq_send_receive(void)
+{
+    printf("test_seq_send_receive\n");
+    seq_start();
+    steps(SEQ_RX_SETUP, NSTEPS(SEQ_RX_SETUP));
+    CHECK_EQ(g_bus.ram[REC_RX_LIST], ND_HDLC_KEY_EMPTY_RX, "receive list untouched by RECEIVER START");
+    for (int f = 0; f < 3; f++)
+    {
+        put_tx_entry(REC_TX_LIST, ND_HDLC_KEY_TO_TRANSMIT | 3, 4, REC_TX_DATA);
+        g_bus.ram[REC_TX_LIST + 4] = 0;
+        g_bus.ram[REC_TX_DATA + 0] = (uint16_t)((REC_FRAME[f][0] << 8) | REC_FRAME[f][1]);
+        g_bus.ram[REC_TX_DATA + 1] = (uint16_t)((REC_FRAME[f][2] << 8) | REC_FRAME[f][3]);
+        int sent = g_sink.n;
+        steps(SEQ_SEND_START, NSTEPS(SEQ_SEND_START));
+        run(500);
+        CHECK_EQ(g_sink.n, sent + 1, "send: one frame out");
+        CHECK_EQ(g_sink.len[sent], 4, "send: 4 bytes");
+        CHECK(memcmp(g_sink.data[sent], REC_FRAME[f], 4) == 0, "send: bytes");
+        CHECK_EQ(g_bus.ram[REC_TX_LIST], 002403, "send: block marked sent, key 002403");
+        steps(SEQ_SEND_DONE, NSTEPS(SEQ_SEND_DONE));
+
+        CHECK(offer(REC_FRAME[f], 4), "receive: frame taken");
+        uint32_t e = REC_RX_LIST + (uint32_t)f * 4u;
+        CHECK_EQ(g_bus.ram[e], 001403, "receive: key 001403");
+        CHECK_EQ(g_bus.ram[e + 1], 4, "receive: byte count 4");
+        for (int i = 0; i < 4; i++)
+            CHECK_EQ(mem_byte(REC_RX_BUF[f], i), REC_FRAME[f][i], "receive: byte");
+        steps(SEQ_RECEIVE_DONE, NSTEPS(SEQ_RECEIVE_DONE));
+    }
+    CHECK_EQ(g_bus.ram[REC_RX_LIST + 12], ND_HDLC_KEY_EMPTY_RX, "fourth receive entry still empty");
+}
+
 int main(void)
 {
     printf("=== nd_hdlc tests ===\n");
@@ -910,6 +1424,21 @@ int main(void)
     test_receiver_continue_mid_frame_keeps_displacement2();
     test_next_block_check_follows_new_list_pointer();
     test_bus_error();
+    test_reset_state();
+    test_iox_unused_directions();
+    test_iox_pcr_sar_length();
+    test_iox7_iox6();
+    test_iox5_tbmt();
+    test_tbmt_level12();
+    test_tx_active_rts();
+    test_dtr_dsr();
+    test_maintenance_loopback();
+    test_dump_data_module();
+    test_rx_gate_and_rxe();
+    test_rx_status_available();
+    test_two_cards();
+    test_seq_init();
+    test_seq_send_receive();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", g_failures == 0 ? "PASS" : "FAIL");
