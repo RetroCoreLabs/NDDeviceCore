@@ -156,9 +156,25 @@ static void hdlc_reset_card(nd_hdlc *h)
     /* The chip signals: all 0 without a report, then TBMT rises */
     hdlc_sig_power_clear(h);
 
-    /* Modem signal flags and masks */
+    /* Modem signal flags and masks.
+     *
+     * Signal detect, DSR and ready for sending (CTS) are inputs from the line,
+     * not card state: a card reset cannot change them. The modem side reports
+     * each one only when it changes (signal detect only at carrier up), so
+     * zeroing the card's copy lost it for good: after SINTRAN's IOX+11 device
+     * clear (+11 = 000140) IOX+10 never showed signal detect again (000104 /
+     * 001515 instead of 000144 / 001555; nd100x BUGS.md H6, fixed the same
+     * way there). So the card copies the stored line levels back in. With the
+     * line down they are all false and the flags stay 0. This model has no
+     * ring indicator input, so RI stays 0. */
     h->rx_modem_flags = 0;
     h->tx_modem_flags = 0;
+    if (h->m_sd)
+        h->rx_modem_flags |= ND_HDLC_RRTS_SIGNAL_DETECTOR;
+    if (h->m_dsr)
+        h->rx_modem_flags |= ND_HDLC_RRTS_DATA_SET_READY;
+    if (h->m_cts)
+        h->tx_modem_flags |= ND_HDLC_RTTS_READY_FOR_SENDING;
     h->rx_modem_mask = ND_HDLC_RRTS_SIGNAL_DETECTOR | ND_HDLC_RRTS_DATA_SET_READY |
                        ND_HDLC_RRTS_RING_INDICATOR;
     h->tx_modem_mask = ND_HDLC_RTTS_READY_FOR_SENDING;

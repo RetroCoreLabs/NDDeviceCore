@@ -1325,7 +1325,7 @@ static const iox_step SEQ_RX_SETUP[] = {
     {'W', W_RTC, 001734, -1, "+11 <= 001734"},
     {'L', 0, 13, 1, "level 13: receive modem status change"},
     {'I', 0, 13, IDENT1, "IDENT 13"},
-    {'R', R_RRTS, 0, 0000104, "IOX+10 = 000104 (receiver active, DSR)"},
+    {'R', R_RRTS, 0, 0000144, "IOX+10 = 000144 (receiver active, SD, DSR; 000104 before nd100x H6)"},
     {'W', W_RTC, 001734, -1, "+11 <= 001734 again"},
     {'L', 0, 13, 0, "no level 13 after the second 001734"},
 };
@@ -1345,7 +1345,7 @@ static const iox_step SEQ_SEND_DONE[] = {
 static const iox_step SEQ_RECEIVE_DONE[] = {
     {'L', 0, 13, 1, "receive: level 13"},
     {'I', 0, 13, IDENT1, "IDENT 13"},
-    {'R', R_RRTS, 0, 0001515, "receive: IOX+10 = 001515 (data available set, no SD)"},
+    {'R', R_RRTS, 0, 0001555, "receive: IOX+10 = 001555 (data available, SD; 001515 before nd100x H6)"},
     {'W', W_RTC, 001734, -1, "+11 <= 001734"},
     {'L', 0, 13, 0, "no level 13 after the re-arm"},
 };
@@ -1372,6 +1372,33 @@ static void test_seq_init(void)
     CHECK_EQ(g_bus.ram[REC_PARAM + 6], 0102164, "INITIALIZE wrote back 0102164");
     CHECK(g_h.maintenance_mode, "start-up leaves the card in maintenance mode");
     CHECK_EQ(iox_r(R_RTTS), 0101, "after start-up: IOX+12 = 000101 (maintenance forces RTS)");
+}
+
+/* nd100x BUGS.md H6: SINTRAN's IOX+11 device clear (+11 = 000140) resets the
+ * card, but signal detect and DSR are line inputs a card-side clear cannot
+ * change. After the clear the card shows the stored line state again: +10
+ * keeps SD + DSR and the receiver set-up read is 000144. A line that is down
+ * stays without signal detect. */
+static void test_device_clear_keeps_carrier(void)
+{
+    printf("test_device_clear_keeps_carrier\n");
+    seq_start();
+    CHECK_EQ(iox_r(R_RRTS) & 0140, 0140,
+             "after +11 = 000140 on a connected line: IOX+10 still shows SD + DSR");
+
+    seq_start();
+    iox_w(W_RTC, 000100);
+    iox_w(W_DMAA, 0121416);
+    iox_w(W_DMAC, 001000);
+    run(200);
+    iox_w(W_RTC, 001734);
+    CHECK(g_h.base.interrupt_bits & (1u << 13), "receiver set-up: level 13");
+    CHECK_EQ(iox_r(R_RRTS), 0000144, "receiver set-up: IOX+10 = 000144 (receiver active, SD, DSR)");
+
+    rig_line(false);
+    iox_w(W_RTC, 000100);
+    iox_w(W_RTC, 000140);
+    CHECK_EQ(iox_r(R_RRTS) & 040, 0, "line down: signal detect stays 0 after the device clear");
 }
 
 static void test_seq_send_receive(void)
@@ -1438,6 +1465,7 @@ int main(void)
     test_two_cards();
     test_seq_init();
     test_seq_send_receive();
+    test_device_clear_keeps_carrier();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", g_failures == 0 ? "PASS" : "FAIL");

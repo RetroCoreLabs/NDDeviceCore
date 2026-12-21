@@ -60,8 +60,10 @@ sync/flag-received and data-available pins (DMA traffic never raised them).
   0. SINTRAN K writes 000140 at start-up and never 0, so the whole session runs in
   maintenance mode with request to send forced. Whether real hardware does this:
   NOT VERIFIED.
-- The IOX+11 device clear zeroes the stored modem flags, so signal detect is
-  missing from IOX+10 afterwards (001515 after a frame has no signal-detect bit).
+- The IOX+11 device clear resets the card but copies the stored line levels (signal
+  detect, DSR, ready for sending) back in, so on a connected line IOX+10 keeps signal
+  detect (000144 at receiver set-up, 001555 after a frame). Before nd100x BUGS.md H6
+  was fixed the clear zeroed them (000104, 001515).
 - Transmitter active stays set after a DMA send (IOX+12 = 007505).
 - DMA DEVICE CLEAR clears mode, sync and transmitter control.
 - After each frame the DMA receiver sets data available (IOX+10 bit 0); the code
