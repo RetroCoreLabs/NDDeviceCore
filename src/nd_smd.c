@@ -116,7 +116,7 @@ typedef struct
     uint32_t spt;      /* sectors per track (SPT)   */
     uint32_t cylinders;/* maximum cylinder count    */
     bool     is_default; /* the layout a file of this size class gets */
-    uint64_t bytes;      /* total data capacity                       */
+    uint32_t bytes;      /* total data capacity, all under 4 GB       */
 } smd_geometry;
 
 /* The capacity is worked out here, by the compiler: the search through the
@@ -124,7 +124,7 @@ typedef struct
  * the ND-100 waits 8 us for that write to be answered. */
 #define SMD_LAYOUT(heads, spt, cylinders, is_default) \
     { (heads), (spt), (cylinders), (is_default),      \
-      (uint64_t)(heads) * (spt) * (cylinders) * ND_SMD_SECTOR_BYTES }
+      (uint32_t)(heads) * (spt) * (cylinders) * ND_SMD_SECTOR_BYTES }
 
 /* The SINTRAN layouts, nd100x smd_layouts (disk_smd.c), in its order.
  * is_default marks the one layout used for a file of that size class when the
@@ -190,7 +190,8 @@ static const smd_geometry *smd_layout_for_size(uint64_t image_bytes)
 {
     size_t i;
     const smd_geometry *best = &SMD_GEO_75MB;
-    uint64_t best_size = 0;
+    uint32_t best_size = 0;
+    uint32_t size32;
 
     if (image_bytes > 0x1000000u && image_bytes <= 0x2000000u)
         return &SMD_GEO_150MB;
@@ -201,17 +202,18 @@ static const smd_geometry *smd_layout_for_size(uint64_t image_bytes)
     if (image_bytes >= 0x33900000u)
         return &SMD_GEO_825MB;
 
+    /* Rules 2 and 3 in one walk, in 32 bits (every larger file has left above):
+     * a seek does this inside the register write. */
+    size32 = (uint32_t)image_bytes;
     for (i = 0; i < SMD_LAYOUT_COUNT; i++)
     {
-        uint64_t size = SMD_LAYOUTS[i].bytes;
-        if (image_bytes >= size && image_bytes <= size + 4096u)
-            return &SMD_LAYOUTS[i];
-    }
+        const uint32_t size = SMD_LAYOUTS[i].bytes;
 
-    for (i = 0; i < SMD_LAYOUT_COUNT; i++)
-    {
-        uint64_t size = SMD_LAYOUTS[i].bytes;
-        if (SMD_LAYOUTS[i].is_default && size <= image_bytes && size > best_size)
+        if (size > size32)
+            continue;
+        if (size32 - size <= 4096u)
+            return &SMD_LAYOUTS[i];
+        if (SMD_LAYOUTS[i].is_default && size > best_size)
         {
             best = &SMD_LAYOUTS[i];
             best_size = size;
