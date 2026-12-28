@@ -133,15 +133,22 @@ typedef struct
     uint32_t spt;        /* sectors per track                        */
     uint32_t layout_cyl; /* cylinders the size rule counts           */
     uint32_t drive_cyl;  /* cylinders the drive has                  */
+    uint64_t bytes;      /* full size, by layout_cyl                 */
 } wd_geometry;
 
+/* The size is worked out by the compiler, not at every GO: see SMD_LAYOUT in
+ * nd_smd.c. */
+#define WD_LAYOUT(heads, spt, layout_cyl, drive_cyl) \
+    { (heads), (spt), (layout_cyl), (drive_cyl),     \
+      (uint64_t)(layout_cyl) * (heads) * (spt) * ND_WD_SECTOR_BYTES }
+
 static const wd_geometry WD_GEOMETRY[] = {
-    { 3, 12,  384,  384 }, /* DT014, DISC-14MB                          */
-    { 3, 12,  605,  605 }, /* DT021, DISC-21MB                          */
-    { 3,  9,  830,  830 }, /* DT023, DISC-23MB                          */
-    { 3,  9, 1022, 1022 }, /* DT028, DISC-28MB                          */
-    { 6,  9,  830,  830 }, /* DT045, Micropolis 1304                    */
-    { 8,  9, 1022, 1024 }  /* DT074, Micropolis 1325 - the DISC-74-1    */
+    WD_LAYOUT(3, 12,  384,  384), /* DT014, DISC-14MB                          */
+    WD_LAYOUT(3, 12,  605,  605), /* DT021, DISC-21MB                          */
+    WD_LAYOUT(3,  9,  830,  830), /* DT023, DISC-23MB                          */
+    WD_LAYOUT(3,  9, 1022, 1022), /* DT028, DISC-28MB                          */
+    WD_LAYOUT(6,  9,  830,  830), /* DT045, Micropolis 1304                    */
+    WD_LAYOUT(8,  9, 1022, 1024)  /* DT074, Micropolis 1325 - the DISC-74-1    */
 };
 #define WD_GEOMETRY_COUNT (sizeof(WD_GEOMETRY) / sizeof(WD_GEOMETRY[0]))
 #define WD_GEOMETRY_1325  (WD_GEOMETRY_COUNT - 1u)
@@ -152,10 +159,15 @@ static void wd_select_geometry(nd_winchester *w, uint64_t image_bytes)
     const wd_geometry *chosen = &WD_GEOMETRY[WD_GEOMETRY_1325];
     uint64_t best = 0;
 
+    /* Only when the size is a new one: see smd_select_geometry in nd_smd.c. */
+    if (w->geo_heads != 0u && image_bytes == w->geo_image_bytes)
+        return;
+    w->geo_image_bytes = image_bytes;
+
     for (i = 0; i < WD_GEOMETRY_COUNT; i++)
     {
         const wd_geometry *g = &WD_GEOMETRY[i];
-        uint64_t size = (uint64_t)g->layout_cyl * g->heads * g->spt * ND_WD_SECTOR_BYTES;
+        uint64_t size = g->bytes;
 
         /* at most 2% above the file */
         if (size <= image_bytes + image_bytes / 50u && size > best)
@@ -1361,7 +1373,8 @@ static void wd_reset(nd_device *dev)
     w->mem_addr      = 0;
     w->position      = 0;
     w->words_left    = 0;
-    w->geo_heads     = 0;
+    w->geo_image_bytes = 0;
+    w->geo_heads     = 0;      /* 0: none chosen yet */
     w->geo_spt       = 0;
     w->geo_max_cyl   = 0;
     w->geo_bps       = ND_WD_SECTOR_BYTES;

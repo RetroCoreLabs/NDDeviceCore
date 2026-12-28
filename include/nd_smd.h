@@ -356,6 +356,7 @@ typedef struct nd_smd
     uint32_t test_index;          /**< test mode: next pattern word number    */
     uint32_t end_delay;           /**< ticks before END_PENDING may end       */
     uint32_t search_ticks;        /**< M6: ticks searched so far              */
+    uint64_t geo_image_bytes;     /**< the unit size the geometry is for      */
     uint32_t geo_heads;           /**< heads per cylinder (from unit size)    */
     uint32_t geo_spt;             /**< sectors per track                      */
     uint32_t geo_max_cyl;         /**< maximum cylinder count                 */

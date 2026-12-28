@@ -359,6 +359,7 @@ typedef struct nd_winchester
     uint32_t mem_addr;            /**< running ND word address               */
     uint64_t position;            /**< running BYTE position in the media    */
     uint32_t words_left;          /**< words still to move                   */
+    uint64_t geo_image_bytes;     /**< the unit size the geometry is for     */
     uint32_t geo_heads;           /**< heads per cylinder                    */
     uint32_t geo_spt;             /**< sectors per track                     */
     uint32_t geo_max_cyl;         /**< maximum cylinder count                */

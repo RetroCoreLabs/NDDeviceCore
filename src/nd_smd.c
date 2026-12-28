@@ -116,7 +116,15 @@ typedef struct
     uint32_t spt;      /* sectors per track (SPT)   */
     uint32_t cylinders;/* maximum cylinder count    */
     bool     is_default; /* the layout a file of this size class gets */
+    uint64_t bytes;      /* total data capacity                       */
 } smd_geometry;
+
+/* The capacity is worked out here, by the compiler: the search through the
+ * table runs inside the register write that starts a command, and on the bus
+ * the ND-100 waits 8 us for that write to be answered. */
+#define SMD_LAYOUT(heads, spt, cylinders, is_default) \
+    { (heads), (spt), (cylinders), (is_default),      \
+      (uint64_t)(heads) * (spt) * (cylinders) * ND_SMD_SECTOR_BYTES }
 
 /* The SINTRAN layouts, nd100x smd_layouts (disk_smd.c), in its order.
  * is_default marks the one layout used for a file of that size class when the
@@ -136,33 +144,27 @@ typedef struct
  * (1024 cylinders) as drives this controller takes, and an image of exactly
  * their size cannot get their geometry. */
 static const smd_geometry SMD_LAYOUTS[] = {
-    {  5, 18,  411, true  }, /* DT037   38 MB                  */
-    {  5, 18,  823, true  }, /* DT075   75 MB                  */
-    { 10, 17,  823, false }, /* DT135   140MB-S                */
-    { 10, 18,  823, true  }, /* DT140   150 MB (140MB-F)       */
-    { 19, 18,  823, true  }, /* DT288   288MB-R                */
-    { 24, 17,  711, false }, /* DT285   288MB-S                */
-    { 24, 18,  711, false }, /* DT300   288MB-F                */
-    { 24, 26,  711, true  }, /* DT450   450MB-S (515 MB FSD)   */
-    { 24, 27,  711, false }, /* DT460   450MB-F                */
-    { 10, 26, 1217, false }, /* DT310   288MB-E                */
-    { 19, 31,  760, false }, /* DT470   450MB-N                */
-    { 10, 35,  823, false }  /* DT290   288MB-N                */
+    SMD_LAYOUT( 5, 18,  411, true),    /* DT037   38 MB                  */
+    SMD_LAYOUT( 5, 18,  823, true),    /* DT075   75 MB                  */
+    SMD_LAYOUT(10, 17,  823, false),   /* DT135   140MB-S                */
+    SMD_LAYOUT(10, 18,  823, true),    /* DT140   150 MB (140MB-F)       */
+    SMD_LAYOUT(19, 18,  823, true),    /* DT288   288MB-R                */
+    SMD_LAYOUT(24, 17,  711, false),   /* DT285   288MB-S                */
+    SMD_LAYOUT(24, 18,  711, false),   /* DT300   288MB-F                */
+    SMD_LAYOUT(24, 26,  711, true),    /* DT450   450MB-S (515 MB FSD)   */
+    SMD_LAYOUT(24, 27,  711, false),   /* DT460   450MB-F                */
+    SMD_LAYOUT(10, 26, 1217, false),   /* DT310   288MB-E                */
+    SMD_LAYOUT(19, 31,  760, false),   /* DT470   450MB-N                */
+    SMD_LAYOUT(10, 35,  823, false)    /* DT290   288MB-N                */
 };
 #define SMD_LAYOUT_COUNT (sizeof(SMD_LAYOUTS) / sizeof(SMD_LAYOUTS[0]))
 
 /* The fixed layouts the old size windows give (nd100x DISK_75_MB, DISK_150_MB,
  * DISK_288_MB, DISK_825_MB). */
-static const smd_geometry SMD_GEO_75MB  = {  5, 18,  823, true };
-static const smd_geometry SMD_GEO_150MB = { 10, 18,  823, true };
-static const smd_geometry SMD_GEO_288MB = { 19, 18,  823, true };
-static const smd_geometry SMD_GEO_825MB = { 16, 44, 1024, false };
-
-/* Total data capacity in bytes for a geometry entry (heads*spt*cyl*1024). */
-static uint64_t smd_geometry_bytes(const smd_geometry *g)
-{
-    return (uint64_t)g->heads * g->spt * g->cylinders * ND_SMD_SECTOR_BYTES;
-}
+static const smd_geometry SMD_GEO_75MB  = SMD_LAYOUT( 5, 18,  823, true);
+static const smd_geometry SMD_GEO_150MB = SMD_LAYOUT(10, 18,  823, true);
+static const smd_geometry SMD_GEO_288MB = SMD_LAYOUT(19, 18,  823, true);
+static const smd_geometry SMD_GEO_825MB = SMD_LAYOUT(16, 44, 1024, false);
 
 /* The layout for an image of 'image_bytes'. Ported from nd100x
  * smd_disk_type_for_size, in its order:
@@ -201,14 +203,14 @@ static const smd_geometry *smd_layout_for_size(uint64_t image_bytes)
 
     for (i = 0; i < SMD_LAYOUT_COUNT; i++)
     {
-        uint64_t size = smd_geometry_bytes(&SMD_LAYOUTS[i]);
+        uint64_t size = SMD_LAYOUTS[i].bytes;
         if (image_bytes >= size && image_bytes <= size + 4096u)
             return &SMD_LAYOUTS[i];
     }
 
     for (i = 0; i < SMD_LAYOUT_COUNT; i++)
     {
-        uint64_t size = smd_geometry_bytes(&SMD_LAYOUTS[i]);
+        uint64_t size = SMD_LAYOUTS[i].bytes;
         if (SMD_LAYOUTS[i].is_default && size <= image_bytes && size > best_size)
         {
             best = &SMD_LAYOUTS[i];
@@ -218,11 +220,19 @@ static const smd_geometry *smd_layout_for_size(uint64_t image_bytes)
     return best;
 }
 
-/* Choose the geometry for a unit of the given image size and cache it on s. */
+/* Choose the geometry for a unit of the given image size and cache it on s.
+ * It depends on the size alone, so the table is searched only when the size is
+ * not the one of the last command (another unit, another pack): the search is
+ * over 2 us on the RP2350, in the register write that starts the command. */
 static void smd_select_geometry(nd_smd *s, uint64_t image_bytes)
 {
-    const smd_geometry *chosen = smd_layout_for_size(image_bytes);
+    const smd_geometry *chosen;
 
+    if (s->geo_heads != 0u && image_bytes == s->geo_image_bytes)
+        return;
+
+    chosen = smd_layout_for_size(image_bytes);
+    s->geo_image_bytes = image_bytes;
     s->geo_heads   = chosen->heads;
     s->geo_spt     = chosen->spt;
     s->geo_max_cyl = chosen->cylinders;
@@ -1688,7 +1698,8 @@ static void smd_reset(nd_device *dev)
     s->fmt_tracks_left = 0;
     s->fmt_cylinder = 0;
     s->fmt_head = 0;
-    s->geo_heads = 0;
+    s->geo_image_bytes = 0;
+    s->geo_heads = 0;      /* 0: none chosen yet */
     s->geo_spt = 0;
     s->geo_max_cyl = 0;
     s->geo_bps = ND_SMD_SECTOR_BYTES;

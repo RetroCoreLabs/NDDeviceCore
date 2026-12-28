@@ -1246,6 +1246,14 @@ static void test_geometry_by_size(void)
     rig_run(&r);
     CHECK(r.smd.geo_heads == 10u, "150 MB padded: still 10 heads");
 
+    /* Another pack in the same drive: the controller keeps the geometry of the
+     * last command only as long as the size is the same. */
+    r.store.size[0] = 75847680u;
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    CHECK(r.smd.geo_heads == 5u, "150 MB pack changed for a 75 MB one: 5 heads");
+
     /* nd100x's old size window: more than 16 MiB up to 32 MiB is the 150 MB
      * layout (smd_disk_type_for_size). It used to be the smallest entry. */
     rig_init(&r, 0);
