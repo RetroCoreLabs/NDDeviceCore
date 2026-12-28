@@ -1776,8 +1776,8 @@ static void test_transfer_ends_later(void)
         CHECK(st & ST_ACTIVE, "active straight after the GO");
         CHECK(!(st & ST_READY), "b3 drops at the GO");
     }
-    CHECK_EQ(r.smd.phase, ND_SMD_PHASE_END_PENDING, "zero words: waiting to end");
     rig_ticks(&r, ND_SMD_END_DELAY_TICKS - 1u);
+    CHECK_EQ(r.smd.phase, ND_SMD_PHASE_END_PENDING, "zero words: waiting to end");
     CHECK(r.smd.active, "still active one tick before the end delay");
     CHECK_EQ(r.dev->interrupt_bits, 0, "no interrupt before the end");
     rig_tick(&r);
@@ -1996,16 +1996,20 @@ static void test_error_interrupt_rule(void)
     rig_init(&r, 0);
     smd_program(&r, 0, 0, 0, 5, 0, 0);          /* head 5: address mismatch */
     smd_go(&r, 0, ND_SMD_OP_READ, CW_ERR_INT);
+    rig_run(&r);
+    CHECK(!r.smd.active && r.smd.address_mismatch, "head 5: ended in error");
     CHECK_EQ(r.dev->interrupt_bits, 0, "error end, bit 1 only: no interrupt (nd100x)");
 
     rig_init(&r, 0);
     smd_program(&r, 0, 0, 0, 5, 0, 0);
     smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
     CHECK_EQ(r.dev->interrupt_bits, 0, "error end, neither bit: no interrupt");
 
     rig_init(&r, 0);
     smd_program(&r, 0, 0, 0, 5, 0, 0);
     smd_go(&r, 0, ND_SMD_OP_READ, CW_INT_EN);
+    rig_run(&r);
     CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "error end, bit 0 only: end interrupt");
 
     rig_init(&r, 0);
@@ -2359,6 +2363,130 @@ static void test_write_format(void)
     CHECK_EQ(r.smd.format_count, 1, "master clear keeps the format table");
 }
 
+/* The bus write that starts a data transfer only takes the registers over:
+ * nothing is asked of the disc or of memory in it, and tick() starts one thing
+ * at a time. A real bus waits 8 us for the write and for a read after it. */
+static void test_start_in_steps(void)
+{
+    static const nd_smd_op ops[] = { ND_SMD_OP_READ, ND_SMD_OP_WRITE,
+                                     ND_SMD_OP_READ_PARITY, ND_SMD_OP_COMPARE };
+    static rig r;
+    unsigned i;
+    printf("test_start_in_steps\n");
+
+    for (i = 0; i < sizeof(ops) / sizeof(ops[0]); i++)
+    {
+        unsigned ticks = 0;
+        uint16_t st;
+
+        rig_init(&r, 0);
+        smd_program(&r, 0, 100, 0, 0, 1, 512);
+        smd_go(&r, 0, ops[i], CW_INT_EN);
+        CHECK(nd_dma_engine_idle(&r.eng) && nd_storage_queue_idle(&r.queue),
+              "the write starts no DMA and no disc access");
+        CHECK_EQ(r.smd.geo_heads, 0, "the write does not search the disc table");
+        st = rreg(&r, R_STATUS);
+        CHECK((st & ST_ACTIVE) && !(st & ST_READY), "active, not finished, at once");
+        while (nd_dma_engine_idle(&r.eng) && nd_storage_queue_idle(&r.queue) &&
+               ticks < 20u)
+        {
+            r.dev->vt->tick(r.dev);
+            ticks++;
+        }
+        CHECK_EQ(ticks, 3, "layout, check, run: three ticks");
+
+        /* What the registers held at the GO is what counts. */
+        wreg(&r, R_LOAD_WC, 7);
+        CHECK(r.smd.illegal_load, "a register load meanwhile is an illegal load");
+        rig_run(&r);
+        CHECK(!r.smd.active, "the transfer ends");
+        CHECK_EQ(r.smd.core_address, 612, "all 512 words counted");
+    }
+
+    /* Seeks and the like stay in the write (DISC-TEMA reads on-cylinder 0
+     * straight after them). */
+    rig_init(&r, 0);
+    smd_program(&r, 0, 0, 3, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_INITIATE_SEEK, 0);
+    CHECK(!(rreg(&r, R_STATUS) & (ST_ONCYL | ST_ACTIVE)), "M4 is done in the write");
+}
+
+/* A device clear between the write and any of the steps: the command is gone,
+ * nothing of it happens later, and the next one works. */
+static void test_device_clear_while_starting(void)
+{
+    static rig r;
+    unsigned n;
+    printf("test_device_clear_while_starting\n");
+
+    for (n = 0; n < 3u; n++)
+    {
+        rig_init(&r, 0);
+        smd_program(&r, 0, 100, 0, 0, 1, 512);
+        smd_go(&r, 0, ND_SMD_OP_READ, CW_INT_EN);
+        rig_ticks(&r, n);
+        wreg(&r, R_CONTROL, CW_DEVCLEAR);
+        rig_ticks(&r, 100);
+        CHECK(!r.smd.active, "cleared");
+        CHECK_EQ(r.store.reads, 0, "nothing read from the disc");
+        CHECK_EQ(r.dev->interrupt_bits, 0, "no interrupt from the cleared command");
+        smd_program(&r, 0, 100, 0, 0, 1, 512);
+        smd_go(&r, 0, ND_SMD_OP_READ, CW_INT_EN);
+        rig_run(&r);
+        CHECK_EQ(r.store.reads, 1, "the next command reads");
+        CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "and interrupts");
+    }
+}
+
+/* With a reformatted track on the pack every sector of a transfer is looked for,
+ * one a tick, on to the next head: the bad one is found wherever it is. */
+static void test_field_search_one_a_tick(void)
+{
+    static rig r;
+    unsigned ticks = 0;
+    uint32_t f;
+    nd_smd_track_format *t;
+    printf("test_field_search_one_a_tick\n");
+
+    rig_init(&r, 0);
+    smd_program(&r, 0, 100, 0, 0, 0, 512);      /* one command to set the layout */
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+
+    /* Cylinder 0, head 1: sector 2 has another number. */
+    t = &r.smd.formats[0];
+    t->unit = 0;
+    t->head = 1;
+    t->cylinder = 0;
+    for (f = 0; f < ND_SMD_MAX_SECTORS_PER_TRACK; f++)
+    {
+        t->field[f][0] = 0;
+        t->field[f][1] = (uint16_t)((1u << 8) | (f == 2u ? 99u : f));
+    }
+    r.smd.format_count = 1;
+
+    /* From head 0 sector 0, as far as the sector before it: found. */
+    smd_program(&r, 0, 100, 0, 0, 0, (r.smd.geo_spt + 2u) * 512u);
+    smd_go(&r, 0, ND_SMD_OP_READ_PARITY, 0);
+    rig_run(&r);
+    CHECK(!(rreg(&r, R_STATUS) & ST_ADDR_MISMATCH), "up to the bad sector: no error");
+
+    /* One more sector: address mismatch, after one tick a sector. */
+    r.store.reads = 0;
+    smd_program(&r, 0, 100, 0, 0, 0, (r.smd.geo_spt + 3u) * 512u);
+    smd_go(&r, 0, ND_SMD_OP_READ_PARITY, 0);
+    rig_ticks(&r, 2);                           /* layout, check */
+    while (r.smd.phase == ND_SMD_PHASE_START_FIELDS && ticks < 1000u)
+    {
+        rig_tick(&r);
+        ticks++;
+    }
+    CHECK_EQ(ticks, r.smd.geo_spt + 3u, "one sector a tick");
+    rig_run(&r);
+    CHECK(rreg(&r, R_STATUS) & ST_ADDR_MISMATCH, "the bad sector: address mismatch");
+    CHECK_EQ(r.store.reads, 0, "nothing read");
+}
+
 int main(void)
 {
     printf("=== NDDeviceCore: SMD DISC CONTROLLER (15MHz) ===\n");
@@ -2406,6 +2534,9 @@ int main(void)
     test_test_mode();
     test_long_mode();
     test_write_format();
+    test_start_in_steps();
+    test_device_clear_while_starting();
+    test_field_search_one_a_tick();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");

@@ -197,8 +197,12 @@ void     nd_dma_media_store(void *requester, nd_dma_request *req, uint32_t index
  * exactly like ND_DMA_MASTER's per-word handshake. NEVER blocks. Call it every
  * tick from the core-1 bus loop / the sim. Fires on_complete for a request that
  * finishes on this tick.
+ *
+ * @return true if a request finished on this tick, so its on_complete has run -
+ *         which may be much more work than moving a word. A caller that has to
+ *         look at the bus often does nothing more in that round.
  */
-void nd_dma_engine_tick(nd_dma_engine *e);
+bool nd_dma_engine_tick(nd_dma_engine *e);
 
 /** True when nothing is active or queued. */
 bool nd_dma_engine_idle(const nd_dma_engine *e);

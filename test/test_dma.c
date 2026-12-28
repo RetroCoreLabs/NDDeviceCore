@@ -339,15 +339,19 @@ static void test_arbitration_two_devices(void)
     /* Tick one at a time; until A is done, B must not have advanced at all. */
     int guard = 0;
     bool violated = false;
+    bool wrong_return = false;
     while (!nd_dma_engine_idle(&e) && guard < 100000)
     {
-        nd_dma_engine_tick(&e);
+        int before = g_order_len;
+        if (nd_dma_engine_tick(&e) != (g_order_len != before))
+            wrong_return = true;
         guard++;
         if (!rA.done && (rB._index != 0 || rB.done))
             violated = true;    /* B moved while A still running -> two masters */
     }
 
     CHECK(!violated, "B never advances while A is active (single master)");
+    CHECK(!wrong_return, "tick says true exactly when a completion ran");
     CHECK(rA.done && rB.done, "both completed");
     CHECK_EQ(g_order_len, 2, "two completions");
     CHECK_EQ(g_order[0], 0, "A completed first (FIFO)");

@@ -113,21 +113,21 @@ static void finish_head(nd_dma_engine *e, bool error)
         req->on_complete(req->requester, req);
 }
 
-void nd_dma_engine_tick(nd_dma_engine *e)
+bool nd_dma_engine_tick(nd_dma_engine *e)
 {
     if (e == NULL)
-        return;
+        return false;
 
     nd_dma_request *req = e->_head;   /* the active request is always the head */
     if (req == NULL)
-        return;                       /* nothing queued */
+        return false;                       /* nothing queued */
 
     /* A zero-word request finishes with no bus cycle - it only exists to route
      * an ordered completion. */
     if (req->word_count == 0)
     {
         finish_head(e, false);
-        return;
+        return true;
     }
 
     if (!e->_inflight)
@@ -162,7 +162,7 @@ void nd_dma_engine_tick(nd_dma_engine *e)
             {
                 /* Bus error/timeout ends the whole request immediately. */
                 finish_head(e, true);
-                return;
+                return true;
             }
 
             if (req->dir == ND_DMA_FROM_MEMORY)
@@ -177,11 +177,12 @@ void nd_dma_engine_tick(nd_dma_engine *e)
             if (req->_index >= req->word_count)
             {
                 finish_head(e, false);
-                return;
+                return true;
             }
         }
         /* Not acked yet - poll again next tick. */
     }
+    return false;
 }
 
 bool nd_dma_engine_idle(const nd_dma_engine *e)

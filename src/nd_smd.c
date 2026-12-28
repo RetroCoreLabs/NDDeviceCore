@@ -223,7 +223,7 @@ static const smd_geometry *smd_layout_for_size(uint64_t image_bytes)
 /* Choose the geometry for a unit of the given image size and cache it on s.
  * It depends on the size alone, so the table is searched only when the size is
  * not the one of the last command (another unit, another pack): the search is
- * over 2 us on the RP2350, in the register write that starts the command. */
+ * over 2 us on the RP2350. */
 static void smd_select_geometry(nd_smd *s, uint64_t image_bytes)
 {
     const smd_geometry *chosen;
@@ -545,57 +545,41 @@ static void smd_store_track_format(nd_smd *s, uint8_t unit, uint32_t cylinder,
     }
 }
 
-/* Does every sector of a transfer find its address on the track? A transfer
- * runs over 'count' sectors from cylinder/head/sector, going on to the next
- * head at the end of a track. On a track with the natural fields every address
+/* Does this sector find its address on the track? On a track with the natural fields every address
  * is there. On a reformatted one the controller looks for a sector whose field
  * holds the wanted address and, finding none, ends with address mismatch
  * (status b8). ND-11.020.01 sec 3.3.1 phase 2; ported from nd100x
- * smd_address_fields_found. */
-static bool smd_address_fields_found(nd_smd *s, uint8_t unit, uint32_t cylinder,
-                                     uint32_t head, uint32_t sector, uint32_t count)
+ * smd_address_fields_found, which looks at all sectors of a transfer in one go:
+ * here smd_start_fields goes through them. */
+static bool smd_address_field_found(nd_smd *s, uint8_t unit, uint32_t cylinder,
+                                    uint32_t head, uint32_t sector)
 {
-    uint32_t n;
+    const nd_smd_track_format *t = smd_find_track_format(s, unit, cylinder, head);
+    uint32_t f;
 
-    if (s->format_count == 0u)
+    if (t == NULL)
         return true;
-
-    for (n = 0; n < count; n++)
-    {
-        const nd_smd_track_format *t = smd_find_track_format(s, unit, cylinder, head);
-        if (t != NULL)
-        {
-            bool found = false;
-            uint32_t f;
-            for (f = 0; f < s->geo_spt && f < ND_SMD_MAX_SECTORS_PER_TRACK; f++)
-            {
-                if (t->field[f][0] == (uint16_t)cylinder &&
-                    t->field[f][1] == (uint16_t)((head << 8) | sector))
-                {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found)
-                return false;
-        }
-        if (++sector >= s->geo_spt)
-        {
-            sector = 0;
-            if (++head >= s->geo_heads)
-            {
-                head = 0;
-                cylinder++;
-            }
-        }
-    }
-    return true;
+    for (f = 0; f < s->geo_spt && f < ND_SMD_MAX_SECTORS_PER_TRACK; f++)
+        if (t->field[f][0] == (uint16_t)cylinder &&
+            t->field[f][1] == (uint16_t)((head << 8) | sector))
+            return true;
+    return false;
 }
 
 /* --- forward decls of the phase submitters ----------------------------- */
 static void smd_dma_complete(void *requester, nd_dma_request *req);
 static void smd_storage_complete(void *requester, nd_storage_request *req);
 static void smd_start_chunk(nd_smd *s);
+static void smd_start_step(nd_smd *s);
+
+/* A GO has been taken and its operation has not begun yet. */
+static bool smd_is_starting(const nd_smd *s)
+{
+    return s->phase == ND_SMD_PHASE_START_DISC   ||
+           s->phase == ND_SMD_PHASE_START_CHECK  ||
+           s->phase == ND_SMD_PHASE_START_FIELDS ||
+           s->phase == ND_SMD_PHASE_START_RUN;
+}
 
 /* CHS -> LBA. DIVERGENCE: uses S as-is (NOT S-1), deliberate per the oracle's
  * own comment - on this "big disk" driver sector 0 is the start sector. The
@@ -904,21 +888,19 @@ static void smd_start_format_fetch(nd_smd *s)
 
 /* ExecuteGO: the guest has loaded Core Address / Word Count / Block Address and
  * just wrote a control word with bit 2 (active), on a selected unit with a pack
- * mounted (smd_write_control_word checked that). Mirrors nd100x execute_go, in
- * its order: per-operation status bits, geometry, CHS->LBA, address check,
- * write protect, address fields, then the operation. */
-static void smd_execute_go(nd_smd *s)
+ * mounted (smd_write_control_word checked that). The IOX write only takes the
+ * registers over; the controller is active, so they cannot be loaded before the
+ * operation ends. The rest is a chain of steps (see nd_smd_phase): geometry,
+ * CHS->LBA, address check, write protect, address fields, then the operation -
+ * nd100x execute_go, in its order.
+ *
+ * For a data transfer (M0-M3) tick() takes one step at a time: together they are
+ * several us on the RP2350, and a program sees the controller active for longer
+ * than that anyway. Every other operation takes its steps right here, as nd100x
+ * does: DISC-TEMA reads the status straight after a seek and expects
+ * on-cylinder to have dropped. */
+static void smd_execute_go(nd_smd *s, uint64_t image_bytes, bool read_only)
 {
-    uint64_t image_bytes = 0;
-    bool attached = false;
-    bool read_only = false;
-    int sector, head, cylinder;
-    long lba, max_lba;
-    uint64_t position, max_position;
-    uint32_t word_count;
-    uint8_t unit_bit;
-    bool transfer;
-
     /* b12 reports on THIS operation. */
     s->abnormal_completion = false;
 
@@ -932,22 +914,37 @@ static void smd_execute_go(nd_smd *s)
      * on everything after it (nd100x execute_go). */
     s->time_out = false;
 
-    (void)smd_unit_info(s, s->selected_unit, &image_bytes, &read_only, &attached);
-
-    /* Detect geometry from the unit's image size (nd100x rule, see above). */
-    smd_select_geometry(s, image_bytes);
-
     s->unit = s->selected_unit;
     s->op   = s->device_operation;
-    unit_bit = (uint8_t)(1u << s->unit);
-    transfer = (s->op <= ND_SMD_OP_COMPARE);
 
     /* CHS latched into the "active" disk fields when GO was written. */
-    sector   = s->block_address_i & 0xFF;
-    head     = (s->block_address_i >> 8) & 0xFF;
-    cylinder = s->block_address_ii;
+    s->start_image_bytes = image_bytes;
+    s->start_read_only   = read_only;
+    s->start_sector      = (uint32_t)s->block_address_i & 0xFFu;
+    s->start_head        = ((uint32_t)s->block_address_i >> 8) & 0xFFu;
+    s->start_cylinder    = (uint32_t)s->block_address_ii;
 
-    lba      = smd_chs_to_lba(s, cylinder, head, sector);
+    s->mem_addr   = ((uint32_t)s->core_address_hi << 16) | s->core_address;
+    s->words_left = ((uint32_t)s->word_counter_hi << 16) | s->word_counter;
+    s->test_index = 0;
+    s->end_delay  = ND_SMD_END_DELAY_TICKS;   /* counted from the GO */
+
+    s->phase = ND_SMD_PHASE_START_DISC;
+    if (s->op > ND_SMD_OP_COMPARE)
+        while (smd_is_starting(s))
+            smd_start_step(s);
+}
+
+/* START_CHECK: is the command possible on this disc? */
+static void smd_start_check(nd_smd *s)
+{
+    long lba, max_lba;
+    uint64_t position, max_position;
+    const uint8_t unit_bit = (uint8_t)(1u << s->unit);
+    const bool transfer = (s->op <= ND_SMD_OP_COMPARE);
+
+    lba      = smd_chs_to_lba(s, (int)s->start_cylinder, (int)s->start_head,
+                              (int)s->start_sector);
     position = (uint64_t)lba * s->geo_bps;
 
     /* Only a transfer (M0-M3) consumes the unit's seek-complete condition: "the
@@ -970,9 +967,9 @@ static void smd_execute_go(nd_smd *s)
 
     if (!s->test_mode &&
         (position > max_position ||
-         (uint32_t)cylinder >= s->geo_max_cyl ||
-         (uint32_t)head >= s->geo_heads ||
-         (uint32_t)sector >= s->geo_spt))
+         s->start_cylinder >= s->geo_max_cyl ||
+         s->start_head >= s->geo_heads ||
+         s->start_sector >= s->geo_spt))
     {
         s->address_mismatch = true;
         /* DISC-TEMA (Read-Seek-Condition test): an illegal block address must
@@ -993,7 +990,7 @@ static void smd_execute_go(nd_smd *s)
      * completion, which would HANG the guest. We follow the nd100x C reference
      * instead: diskUnitNotReady, abnormal completion, and the operation ends
      * (finish_operation), so the guest never hangs. */
-    if (read_only &&
+    if (s->start_read_only &&
         (s->op == ND_SMD_OP_WRITE || s->op == ND_SMD_OP_WRITE_FORMAT))
     {
         s->disk_unit_not_ready[s->unit] = true;
@@ -1002,12 +999,7 @@ static void smd_execute_go(nd_smd *s)
         return;
     }
 
-    word_count = (uint32_t)(((uint32_t)s->word_counter_hi << 16) | s->word_counter);
-    s->mem_addr    = ((uint32_t)s->core_address_hi << 16) | s->core_address;
-    s->position    = position;
-    s->words_left  = word_count;
-    s->test_index  = 0;
-    s->end_delay   = ND_SMD_END_DELAY_TICKS;
+    s->position = position;
 
     /* Long mode applies to M0-M3 and not in test mode (sec 2.8 bit 2). */
     s->long_mode = bit_set(s->ecc_control, ECC_LONG) && transfer && !s->test_mode;
@@ -1023,17 +1015,61 @@ static void smd_execute_go(nd_smd *s)
      * of sector 0 to end in address mismatch. The operation still ends later,
      * like any transfer (sec 3.7.2 abnormal end 2: "Address mismatch (SB8)
      * occurs when not formatting"). The sector count is nd100x's: the word
-     * count in 512-word sectors, rounded up, in long mode too. */
-    if (transfer && !s->test_mode &&
-        !smd_address_fields_found(s, s->unit, (uint32_t)cylinder, (uint32_t)head,
-                                  (uint32_t)sector,
-                                  (word_count + SMD_SECTOR_WORDS - 1u) / SMD_SECTOR_WORDS))
+     * count in 512-word sectors, rounded up, in long mode too. With no track
+     * reformatted every address is there and nothing has to be looked for. */
+    if (transfer && !s->test_mode && s->format_count != 0u)
+    {
+        s->field_cylinder = s->start_cylinder;
+        s->field_head     = s->start_head;
+        s->field_sector   = s->start_sector;
+        s->field_count    = (s->words_left + SMD_SECTOR_WORDS - 1u) / SMD_SECTOR_WORDS;
+        s->phase = ND_SMD_PHASE_START_FIELDS;
+    }
+    else
+    {
+        s->phase = ND_SMD_PHASE_START_RUN;
+    }
+}
+
+/* START_FIELDS: does the next sector of the transfer find its address? One a
+ * tick: a transfer can run over hundreds of sectors. It goes on to the next head
+ * at the end of a track. */
+static void smd_start_fields(nd_smd *s)
+{
+    if (s->field_count == 0u)
+    {
+        s->phase = ND_SMD_PHASE_START_RUN;
+        return;
+    }
+    if (!smd_address_field_found(s, s->unit, s->field_cylinder, s->field_head,
+                                 s->field_sector))
     {
         s->address_mismatch = true;
         s->abnormal_completion = true;
         smd_end_later(s);
         return;
     }
+    s->field_count--;
+    if (++s->field_sector >= s->geo_spt)
+    {
+        s->field_sector = 0;
+        if (++s->field_head >= s->geo_heads)
+        {
+            s->field_head = 0;
+            s->field_cylinder++;
+        }
+    }
+}
+
+/* START_RUN: the operation begins. An operation that is not waiting for anything
+ * ends here. */
+static void smd_start_run(nd_smd *s)
+{
+    const uint8_t  unit_bit   = (uint8_t)(1u << s->unit);
+    const uint32_t word_count = s->words_left;
+
+    /* Undefined operations leave the controller active with nothing running. */
+    s->phase = ND_SMD_PHASE_IDLE;
 
     switch (s->op)
     {
@@ -1087,7 +1123,7 @@ static void smd_execute_go(nd_smd *s)
          * SEEK ERROR whatever mode the controller is in ("an address greater
          * than the maximum number of tracks has been selected", seek-condition
          * b11). nd100x, DISC-TEMA section 7. */
-        if ((uint32_t)cylinder >= s->geo_max_cyl)
+        if (s->start_cylinder >= s->geo_max_cyl)
         {
             s->seek_error = true;
             s->address_mismatch = true;
@@ -1169,8 +1205,8 @@ static void smd_execute_go(nd_smd *s)
          * track"); that timing is not modelled, the end comes later as for a
          * transfer. */
         s->fmt_tracks_left = word_count / fmt_words;
-        s->fmt_cylinder    = (uint32_t)cylinder;
-        s->fmt_head        = (uint32_t)head;
+        s->fmt_cylinder    = s->start_cylinder;
+        s->fmt_head        = s->start_head;
         if (s->geo_spt > ND_SMD_MAX_SECTORS_PER_TRACK)
         {
             /* nd100x stores nothing for a track longer than its table. */
@@ -1207,6 +1243,31 @@ static void smd_execute_go(nd_smd *s)
          * Suspected nd100x bug, see nd100x BUGS.md: ND-11.020.01 sec 2.6 lists
          * no codes 10-15, and an active controller that never finishes hangs
          * any guest that waits on it (every other GO ends, sec 3.7). */
+        break;
+    }
+}
+
+/* One step of the start of a command. Every step moves the phase on, or in
+ * START_FIELDS counts field_count down, so the chain always ends. */
+static void smd_start_step(nd_smd *s)
+{
+    switch (s->phase)
+    {
+    case ND_SMD_PHASE_START_DISC:
+        /* The layout from the unit's image size (nd100x rule, see above). */
+        smd_select_geometry(s, s->start_image_bytes);
+        s->phase = ND_SMD_PHASE_START_CHECK;
+        break;
+    case ND_SMD_PHASE_START_CHECK:
+        smd_start_check(s);
+        break;
+    case ND_SMD_PHASE_START_FIELDS:
+        smd_start_fields(s);
+        break;
+    case ND_SMD_PHASE_START_RUN:
+        smd_start_run(s);
+        break;
+    default:
         break;
     }
 }
@@ -1592,6 +1653,10 @@ static void smd_write_control_word(nd_smd *s, uint16_t value)
 
         smd_clear_flipflops(s);
         smd_clear_errors(s);
+
+        /* A command still in its START steps has nothing under way: it is gone. */
+        if (smd_is_starting(s))
+            s->phase = ND_SMD_PHASE_IDLE;
     }
 
     /* No forcing of on-cylinder here (the oracle sets it on every control word,
@@ -1605,12 +1670,18 @@ static void smd_write_control_word(nd_smd *s, uint16_t value)
 
     if (s->active)
     {
+        uint64_t image_bytes = 0;
+        bool read_only = false;
+        bool attached  = false;
+
         /* A GO on a unit that is not there (4-7) or has no pack mounted is the
          * "read from a NOT specified unit" case: hardware error (b7) with
          * not-ready (b13, forced by the status read), abnormal completion, and
          * the operation must still end (nd100x; DISC-TEMA "Read (from NOT
          * specified unit), Status Bit 7b is 0 !"). */
-        if (!s->disk_selected || !smd_unit_attached(s, s->selected_unit))
+        if (!s->disk_selected ||
+            !smd_unit_info(s, s->selected_unit, &image_bytes, &read_only, &attached) ||
+            !attached)
         {
             s->hw_error2 = true;          /* status bit 7 */
             s->abnormal_completion = true;
@@ -1626,7 +1697,7 @@ static void smd_write_control_word(nd_smd *s, uint16_t value)
          * Search. */
         s->ready_for_transfer = false;
 
-        smd_execute_go(s);
+        smd_execute_go(s, image_bytes, read_only);
     }
     else
     {
@@ -1694,6 +1765,15 @@ static void smd_reset(nd_device *dev)
     s->long_mode = false;
     s->test_index = 0;
     s->end_delay = 0;
+    s->start_image_bytes = 0;
+    s->start_read_only = false;
+    s->start_cylinder = 0;
+    s->start_head = 0;
+    s->start_sector = 0;
+    s->field_cylinder = 0;
+    s->field_head = 0;
+    s->field_sector = 0;
+    s->field_count = 0;
     s->search_ticks = 0;
     s->fmt_tracks_left = 0;
     s->fmt_cylinder = 0;
@@ -1749,6 +1829,13 @@ static uint16_t smd_tick(nd_device *dev)
             s->block_buf[s->fill_at++] = 0;
         if (s->fill_at >= end)
             smd_submit_storage(s, ND_STORAGE_WRITE_BLOCK, ND_SMD_PHASE_STORAGE_WRITE);
+    }
+
+    /* A transfer being started: one step a tick (see nd_smd_phase). */
+    if (smd_is_starting(s))
+    {
+        smd_start_step(s);
+        return dev->interrupt_bits;
     }
 
     if (s->phase == ND_SMD_PHASE_END_PENDING && s->end_delay == 0u)

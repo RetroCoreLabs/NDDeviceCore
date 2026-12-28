@@ -211,10 +211,14 @@ typedef enum
 /**
  * The device's phase machine. Exactly one nd_dma_request OR nd_storage_request
  * is outstanding at a time; each phase submits the next from the previous one's
- * completion callback. M4, M7, M8, M9 and the errors found at activation end
- * inside the IOX that activated them and never leave IDLE. A data transfer and
- * M5 end LATER, through tick(), in END_PENDING; M6 waits in SEARCH. tick() also
- * runs the drives' seeks (seek_delay).
+ * completion callback. M4, M7, M8, M9 and the errors found when they or M5 are
+ * activated end inside the IOX that activated them and never leave IDLE. For a
+ * data transfer (M0-M3) that IOX only takes the registers over and leaves the
+ * phase at START_DISC; tick() does the rest of the start, one START step a tick:
+ * a real bus waits at most 8 us, and the whole start in one piece took up to
+ * 6 us on the RP2350 (measured). A data transfer and M5 end LATER, through
+ * tick(), in END_PENDING; M6 waits in SEARCH. tick() also runs the drives' seeks
+ * (seek_delay).
  */
 typedef enum
 {
@@ -229,7 +233,11 @@ typedef enum
     ND_SMD_PHASE_TEST_COMPARE,   /**< test mode M3: ND mem vs pattern           */
     ND_SMD_PHASE_FORMAT_FETCH,   /**< M5: one track's address fields -> cmp_buf */
     ND_SMD_PHASE_SEARCH,         /**< M6: waiting for a seek-complete pulse    */
-    ND_SMD_PHASE_END_PENDING     /**< done; ends when end_delay has run out    */
+    ND_SMD_PHASE_END_PENDING,    /**< done; ends when end_delay has run out    */
+    ND_SMD_PHASE_START_DISC,     /**< GO taken: the layout for the image size  */
+    ND_SMD_PHASE_START_CHECK,    /**< block address and write protect          */
+    ND_SMD_PHASE_START_FIELDS,   /**< address fields, one sector a tick        */
+    ND_SMD_PHASE_START_RUN       /**< the operation itself begins              */
 } nd_smd_phase;
 
 /**
@@ -361,6 +369,17 @@ typedef struct nd_smd
     uint32_t geo_spt;             /**< sectors per track                      */
     uint32_t geo_max_cyl;         /**< maximum cylinder count                 */
     uint32_t geo_bps;             /**< bytes per sector (always 1024)         */
+
+    /* --- taken over at the GO, used by the START steps ----------------- */
+    uint64_t start_image_bytes;   /**< the unit's image size at the GO        */
+    bool     start_read_only;     /**< the unit was write protected at the GO */
+    uint32_t start_cylinder;      /**< block address: cylinder                */
+    uint32_t start_head;          /**< block address: head                    */
+    uint32_t start_sector;        /**< block address: sector                  */
+    uint32_t field_cylinder;      /**< START_FIELDS: the sector to look for   */
+    uint32_t field_head;          /**< START_FIELDS: its head                 */
+    uint32_t field_sector;        /**< START_FIELDS: its number on the track  */
+    uint32_t field_count;         /**< START_FIELDS: sectors left to look for */
 
     /* --- Write Format (M5) -------------------------------------------- */
     uint32_t fmt_tracks_left;     /**< tracks still to fetch                  */
