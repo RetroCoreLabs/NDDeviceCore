@@ -449,6 +449,40 @@ static void test_read_data(void)
     CHECK_EQ(rreg(&r, R_STATUS2), hw, "+4 returns same hardware status as +2");
 }
 
+/* The order at the end of a command. The 3112's own firmware "DMAs the status
+ * block back, sets RFT" (NDInsight FloppyDMA/07-firmware-internals.md 7.4): a
+ * program that polls bit 3 and then reads the status block in memory must find
+ * it there, whichever moment its poll comes. */
+static void test_ready_after_status_block(void)
+{
+    static rig r;
+    const uint32_t CB = 100;
+    uint16_t st = 0, st1, last;
+    int n;
+
+    printf("test_ready_after_status_block\n");
+    rig_init(&r, 0);
+    put_command_block(&r, CB, FLOPPY_FUNC_READ_DATA, 1, 0, 0, 2000, 16);
+    r.bus.ram[CB + 11] = 0xFFFFu;                 /* the last word of the block */
+    program_go(&r, CB, CW_INT_ENABLE);
+    for (n = 0; n < 100000; n++)
+    {
+        st = rreg(&r, 2);
+        if (st & (1u << 3))
+            break;
+        CHECK(st & (1u << 2), "not ready yet: device active");
+        r.dev->vt->tick(r.dev);
+        nd_dma_engine_tick(&r.eng);
+        nd_storage_queue_tick(&r.queue);
+    }
+    st1  = r.bus.ram[CB + 6];                     /* what a program finds at that moment */
+    last = r.bus.ram[CB + 11];
+    CHECK(st & (1u << 3), "the command ends");
+    CHECK(!(st & (1u << 2)), "ready: no longer active");
+    CHECK(st1 & (1u << 3), "ready seen: status word 1 is in memory");
+    CHECK_EQ(last, 16, "ready seen: the last word of the status block is in memory");
+}
+
 static void test_write_data(void)
 {
     static rig r;
@@ -949,6 +983,7 @@ int main(void)
 
     test_addressing();
     test_read_data();
+    test_ready_after_status_block();
     test_write_data();
     test_write_protected();
     test_drive_not_attached();

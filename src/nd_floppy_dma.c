@@ -358,13 +358,21 @@ static void parse_command_block(nd_floppy_dma *f)
 /* Build and DMA-write the 6-word status block (CB+6 .. CB+11). */
 static void begin_writeback(nd_floppy_dma *f)
 {
-    /* Command finished: no longer busy, ready for transfer. The status word
-     * we are about to write therefore carries ready-for-transfer set (matches
-     * the oracle's ReadEnd, which sets ready THEN writes status word 1). */
+    /* Command finished: the status word we are about to write says not busy,
+     * ready for transfer (matches the oracle's ReadEnd, which sets ready THEN
+     * writes status word 1). */
     f->device_active     = false;
     f->ready_for_transfer = true;
-
     f->cb[6]  = status_word1(f);                                 /* FSTA1     */
+
+    /* The status REGISTER says so only when the block is in ND memory
+     * (FLOPPY_PHASE_WRITEBACK below): the 3112's firmware "DMAs the status
+     * block back, sets RFT" (NDInsight FloppyDMA/07-firmware-internals.md
+     * 7.4). In nd100x both happen in one step, here the six words take a bus
+     * cycle each, and a program polling bit 3 would read the old block. */
+    f->device_active      = true;
+    f->ready_for_transfer = false;
+
     f->cb[7]  = (uint16_t)f->status2;                            /* FSTA2     */
     f->cb[8]  = (uint16_t)((f->mem_addr >> 16) & 0xFFu);         /* LASMH     */
     f->cb[9]  = (uint16_t)(f->mem_addr & 0xFFFFu);               /* LASML     */
@@ -439,8 +447,9 @@ static void floppy_dma_complete(void *requester, nd_dma_request *req)
         break;
 
     case FLOPPY_PHASE_WRITEBACK:
-        /* Status block written. Raise ready-for-transfer's interrupt and idle.
-         * (device_active/ready were already set in begin_writeback.) */
+        /* Status block written: ready for transfer, its interrupt, and idle. */
+        f->device_active      = false;
+        f->ready_for_transfer = true;
         update_interrupt(f);
         f->phase = FLOPPY_PHASE_IDLE;
         break;
