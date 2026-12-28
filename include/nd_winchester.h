@@ -247,8 +247,9 @@ typedef enum
     ND_WD_PHASE_STORAGE_READ,   /**< reading sectors: disk -> block_buf     */
     ND_WD_PHASE_DMA_TO_MEM,     /**< M0: block_buf -> ND memory             */
     ND_WD_PHASE_DMA_FROM_MEM,   /**< M1: ND memory -> block_buf             */
+    ND_WD_PHASE_WRITE_FILL,     /**< M1: zero to the end of the last sector */
     ND_WD_PHASE_STORAGE_WRITE,  /**< writing sectors: block_buf -> disk     */
-    ND_WD_PHASE_DMA_COMPARE,    /**< M3: ND memory -> cmp_buf, compared     */
+    ND_WD_PHASE_DMA_COMPARE,    /**< M3: ND memory words compared as they come */
     ND_WD_PHASE_FORMAT_FETCH,   /**< M5: address fields ND memory -> buffer */
     ND_WD_PHASE_TEST_TO_MEM,    /**< test mode M0: pattern -> ND memory     */
     ND_WD_PHASE_TEST_FROM_MEM,  /**< test mode M1/M3: ND memory -> cmp_buf  */
@@ -353,6 +354,8 @@ typedef struct nd_winchester
     uint32_t sectors_total;       /**< sectors this transfer touches         */
     uint32_t test_index;          /**< test mode: words done (pattern phase) */
     uint32_t chunk_offset;        /**< words of the M0 chunk already handled */
+    uint32_t mismatch_at;         /**< M3: first word that differed          */
+    uint32_t fill_at;             /**< WRITE_FILL: next word to zero         */
     uint32_t mem_addr;            /**< running ND word address               */
     uint64_t position;            /**< running BYTE position in the media    */
     uint32_t words_left;          /**< words still to move                   */
@@ -363,7 +366,7 @@ typedef struct nd_winchester
 
     /* --- buffers -------------------------------------------------------- */
     uint16_t block_buf[ND_DMA_MAX_WORDS]; /**< the ONE block data buffer     */
-    uint16_t cmp_buf[ND_DMA_MAX_WORDS];   /**< M3 / test mode: memory side   */
+    uint16_t cmp_buf[ND_DMA_MAX_WORDS];   /**< DMA target of M3 / test mode  */
 
     /* --- request structs borrowed by the shared engines ----------------- */
     nd_dma_request     dreq;      /**< at most one DMA request in flight     */

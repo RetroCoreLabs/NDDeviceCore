@@ -306,27 +306,9 @@ static uint16_t wd_status_word(const nd_winchester *w)
 }
 
 /* --- endianness: media bytes <-> ND words -------------------------------
- * Same big-endian convention as nd_smd and the floppy driver: ND word i ==
- * (byte[2i] << 8) | byte[2i+1]. Converted IN PLACE inside block_buf. */
-static void pack_bytes_to_words(nd_winchester *w, uint32_t words)
-{
-    uint8_t *b = (uint8_t *)w->block_buf;
-    uint32_t i;
-    for (i = 0; i < words; i++)
-        w->block_buf[i] = (uint16_t)(((uint16_t)b[2u * i] << 8) | b[2u * i + 1u]);
-}
-
-static void unpack_words_to_bytes(nd_winchester *w, uint32_t words)
-{
-    uint8_t *b = (uint8_t *)w->block_buf;
-    uint32_t i;
-    for (i = 0; i < words; i++)
-    {
-        uint16_t x = w->block_buf[i];
-        b[2u * i]      = (uint8_t)(x >> 8);
-        b[2u * i + 1u] = (uint8_t)(x & 0xFFu);
-    }
-}
+ * For data transfers block_buf holds MEDIA bytes, big-endian words
+ * (nd_media_word in nd_dma.h), same convention as nd_smd and the floppy driver.
+ * The words are turned round one at a time as the DMA engine moves them. */
 
 /* The chunk (in words) transferred this block: two sectors max. */
 static uint32_t chunk_words(const nd_winchester *w)
@@ -628,10 +610,48 @@ static void wd_start_read_chunk(nd_winchester *w)
     nd_storage_submit(w->store, &w->sreq);
 }
 
+/* --- the words of a compare ----------------------------------------------- *
+ * Done one word at a time by the DMA engine as each word arrives (nd_dma.h).
+ * mismatch_at keeps the first word that differed. */
+
+/* M3: a memory word against the disk's. */
+static void wd_store_compare(void *requester, nd_dma_request *req, uint32_t index,
+                             uint16_t value)
+{
+    nd_winchester *w = (nd_winchester *)requester;
+    (void)req;
+    if (value != nd_media_word(w->block_buf, index) && index < w->mismatch_at)
+        w->mismatch_at = index;
+}
+
+static uint16_t wd_test_pattern_word(uint32_t i);
+
+/* Test mode M3: a memory word against the generator's. */
+static void wd_store_compare_pattern(void *requester, nd_dma_request *req,
+                                     uint32_t index, uint16_t value)
+{
+    nd_winchester *w = (nd_winchester *)requester;
+    (void)req;
+    if (value != wd_test_pattern_word(w->test_index + index) && index < w->mismatch_at)
+        w->mismatch_at = index;
+}
+
+/* Test mode M0: the generator's word to ND memory. chunk_offset: see
+ * wd_skip_failed_word. */
+static uint16_t wd_fetch_pattern(void *requester, const nd_dma_request *req,
+                                 uint32_t index)
+{
+    nd_winchester *w = (nd_winchester *)requester;
+    (void)req;
+    return wd_test_pattern_word(w->test_index + w->chunk_offset + index);
+}
+
 /* Submit a DMA from ND memory of the next chunk's words into 'buffer'. Used by
- * M1 (block_buf), M3 (cmp_buf), M5 and the test mode reads. */
+ * M1 (block_buf), M3 (cmp_buf), M5 and the test mode reads. 'store' is the work
+ * done on each word, NULL for none. */
 static void wd_start_dma_from_mem(nd_winchester *w, uint16_t *buffer,
-                                  uint32_t words, nd_wd_phase phase)
+                                  uint32_t words, nd_wd_phase phase,
+                                  nd_dma_store_fn store)
 {
     w->dreq.dir         = ND_DMA_FROM_MEMORY;
     w->dreq.mem_addr    = w->mem_addr;
@@ -640,13 +660,15 @@ static void wd_start_dma_from_mem(nd_winchester *w, uint16_t *buffer,
     w->dreq.requester   = w;
     w->dreq.on_complete = wd_dma_complete;
 
+    w->mismatch_at = words;   /* none */
     w->phase = phase;
-    nd_dma_submit(w->dma, &w->dreq);
+    nd_dma_submit_words(w->dma, &w->dreq, NULL, store);
 }
 
 /* Submit a DMA to ND memory of the next chunk's words from block_buf (M0 and
  * test mode M0). */
-static void wd_start_dma_to_mem(nd_winchester *w, nd_wd_phase phase)
+static void wd_start_dma_to_mem(nd_winchester *w, nd_wd_phase phase,
+                                nd_dma_fetch_fn fetch)
 {
     w->dreq.dir         = ND_DMA_TO_MEMORY;
     w->dreq.mem_addr    = w->mem_addr;
@@ -657,7 +679,7 @@ static void wd_start_dma_to_mem(nd_winchester *w, nd_wd_phase phase)
 
     w->chunk_offset = 0u;
     w->phase = phase;
-    nd_dma_submit(w->dma, &w->dreq);
+    nd_dma_submit_words(w->dma, &w->dreq, fetch, NULL);
 }
 
 /* A failed memory WRITE (M0, test-mode M0): nd100x carries on. wd_execute_go
@@ -678,8 +700,24 @@ static bool wd_skip_failed_word(nd_winchester *w, const nd_dma_request *req)
     w->dreq.mem_addr   = w->mem_addr + w->chunk_offset;
     w->dreq.buffer     = w->block_buf + w->chunk_offset;
     w->dreq.word_count = n - w->chunk_offset;
-    nd_dma_submit(w->dma, &w->dreq);
+    /* The same per-word work goes on from the word after the lost one. */
+    nd_dma_submit_words(w->dma, &w->dreq, w->dreq._fetch, w->dreq._store);
     return true;
+}
+
+/* Submit a STORAGE_WRITE of the chunk's whole sectors (block_buf -> disk). */
+static void wd_start_write_chunk(nd_winchester *w)
+{
+    w->sreq.op          = ND_STORAGE_WRITE_BLOCK;
+    w->sreq.unit        = w->unit;
+    w->sreq.position    = w->position;
+    w->sreq.buffer      = (uint8_t *)w->block_buf;
+    w->sreq.byte_count  = chunk_sectors(w) * WD_SECTOR_WORDS * 2u;
+    w->sreq.requester   = w;
+    w->sreq.on_complete = wd_storage_complete;
+
+    w->phase = ND_WD_PHASE_STORAGE_WRITE;
+    nd_storage_submit(w->store, &w->sreq);
 }
 
 /* Step the counters by n words and one chunk's sectors of media. */
@@ -708,7 +746,7 @@ static uint16_t wd_test_pattern_word(uint32_t i)
 /* Run the next test-mode chunk, or end the operation. */
 static void wd_test_next(nd_winchester *w)
 {
-    uint32_t n, i;
+    uint32_t n;
 
     if (w->words_left == 0u)
     {
@@ -727,16 +765,16 @@ static void wd_test_next(nd_winchester *w)
     switch (w->op)
     {
     case ND_WD_OP_READ:
-        for (i = 0; i < n; i++)
-            w->block_buf[i] = wd_test_pattern_word(w->test_index + i);
-        wd_start_dma_to_mem(w, ND_WD_PHASE_TEST_TO_MEM);
+        wd_start_dma_to_mem(w, ND_WD_PHASE_TEST_TO_MEM, wd_fetch_pattern);
         break;
 
     case ND_WD_OP_WRITE:
     case ND_WD_OP_COMPARE:
         /* M1 reads the words out of memory into the controller; M3 reads them
          * and compares them with the generator. */
-        wd_start_dma_from_mem(w, w->cmp_buf, n, ND_WD_PHASE_TEST_FROM_MEM);
+        wd_start_dma_from_mem(w, w->cmp_buf, n, ND_WD_PHASE_TEST_FROM_MEM,
+                              (w->op == ND_WD_OP_COMPARE) ? wd_store_compare_pattern
+                                                          : NULL);
         break;
 
     case ND_WD_OP_READ_PARITY:
@@ -754,7 +792,6 @@ static void wd_test_next(nd_winchester *w)
 static void wd_test_dma_complete(nd_winchester *w, nd_dma_request *req)
 {
     uint32_t n = chunk_words(w);
-    uint32_t i;
 
     if (req->error && w->phase == ND_WD_PHASE_TEST_TO_MEM)
     {
@@ -781,14 +818,8 @@ static void wd_test_dma_complete(nd_winchester *w, nd_dma_request *req)
         /* Sec 5.4: "change one word in the memory data area. Status should
          * then change to 43030" - compare error, bit 10. nd100x does not stop
          * at the mismatch in test mode; the count runs to its end. */
-        for (i = 0; i < n; i++)
-        {
-            if (w->cmp_buf[i] != wd_test_pattern_word(w->test_index + i))
-            {
-                w->compare_error = true;
-                break;
-            }
-        }
+        if (w->mismatch_at < n)
+            w->compare_error = true;
     }
 
     w->mem_addr   += n;
@@ -944,7 +975,8 @@ static void wd_execute_go(nd_winchester *w)
         if (sectors > w->geo_spt)
             sectors = w->geo_spt;
         w->sectors_total = sectors;
-        wd_start_dma_from_mem(w, w->block_buf, 2u * sectors, ND_WD_PHASE_FORMAT_FETCH);
+        wd_start_dma_from_mem(w, w->block_buf, 2u * sectors, ND_WD_PHASE_FORMAT_FETCH,
+                              NULL);
         return;
     }
 
@@ -977,7 +1009,8 @@ static void wd_execute_go(nd_winchester *w)
     }
 
     if (w->op == ND_WD_OP_WRITE)
-        wd_start_dma_from_mem(w, w->block_buf, chunk_words(w), ND_WD_PHASE_DMA_FROM_MEM);
+        wd_start_dma_from_mem(w, w->block_buf, chunk_words(w), ND_WD_PHASE_DMA_FROM_MEM,
+                                  nd_dma_media_store);
     else
         wd_start_read_chunk(w);   /* M0, M2 and M3 all read the sectors */
 }
@@ -1048,17 +1081,13 @@ static void wd_dma_complete(void *requester, nd_dma_request *req)
          * words from it on; the block address still moves on by the whole
          * transfer. */
         uint32_t n = chunk_words(w);
-        uint32_t i;
-        for (i = 0; i < n; i++)
+        if (w->mismatch_at < n)
         {
-            if (w->cmp_buf[i] != w->block_buf[i])
-            {
-                w->compare_error = true;
-                w->mem_addr   += i;
-                w->words_left -= i;
-                wd_transfer_done(w);
-                return;
-            }
+            w->compare_error = true;
+            w->mem_addr   += w->mismatch_at;
+            w->words_left -= w->mismatch_at;
+            wd_transfer_done(w);
+            return;
         }
         wd_step_chunk(w, n, chunk_sectors(w));
         if (w->words_left > 0)
@@ -1073,23 +1102,11 @@ static void wd_dma_complete(void *requester, nd_dma_request *req)
         /* One M1 chunk came from ND memory. The sector is written WHOLE: what
          * the card writes after the last word of a count that ends inside a
          * sector is not in the manual (nd100x BUGS.md W6); zero is used. */
-        uint32_t n     = chunk_words(w);
-        uint32_t whole = chunk_sectors(w) * WD_SECTOR_WORDS;
-        uint32_t i;
-        for (i = n; i < whole; i++)
-            w->block_buf[i] = 0u;
-        unpack_words_to_bytes(w, whole);
-
-        w->sreq.op          = ND_STORAGE_WRITE_BLOCK;
-        w->sreq.unit        = w->unit;
-        w->sreq.position    = w->position;
-        w->sreq.buffer      = (uint8_t *)w->block_buf;
-        w->sreq.byte_count  = whole * 2u;
-        w->sreq.requester   = w;
-        w->sreq.on_complete = wd_storage_complete;
-
-        w->phase = ND_WD_PHASE_STORAGE_WRITE;
-        nd_storage_submit(w->store, &w->sreq);
+        w->fill_at = chunk_words(w);
+        if (w->fill_at < chunk_sectors(w) * WD_SECTOR_WORDS)
+            w->phase = ND_WD_PHASE_WRITE_FILL;   /* tick(): a few at a time */
+        else
+            wd_start_write_chunk(w);
         break;
     }
 
@@ -1151,16 +1168,15 @@ static void wd_storage_complete(void *requester, nd_storage_request *req)
             break;
         }
 
-        pack_bytes_to_words(w, chunk_words(w));
-
         if (w->op == ND_WD_OP_COMPARE)
         {
             /* M3: read the same words from ND memory into cmp_buf. */
-            wd_start_dma_from_mem(w, w->cmp_buf, chunk_words(w), ND_WD_PHASE_DMA_COMPARE);
+            wd_start_dma_from_mem(w, w->cmp_buf, chunk_words(w), ND_WD_PHASE_DMA_COMPARE,
+                                  wd_store_compare);
             break;
         }
 
-        wd_start_dma_to_mem(w, ND_WD_PHASE_DMA_TO_MEM);
+        wd_start_dma_to_mem(w, ND_WD_PHASE_DMA_TO_MEM, nd_dma_media_fetch);
         break;
 
     case ND_WD_PHASE_STORAGE_WRITE:
@@ -1172,7 +1188,8 @@ static void wd_storage_complete(void *requester, nd_storage_request *req)
         }
         wd_step_chunk(w, chunk_words(w), chunk_sectors(w));
         if (w->words_left > 0)
-            wd_start_dma_from_mem(w, w->block_buf, chunk_words(w), ND_WD_PHASE_DMA_FROM_MEM);
+            wd_start_dma_from_mem(w, w->block_buf, chunk_words(w), ND_WD_PHASE_DMA_FROM_MEM,
+                                  nd_dma_media_store);
         else
             wd_transfer_done(w);
         break;
@@ -1352,6 +1369,10 @@ static void wd_reset(nd_device *dev)
     nd_device_clear_interrupt(dev, dev->int_level);
 }
 
+/* Words zeroed per tick in WRITE_FILL: well under 1 us, so the bus loop is
+ * never held (see nd_dma.h). */
+#define WD_FILL_WORDS_PER_TICK 16u
+
 static uint16_t wd_tick(nd_device *dev)
 {
     nd_winchester *w = (nd_winchester *)dev;
@@ -1361,6 +1382,17 @@ static uint16_t wd_tick(nd_device *dev)
      * (nd100x dev_tick_io_delay -> wd_transfer_end). */
     if (w->end_delay > 0u)
         w->end_delay--;
+
+    /* M1: zero for the rest of a sector the word count did not fill. */
+    if (w->phase == ND_WD_PHASE_WRITE_FILL)
+    {
+        uint32_t end = chunk_sectors(w) * WD_SECTOR_WORDS;
+        uint32_t i;
+        for (i = 0; i < WD_FILL_WORDS_PER_TICK && w->fill_at < end; i++)
+            w->block_buf[w->fill_at++] = 0u;
+        if (w->fill_at >= end)
+            wd_start_write_chunk(w);
+    }
 
     if (w->phase == ND_WD_PHASE_END_PENDING && w->end_delay == 0u)
         wd_transfer_end(w);
@@ -1532,6 +1564,11 @@ bool nd_winchester_init(nd_winchester *w,
 
     w->dma   = dma;
     w->store = store;
+
+    /* The engines refuse a request that is already marked queued. The caller's
+     * memory may hold anything, so say it here: no request is queued yet. */
+    w->dreq._queued = false;
+    w->sreq._queued = false;
 
     /* Default card: the 3041 (5 1/4 inch ST506), whose status bit 13 reads as
      * a constant 1. Set here, not in wd_reset: which card this is, is a

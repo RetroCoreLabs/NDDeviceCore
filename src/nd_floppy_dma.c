@@ -175,34 +175,11 @@ static void update_interrupt(nd_floppy_dma *f)
 }
 
 /* --- endianness: media bytes <-> ND words ------------------------------ *
- * The floppy image stores each ND word BIG-ENDIAN: byte[2i] is the HIGH byte,
- * byte[2i+1] the LOW byte, so ND word i == (byte[2i] << 8) | byte[2i+1]. This
- * is exactly Device_IO_BufferReadWord in the nd100x reference and the C#
- * oracle's `(block[o] << 8) | block[o+1]` read / `hi=data>>8, lo=data` write.
- *
- * The storage queue moves raw BYTES into/out of block_buf; the DMA engine
- * moves host-order WORDS. We convert IN PLACE inside the single block_buf,
- * so no second buffer is needed and the conversion is endianness-independent:
- * word i occupies bytes 2i,2i+1 in both views, so a forward pass never reads a
- * byte it has already overwritten.                                            */
-
-static void pack_bytes_to_words(nd_floppy_dma *f, uint32_t words)
-{
-    uint8_t *b = (uint8_t *)f->block_buf;
-    for (uint32_t i = 0; i < words; i++)
-        f->block_buf[i] = (uint16_t)(((uint16_t)b[2u * i] << 8) | b[2u * i + 1u]);
-}
-
-static void unpack_words_to_bytes(nd_floppy_dma *f, uint32_t words)
-{
-    uint8_t *b = (uint8_t *)f->block_buf;
-    for (uint32_t i = 0; i < words; i++)
-    {
-        uint16_t w = f->block_buf[i];
-        b[2u * i]      = (uint8_t)(w >> 8);   /* big-endian high byte */
-        b[2u * i + 1u] = (uint8_t)(w & 0xFFu);/* big-endian low byte  */
-    }
-}
+ * block_buf always holds MEDIA bytes (big-endian words, see nd_media_word in
+ * nd_dma.h). Each word is turned round as it is used: in the DMA engine on its
+ * way to or from ND memory (nd_dma_media_fetch / nd_dma_media_store), and in
+ * boot_present_word for the autoload. Never a whole block at once: that held
+ * the bus loop for longer than the 8 us an ND-100 waits (see nd_dma.h).      */
 
 /* The chunk (in words) transferred this block: one ND page at a time. */
 static uint32_t chunk_words(const nd_floppy_dma *f)
@@ -253,7 +230,7 @@ static void start_write_chunk(nd_floppy_dma *f)
     f->dreq.on_complete = floppy_dma_complete;
 
     f->phase = FLOPPY_PHASE_DMA_FROM_MEM;
-    nd_dma_submit(f->dma, &f->dreq);
+    nd_dma_submit_words(f->dma, &f->dreq, NULL, nd_dma_media_store);
 }
 
 /* Parse the fetched 12-word command block and launch the command. */
@@ -444,9 +421,8 @@ static void floppy_dma_complete(void *requester, nd_dma_request *req)
     }
 
     case FLOPPY_PHASE_DMA_FROM_MEM:
-        /* One WRITE_DATA block came from ND memory into block_buf. Convert to
-         * big-endian media bytes and hand it to storage. */
-        unpack_words_to_bytes(f, chunk_words(f));
+        /* One WRITE_DATA block came from ND memory into block_buf, as media
+         * bytes (nd_dma_media_store). Hand it to storage. */
         {
             uint32_t n = chunk_words(f);
             f->sreq.op          = ND_STORAGE_WRITE_BLOCK;
@@ -494,9 +470,8 @@ static void floppy_storage_complete(void *requester, nd_storage_request *req)
             begin_writeback(f);
             break;
         }
-        /* Raw media bytes are in block_buf; convert to host words, then DMA
-         * them into ND memory. */
-        pack_bytes_to_words(f, chunk_words(f));
+        /* Raw media bytes are in block_buf; DMA them into ND memory, each word
+         * turned to host order on its way (nd_dma_media_fetch). */
         {
             uint32_t n = chunk_words(f);
             f->dreq.dir         = ND_DMA_TO_MEMORY;
@@ -507,7 +482,7 @@ static void floppy_storage_complete(void *requester, nd_storage_request *req)
             f->dreq.on_complete = floppy_dma_complete;
 
             f->phase = FLOPPY_PHASE_DMA_TO_MEM;
-            nd_dma_submit(f->dma, &f->dreq);
+            nd_dma_submit_words(f->dma, &f->dreq, nd_dma_media_fetch, NULL);
         }
         break;
 
@@ -528,7 +503,6 @@ static void floppy_storage_complete(void *requester, nd_storage_request *req)
                 break;
             }
 
-            pack_bytes_to_words(f, got);   /* media is big-endian per word */
             f->boot_words = got;
             f->boot_ptr   = 0;
             f->boot_pos  += (uint64_t)got * 2u;
@@ -624,7 +598,7 @@ static void boot_fail(nd_floppy_dma *f, uint32_t reason)
 /* Present block_buf[boot_ptr] as the next word and release the CPU's poll. */
 static void boot_present_word(nd_floppy_dma *f)
 {
-    f->boot_data          = f->block_buf[f->boot_ptr++];
+    f->boot_data          = nd_media_word(f->block_buf, f->boot_ptr++); /* media bytes */
     FTRACE(f, ND_TRACE_FLP_BOOT_WORD, f->boot_served++, f->boot_data, 0);
     f->device_active      = false;
     f->ready_for_transfer = true;   /* status bit 3 - what INCH polls for */
@@ -997,6 +971,11 @@ bool nd_floppy_dma_init(nd_floppy_dma *f,
 
     f->dma   = dma;
     f->store = store;
+
+    /* The engines refuse a request that is already marked queued. The caller's
+     * memory may hold anything, so say it here: no request is queued yet. */
+    f->dreq._queued = false;
+    f->sreq._queued = false;
 
     floppy_reset(&f->base);
     return true;

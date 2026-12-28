@@ -235,6 +235,79 @@ static void test_read_from_memory(void)
     CHECK_EQ(mismatch, 0, "buffer matches RAM word-for-word");
 }
 
+/* Per-word work (nd_dma_submit_words): media byte order both ways, and a master
+ * that refuses a word is offered the SAME word again, not the next one. */
+static int g_refuse;            /* refuse this many dma_start calls in a row */
+static int g_fetches;
+
+static bool fk_dma_start_refusing(void *ctx, uint32_t address, bool is_write, uint16_t wdata)
+{
+    if (g_refuse > 0)
+    {
+        g_refuse--;
+        return false;
+    }
+    g_refuse = 1;
+    return fk_dma_start(ctx, address, is_write, wdata);
+}
+
+static uint16_t count_fetch(void *requester, const nd_dma_request *req, uint32_t index)
+{
+    g_fetches++;
+    return nd_dma_media_fetch(requester, req, index);
+}
+
+static void test_words_as_they_pass(void)
+{
+    static const nd_bus_hal refusing = {
+        .dma_start = fk_dma_start_refusing, .dma_poll = fk_dma_poll,
+        .dma_busy = fk_dma_busy
+    };
+    fake_bus bus; nd_dma_engine e; nd_dma_request req;
+    uint16_t buf[8];
+    uint8_t *b = (uint8_t *)buf;
+    uint32_t i;
+    int bad = 0;
+
+    printf("test_words_as_they_pass\n");
+    fake_bus_reset(&bus);
+    nd_dma_engine_init(&e, &refusing, &bus);
+    g_refuse = 3;
+    g_fetches = 0;
+
+    for (i = 0; i < 16u; i++)
+        b[i] = (uint8_t)(0x10u + i);
+
+    memset(&req, 0xA5, sizeof(req));
+    req._queued     = false;
+    req.dir         = ND_DMA_TO_MEMORY;
+    req.mem_addr    = 100;
+    req.buffer      = buf;
+    req.word_count  = 8;
+    req.requester   = NULL;
+    req.on_complete = NULL;
+    CHECK(nd_dma_submit_words(&e, &req, count_fetch, NULL), "submit media write");
+    drain(&e);
+    for (i = 0; i < 8u; i++)
+        if (bus.ram[100u + i] != (uint16_t)(((0x10u + 2u * i) << 8) | (0x11u + 2u * i))) bad++;
+    CHECK_EQ(bad, 0, "media bytes reach memory high byte first");
+    CHECK(g_fetches > 8, "refused words were asked for again");
+
+    memset(buf, 0, sizeof(buf));
+    req.dir = ND_DMA_FROM_MEMORY;
+    CHECK(nd_dma_submit_words(&e, &req, NULL, nd_dma_media_store), "submit media read");
+    drain(&e);
+    bad = 0;
+    for (i = 0; i < 16u; i++)
+        if (b[i] != (uint8_t)(0x10u + i)) bad++;
+    CHECK_EQ(bad, 0, "memory words become media bytes high byte first");
+
+    /* A plain submit of the same struct afterwards does no per-word work. */
+    CHECK(nd_dma_submit(&e, &req), "plain submit after a per-word one");
+    drain(&e);
+    CHECK_EQ(buf[0], 0x1011u, "plain submit moves host words");
+}
+
 /* Two devices submit at once: prove single-master arbitration + FIFO order. */
 static void test_arbitration_two_devices(void)
 {
@@ -382,6 +455,7 @@ int main(void)
 
     test_write_to_memory();
     test_read_from_memory();
+    test_words_as_they_pass();
     test_arbitration_two_devices();
     test_bus_error_does_not_stall_queue();
     test_zero_word_request();

@@ -74,6 +74,27 @@ typedef struct nd_dma_request nd_dma_request;
 typedef void (*nd_dma_complete_fn)(void *requester, nd_dma_request *req);
 
 /**
+ * Per-word work, done as each word passes - as a real controller does it, on
+ * the serial stream, not on a whole sector afterwards.
+ *
+ * WHY: everything here runs in the loop that answers the ND-100 bus, and the
+ * CPU gives up after 8 us. A loop over a whole sector in a completion callback
+ * (byte order, compare) held that loop for 21 us (floppy) and 63 us (SMD) on
+ * the RP2350, 2026-12-28. One word at a time costs next to nothing, and takes
+ * no extra ticks.
+ *
+ * fetch: ND_DMA_TO_MEMORY, gives word 'index' of the request. Words are asked
+ *        for in order, but the same word may be asked for AGAIN when the bus
+ *        master did not accept it.
+ * store: ND_DMA_FROM_MEMORY, takes word 'index', once, after it arrived
+ *        without error.
+ */
+typedef uint16_t (*nd_dma_fetch_fn)(void *requester, const nd_dma_request *req,
+                                    uint32_t index);
+typedef void (*nd_dma_store_fn)(void *requester, nd_dma_request *req,
+                                uint32_t index, uint16_t value);
+
+/**
  * One queued DMA request. The DEVICE owns the storage for this struct and for
  * the word buffer; the engine borrows both from submit until completion. Do
  * not touch a request (or its buffer) between submit and completion.
@@ -102,6 +123,8 @@ struct nd_dma_request
     nd_dma_request *_next;          /**< FIFO link                              */
     uint32_t        _index;         /**< words moved so far                     */
     bool            _queued;        /**< owned by an engine right now           */
+    nd_dma_fetch_fn _fetch;         /**< NULL: buffer[index] as it is           */
+    nd_dma_store_fn _store;         /**< NULL: buffer[index] as it is           */
 };
 
 /**
@@ -133,6 +156,41 @@ bool nd_dma_engine_init(nd_dma_engine *e, const nd_bus_hal *hal, void *ctx);
  *         or req is already queued somewhere.
  */
 bool nd_dma_submit(nd_dma_engine *e, nd_dma_request *req);
+
+/**
+ * As nd_dma_submit, with per-word work. Either may be NULL: then the words are
+ * plain buffer[index], as nd_dma_submit moves them.
+ */
+bool nd_dma_submit_words(nd_dma_engine *e, nd_dma_request *req,
+                         nd_dma_fetch_fn fetch, nd_dma_store_fn store);
+
+/**
+ * Media byte order. A disk image holds each ND word BIG-ENDIAN: byte[2i] is the
+ * HIGH byte, byte[2i+1] the LOW byte. This is Device_IO_BufferReadWord in the
+ * nd100x reference and the C# oracle's `(block[o] << 8) | block[o+1]` read /
+ * `hi=data>>8, lo=data` write.
+ *
+ * The storage queue moves raw BYTES into and out of a device's block buffer;
+ * these read and write ND words in such a buffer, whatever the host's own byte
+ * order is.
+ */
+static inline uint16_t nd_media_word(const uint16_t *buffer, uint32_t index)
+{
+    const uint8_t *b = (const uint8_t *)&buffer[index];
+    return (uint16_t)(((uint16_t)b[0] << 8) | b[1]);
+}
+
+static inline void nd_media_set_word(uint16_t *buffer, uint32_t index, uint16_t value)
+{
+    uint8_t *b = (uint8_t *)&buffer[index];
+    b[0] = (uint8_t)(value >> 8);
+    b[1] = (uint8_t)(value & 0xFFu);
+}
+
+/** Ready-made fetch and store for a request whose buffer holds media bytes. */
+uint16_t nd_dma_media_fetch(void *requester, const nd_dma_request *req, uint32_t index);
+void     nd_dma_media_store(void *requester, nd_dma_request *req, uint32_t index,
+                            uint16_t value);
 
 /**
  * Advance the engine by at most one bus action (one dma_start OR one dma_poll),

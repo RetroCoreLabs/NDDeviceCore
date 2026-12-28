@@ -32,7 +32,26 @@ bool nd_dma_engine_init(nd_dma_engine *e, const nd_bus_hal *hal, void *ctx)
     return true;
 }
 
+uint16_t nd_dma_media_fetch(void *requester, const nd_dma_request *req, uint32_t index)
+{
+    (void)requester;
+    return nd_media_word(req->buffer, index);
+}
+
+void nd_dma_media_store(void *requester, nd_dma_request *req, uint32_t index,
+                        uint16_t value)
+{
+    (void)requester;
+    nd_media_set_word(req->buffer, index, value);
+}
+
 bool nd_dma_submit(nd_dma_engine *e, nd_dma_request *req)
+{
+    return nd_dma_submit_words(e, req, NULL, NULL);
+}
+
+bool nd_dma_submit_words(nd_dma_engine *e, nd_dma_request *req,
+                         nd_dma_fetch_fn fetch, nd_dma_store_fn store)
 {
     if (e == NULL || req == NULL)
         return false;
@@ -54,6 +73,8 @@ bool nd_dma_submit(nd_dma_engine *e, nd_dma_request *req)
     req->_next   = NULL;
     req->_index  = 0;
     req->_queued = true;
+    req->_fetch  = fetch;
+    req->_store  = store;
     req->done    = false;
     req->error   = false;
 
@@ -115,7 +136,12 @@ void nd_dma_engine_tick(nd_dma_engine *e)
          * read the master ignores wdata. */
         uint32_t a        = req->mem_addr + req->_index;
         bool     is_write = (req->dir == ND_DMA_TO_MEMORY);
-        uint16_t wdata    = is_write ? req->buffer[req->_index] : 0u;
+        uint16_t wdata    = 0u;
+
+        if (is_write)
+            wdata = (req->_fetch != NULL)
+                        ? req->_fetch(req->requester, req, req->_index)
+                        : req->buffer[req->_index];
 
         if (e->hal->dma_start(e->ctx, a, is_write, wdata))
             e->_inflight = true;
@@ -140,7 +166,12 @@ void nd_dma_engine_tick(nd_dma_engine *e)
             }
 
             if (req->dir == ND_DMA_FROM_MEMORY)
-                req->buffer[req->_index] = rdata;
+            {
+                if (req->_store != NULL)
+                    req->_store(req->requester, req, req->_index, rdata);
+                else
+                    req->buffer[req->_index] = rdata;
+            }
 
             req->_index++;
             if (req->_index >= req->word_count)

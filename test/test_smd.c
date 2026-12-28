@@ -336,6 +336,9 @@ static uint16_t cw(unsigned unit, unsigned opcode, unsigned flags)
 
 static void rig_init(rig *r, uint8_t thumbwheel)
 {
+    /* The caller's memory may hold anything before init: no field may count on
+     * being zero (the request structs' queue marks once did). */
+    memset(&r->smd, 0xA5, sizeof(r->smd));
     memset(&r->bus, 0, sizeof(r->bus));
     fake_store_reset(&r->store);
 
@@ -2165,6 +2168,24 @@ static void test_long_mode(void)
     st = rreg(&r, R_STATUS);
     CHECK(st & ST_DATAERR, "long M0: data error b9 (sec 5.4 item 11)");
     CHECK(!(st & ST_ABNORMAL), "long M0: not an abnormal end");
+
+    /* A memory write that fails half way: the word is lost, the ECC still
+     * covers the whole sector (the disk side did not stop). */
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    wreg(&r, R_CONTROL, cw(0, 0, CW_CWR));
+    wreg(&r, R_LOAD_WC, 1u << 2);
+    for (i = 0; i < 600u; i++) r.bus.ram[100u + i] = 0xBEEFu;
+    r.bus.force_err = true;
+    r.bus.force_err_addr = 100 + 300;
+    smd_program(&r, 0, 100, 0, 0, 1, 516);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_run(&r);
+    r.bus.force_err = false;
+    CHECK_EQ(r.bus.ram[100u + 300u], 0xBEEFu, "long M0 failed write: the word is lost");
+    CHECK_EQ(r.bus.ram[100u + 511u], 1, "long M0 failed write: runs on to word 511");
+    CHECK_EQ(r.bus.ram[100u + 512u], (uint16_t)(all >> 48), "long M0 failed write: ECC word 0");
+    CHECK_EQ(r.bus.ram[100u + 515u], (uint16_t)all, "long M0 failed write: ECC low + 377");
+    r.bus.ram[100u + 300u] = 0;                  /* for the long M3 below */
 
     /* All-zero data: ECC 0, end of record 377. Two sectors, 1032 words. */
     wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));

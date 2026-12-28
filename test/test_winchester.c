@@ -321,6 +321,9 @@ static uint16_t cw(unsigned unit, unsigned opcode, unsigned head, unsigned flags
 
 static void rig_init(rig *r, uint8_t thumbwheel)
 {
+    /* The caller's memory may hold anything before init: no field may count on
+     * being zero (the request structs' queue marks once did). */
+    memset(&r->wd, 0xA5, sizeof(r->wd));
     memset(&r->bus, 0, sizeof(r->bus));
     fake_store_reset(&r->store);
 

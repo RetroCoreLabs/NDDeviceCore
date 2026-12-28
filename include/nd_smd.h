@@ -222,10 +222,11 @@ typedef enum
     ND_SMD_PHASE_STORAGE_READ,   /**< reading one block: disk -> block_buf    */
     ND_SMD_PHASE_DMA_TO_MEM,     /**< writing one block: block_buf -> ND mem  */
     ND_SMD_PHASE_DMA_FROM_MEM,   /**< reading one block: ND mem -> block_buf  */
-    ND_SMD_PHASE_DMA_COMPARE,    /**< M3: ND mem -> cmp_buf, then compared    */
+    ND_SMD_PHASE_WRITE_FILL,     /**< M1: zero to the end of the last sector  */
+    ND_SMD_PHASE_DMA_COMPARE,    /**< M3: ND mem words compared as they come  */
     ND_SMD_PHASE_STORAGE_WRITE,  /**< writing one block: block_buf -> disk     */
     ND_SMD_PHASE_TEST_TO_MEM,    /**< test mode M0: pattern -> ND mem          */
-    ND_SMD_PHASE_TEST_COMPARE,   /**< test mode M3: ND mem -> cmp_buf vs pattern */
+    ND_SMD_PHASE_TEST_COMPARE,   /**< test mode M3: ND mem vs pattern           */
     ND_SMD_PHASE_FORMAT_FETCH,   /**< M5: one track's address fields -> cmp_buf */
     ND_SMD_PHASE_SEARCH,         /**< M6: waiting for a seek-complete pulse    */
     ND_SMD_PHASE_END_PENDING     /**< done; ends when end_delay has run out    */
@@ -347,6 +348,10 @@ typedef struct nd_smd
     uint32_t chunk_words;         /**< words in the block now in flight       */
     uint32_t chunk_sectors;       /**< whole sectors the block covers on disk */
     uint32_t chunk_offset;        /**< words of the block passed a failed cycle */
+    uint32_t mismatch_at;         /**< M3: first word that differed; none = chunk_words */
+    uint32_t fill_at;             /**< WRITE_FILL: next word to zero          */
+    uint64_t ecc_reg;             /**< long mode: ECC shift register          */
+    uint32_t ecc_words;           /**< long mode: data words shifted into it  */
     bool     long_mode;           /**< this transfer runs in long mode        */
     uint32_t test_index;          /**< test mode: next pattern word number    */
     uint32_t end_delay;           /**< ticks before END_PENDING may end       */
@@ -365,7 +370,7 @@ typedef struct nd_smd
 
     /* --- buffers ------------------------------------------------------- */
     uint16_t block_buf[ND_DMA_MAX_WORDS]; /**< the ONE block data buffer      */
-    uint16_t cmp_buf[ND_DMA_MAX_WORDS];   /**< M3: the memory side of a compare */
+    uint16_t cmp_buf[ND_DMA_MAX_WORDS];   /**< M5: address fields; DMA target of M3 */
 
     /* --- request structs borrowed by the shared engines --------------- */
     nd_dma_request     dreq;      /**< at most one DMA request in flight      */

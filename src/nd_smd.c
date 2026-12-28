@@ -381,28 +381,11 @@ static uint16_t smd_ecc_pattern(const nd_smd *s)
 }
 
 /* --- endianness: media bytes <-> ND words ------------------------------ *
- * Same big-endian convention as the floppy driver and the oracle's
- * `(block[o] << 8) | block[o+1]` read / `hi=data>>8, lo=data` write: ND word i
- * == (byte[2i] << 8) | byte[2i+1]. We convert IN PLACE inside block_buf. */
-static void pack_bytes_to_words(nd_smd *s, uint32_t words)
-{
-    uint8_t *b = (uint8_t *)s->block_buf;
-    uint32_t i;
-    for (i = 0; i < words; i++)
-        s->block_buf[i] = (uint16_t)(((uint16_t)b[2u * i] << 8) | b[2u * i + 1u]);
-}
-
-static void unpack_words_to_bytes(nd_smd *s, uint32_t words)
-{
-    uint8_t *b = (uint8_t *)s->block_buf;
-    uint32_t i;
-    for (i = 0; i < words; i++)
-    {
-        uint16_t w = s->block_buf[i];
-        b[2u * i]      = (uint8_t)(w >> 8);    /* big-endian high byte */
-        b[2u * i + 1u] = (uint8_t)(w & 0xFFu); /* big-endian low byte  */
-    }
-}
+ * block_buf always holds MEDIA bytes, big-endian words (nd_media_word in
+ * nd_dma.h), the same convention as the floppy driver and the oracle's
+ * `(block[o] << 8) | block[o+1]` read / `hi=data>>8, lo=data` write. The words
+ * are turned round one at a time as the DMA engine moves them: see "the words
+ * of a transfer" below. */
 
 /* --- test mode and long mode ------------------------------------------- */
 
@@ -439,9 +422,10 @@ static uint16_t smd_test_pattern_word(uint32_t index)
  * to the zero initial state"). Ported from nd100x smd_long_extra_words. NOT
  * VERIFIED (nd100x BUGS.md S2): the order the bits enter (taken as each word's
  * bit 15 first), and whether the real network of Fig. 5, with its three feed
- * points X1/X2/X3, leaves the same 56 bits. 'data' is the sector's 512 words;
- * 'out' gets ECC bits 55..0 then the end-of-record byte 377. */
-static void smd_long_extra_words(const uint16_t *data, uint16_t out[4])
+ * points X1/X2/X3, leaves the same 56 bits. The register takes the sector one
+ * word at a time, in order, as the words pass: smd_ecc_feed shifts in a data
+ * word, smd_ecc_word gives ECC bits 55..0 then the end-of-record byte 377. */
+static uint64_t smd_ecc_feed(uint64_t reg, uint16_t v)
 {
     const uint64_t mask = (UINT64_C(1) << 56) - 1u;
     const uint64_t poly = (UINT64_C(1) << 55) | (UINT64_C(1) << 49) | (UINT64_C(1) << 45) |
@@ -451,29 +435,24 @@ static void smd_long_extra_words(const uint16_t *data, uint16_t out[4])
                           (UINT64_C(1) << 16) | (UINT64_C(1) << 15) | (UINT64_C(1) << 14) |
                           (UINT64_C(1) << 12) | (UINT64_C(1) << 11) | (UINT64_C(1) << 9) |
                           (UINT64_C(1) << 5) | (UINT64_C(1) << 1) | UINT64_C(1);
-    uint64_t reg = 0;
-    uint64_t all;
-    uint32_t w;
     int b;
 
-    for (w = 0; w < SMD_SECTOR_WORDS; w++)
+    for (b = 15; b >= 0; b--)
     {
-        uint16_t v = data[w];
-        for (b = 15; b >= 0; b--)
-        {
-            uint64_t fb = ((uint64_t)((v >> b) & 1u)) ^ ((reg >> 55) & 1u);
-            reg = (reg << 1) & mask;
-            if (fb)
-                reg ^= poly;
-        }
+        uint64_t fb = ((uint64_t)((v >> b) & 1u)) ^ ((reg >> 55) & 1u);
+        reg = (reg << 1) & mask;
+        if (fb)
+            reg ^= poly;
     }
+    return reg;
+}
 
+/* Extra word 0..3 of a long sector whose 512 data words are in 'reg'. */
+static uint16_t smd_ecc_word(uint64_t reg, uint32_t n)
+{
     /* 56 ECC bits + 8 end-of-record bits = 64 bits = 4 words, first bit first. */
-    all = (reg << 8) | 0xFFu;
-    out[0] = (uint16_t)(all >> 48);
-    out[1] = (uint16_t)(all >> 32);
-    out[2] = (uint16_t)(all >> 16);
-    out[3] = (uint16_t)all;
+    uint64_t all = (reg << 8) | 0xFFu;
+    return (uint16_t)(all >> (48u - 16u * n));
 }
 
 /* --- address fields (Write Format, M5) ---------------------------------- */
@@ -752,7 +731,8 @@ static bool smd_skip_failed_word(nd_smd *s, const nd_dma_request *req,
     s->dreq.mem_addr   = s->mem_addr + s->chunk_offset;
     s->dreq.buffer     = base + s->chunk_offset;
     s->dreq.word_count = s->chunk_words - s->chunk_offset;
-    nd_dma_submit(s->dma, &s->dreq);
+    /* The same per-word work goes on from the word after the lost one. */
+    nd_dma_submit_words(s->dma, &s->dreq, s->dreq._fetch, s->dreq._store);
     return true;
 }
 
@@ -779,8 +759,67 @@ static void smd_size_chunk(nd_smd *s)
     }
 }
 
+/* --- the words of a transfer --------------------------------------------- *
+ * Done one word at a time by the DMA engine as each word moves (nd_dma.h). */
+
+/* Word 'at' of the disk side of the block: the media, and in long mode after
+ * the 512 data words the sector's ECC and end of record. The words are asked
+ * for in order; one that is asked for again goes into the ECC once. */
+static uint16_t smd_disk_word(nd_smd *s, uint32_t at)
+{
+    uint16_t v;
+
+    if (s->long_mode && at >= SMD_SECTOR_WORDS)
+        return smd_ecc_word(s->ecc_reg, at - SMD_SECTOR_WORDS);
+
+    v = nd_media_word(s->block_buf, at);
+    if (s->long_mode && at == s->ecc_words)
+    {
+        s->ecc_reg = smd_ecc_feed(s->ecc_reg, v);
+        s->ecc_words++;
+    }
+    return v;
+}
+
+/* M0: the disk's word to ND memory. chunk_offset: see smd_skip_failed_word. */
+static uint16_t smd_fetch_disk(void *requester, const nd_dma_request *req, uint32_t index)
+{
+    nd_smd *s = (nd_smd *)requester;
+    (void)req;
+    return smd_disk_word(s, s->chunk_offset + index);
+}
+
+/* Test mode M0: the pattern generator's word to ND memory. */
+static uint16_t smd_fetch_pattern(void *requester, const nd_dma_request *req, uint32_t index)
+{
+    nd_smd *s = (nd_smd *)requester;
+    (void)req;
+    return smd_test_pattern_word(s->test_index + s->chunk_offset + index);
+}
+
+/* M3: a memory word against the disk's. mismatch_at keeps the first one. */
+static void smd_store_compare(void *requester, nd_dma_request *req, uint32_t index,
+                              uint16_t value)
+{
+    nd_smd *s = (nd_smd *)requester;
+    (void)req;
+    if (value != smd_disk_word(s, index) && index < s->mismatch_at)
+        s->mismatch_at = index;
+}
+
+/* Test mode M3: a memory word against the pattern's. */
+static void smd_store_compare_pattern(void *requester, nd_dma_request *req,
+                                      uint32_t index, uint16_t value)
+{
+    nd_smd *s = (nd_smd *)requester;
+    (void)req;
+    if (value != smd_test_pattern_word(s->test_index + index) && index < s->mismatch_at)
+        s->mismatch_at = index;
+}
+
 static void smd_submit_dma(nd_smd *s, nd_dma_dir dir, uint16_t *buffer,
-                           nd_smd_phase phase)
+                           nd_smd_phase phase, nd_dma_fetch_fn fetch,
+                           nd_dma_store_fn store)
 {
     s->dreq.dir         = dir;
     s->dreq.mem_addr    = s->mem_addr;
@@ -790,8 +829,11 @@ static void smd_submit_dma(nd_smd *s, nd_dma_dir dir, uint16_t *buffer,
     s->dreq.on_complete = smd_dma_complete;
 
     s->chunk_offset = 0;
+    s->mismatch_at  = s->chunk_words;   /* none */
+    s->ecc_reg      = 0;
+    s->ecc_words    = 0;
     s->phase = phase;
-    nd_dma_submit(s->dma, &s->dreq);
+    nd_dma_submit_words(s->dma, &s->dreq, fetch, store);
 }
 
 static void smd_submit_storage(nd_smd *s, nd_storage_op op, nd_smd_phase phase)
@@ -816,24 +858,24 @@ static void smd_start_chunk(nd_smd *s)
     if (s->test_mode && s->op == ND_SMD_OP_READ)
     {
         /* Test mode M0: the pattern generator, not the disk, feeds memory. */
-        uint32_t i;
-        for (i = 0; i < s->chunk_words; i++)
-            s->block_buf[i] = smd_test_pattern_word(s->test_index + i);
         s->chunk_sectors = 0;
-        smd_submit_dma(s, ND_DMA_TO_MEMORY, s->block_buf, ND_SMD_PHASE_TEST_TO_MEM);
+        smd_submit_dma(s, ND_DMA_TO_MEMORY, s->block_buf, ND_SMD_PHASE_TEST_TO_MEM,
+                       smd_fetch_pattern, NULL);
         return;
     }
     if (s->test_mode && s->op == ND_SMD_OP_COMPARE)
     {
         /* Test mode M3: memory is compared with the same stream. */
         s->chunk_sectors = 0;
-        smd_submit_dma(s, ND_DMA_FROM_MEMORY, s->cmp_buf, ND_SMD_PHASE_TEST_COMPARE);
+        smd_submit_dma(s, ND_DMA_FROM_MEMORY, s->cmp_buf, ND_SMD_PHASE_TEST_COMPARE,
+                       NULL, smd_store_compare_pattern);
         return;
     }
     if (s->op == ND_SMD_OP_WRITE)
     {
         /* M1: ND memory -> block_buf, then to the disk. */
-        smd_submit_dma(s, ND_DMA_FROM_MEMORY, s->block_buf, ND_SMD_PHASE_DMA_FROM_MEM);
+        smd_submit_dma(s, ND_DMA_FROM_MEMORY, s->block_buf, ND_SMD_PHASE_DMA_FROM_MEM,
+                       NULL, nd_dma_media_store);
         return;
     }
     /* M0, M2, M3: read the block's sectors from the disk first. */
@@ -846,7 +888,8 @@ static void smd_start_format_fetch(nd_smd *s)
 {
     s->chunk_words = 2u * s->geo_spt;
     s->chunk_sectors = 0;
-    smd_submit_dma(s, ND_DMA_FROM_MEMORY, s->cmp_buf, ND_SMD_PHASE_FORMAT_FETCH);
+    smd_submit_dma(s, ND_DMA_FROM_MEMORY, s->cmp_buf, ND_SMD_PHASE_FORMAT_FETCH,
+                   NULL, NULL);
 }
 
 /* ExecuteGO: the guest has loaded Core Address / Word Count / Block Address and
@@ -1170,8 +1213,8 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
     switch (s->phase)
     {
     case ND_SMD_PHASE_DMA_COMPARE:
-        /* M3: one block of memory words arrived in cmp_buf; compare it with the
-         * disk words in block_buf. As nd100x (execute_go,
+        /* M3: one block of memory words arrived, each compared with the disk's
+         * as it came (smd_store_compare). As nd100x (execute_go,
          * DEVICE_OP_COMPARE_TRANSFER): the first difference, or a failed memory
          * read, is a compare error (b10) - handle_error(COMPARER_ERROR), which
          * also sets abnormal completion (b12) - and the operation ends at once
@@ -1180,11 +1223,7 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
          * be set", and sec 3.7.2 / Fig. 14 do not list compare error among the
          * abnormal ends (SB13, SB8, SB7, SB6, SB5), so the card should neither
          * set b12 nor stop. */
-        for (i = 0; i < valid; i++)
-        {
-            if (s->cmp_buf[i] != s->block_buf[i])
-                break;
-        }
+        i = (s->mismatch_at < valid) ? s->mismatch_at : valid;
         if (i < valid || req->error)
         {
             s->comparer_error = true;
@@ -1201,11 +1240,7 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
          * completion (b12), and the operation ends at once. Suspected nd100x
          * bug, see nd100x BUGS.md: the same sec 3.7.2 / Fig. 14 reason as the
          * disk compare above. */
-        for (i = 0; i < valid; i++)
-        {
-            if (s->cmp_buf[i] != smd_test_pattern_word(s->test_index + i))
-                break;
-        }
+        i = (s->mismatch_at < valid) ? s->mismatch_at : valid;
         if (i < valid || req->error)
         {
             s->comparer_error = true;
@@ -1259,14 +1294,13 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
          * sector writes zero for the rest of it (nd100x BUGS.md S5: sec 2.8
          * says the count is a whole number of sectors for M0-M3, so what the
          * drive writes after the last word is not described). */
-        uint32_t data_words = s->chunk_words;
-        uint32_t sector_words = s->chunk_sectors * SMD_SECTOR_WORDS;
-        if (s->long_mode && data_words > SMD_SECTOR_WORDS)
-            data_words = SMD_SECTOR_WORDS;
-        for (i = data_words; i < sector_words; i++)
-            s->block_buf[i] = 0;
-        unpack_words_to_bytes(s, sector_words);
-        smd_submit_storage(s, ND_STORAGE_WRITE_BLOCK, ND_SMD_PHASE_STORAGE_WRITE);
+        s->fill_at = s->chunk_words;
+        if (s->long_mode && s->fill_at > SMD_SECTOR_WORDS)
+            s->fill_at = SMD_SECTOR_WORDS;
+        if (s->fill_at < s->chunk_sectors * SMD_SECTOR_WORDS)
+            s->phase = ND_SMD_PHASE_WRITE_FILL;   /* tick(): a few at a time */
+        else
+            smd_submit_storage(s, ND_STORAGE_WRITE_BLOCK, ND_SMD_PHASE_STORAGE_WRITE);
         break;
     }
 
@@ -1313,11 +1347,7 @@ static void smd_storage_complete(void *requester, nd_storage_request *req)
             smd_media_fault(s);    /* READ_ERROR */
             break;
         }
-        /* Raw media bytes are in block_buf; convert to host words. In long
-         * mode the sector's ECC and end of record follow its 512 words. */
-        pack_bytes_to_words(s, s->chunk_sectors * SMD_SECTOR_WORDS);
-        if (s->long_mode)
-            smd_long_extra_words(s->block_buf, &s->block_buf[SMD_SECTOR_WORDS]);
+        /* Raw media bytes are in block_buf. smd_disk_word gives the words. */
 
         if (s->op == ND_SMD_OP_READ_PARITY)
         {
@@ -1331,12 +1361,14 @@ static void smd_storage_complete(void *requester, nd_storage_request *req)
         if (s->op == ND_SMD_OP_COMPARE)
         {
             /* M3: read the same words from ND memory into cmp_buf. */
-            smd_submit_dma(s, ND_DMA_FROM_MEMORY, s->cmp_buf, ND_SMD_PHASE_DMA_COMPARE);
+            smd_submit_dma(s, ND_DMA_FROM_MEMORY, s->cmp_buf, ND_SMD_PHASE_DMA_COMPARE,
+                           NULL, smd_store_compare);
             break;
         }
 
         /* M0: the words go to ND memory. */
-        smd_submit_dma(s, ND_DMA_TO_MEMORY, s->block_buf, ND_SMD_PHASE_DMA_TO_MEM);
+        smd_submit_dma(s, ND_DMA_TO_MEMORY, s->block_buf, ND_SMD_PHASE_DMA_TO_MEM,
+                       smd_fetch_disk, NULL);
         break;
 
     case ND_SMD_PHASE_STORAGE_WRITE:
@@ -1668,6 +1700,10 @@ static void smd_reset(nd_device *dev)
     nd_device_clear_interrupt(dev, dev->int_level);
 }
 
+/* Words zeroed per tick in WRITE_FILL: well under 1 us, so the bus loop is
+ * never held (see nd_dma.h). */
+#define SMD_FILL_WORDS_PER_TICK 16u
+
 static uint16_t smd_tick(nd_device *dev)
 {
     nd_smd *s = (nd_smd *)dev;
@@ -1693,6 +1729,16 @@ static uint16_t smd_tick(nd_device *dev)
      * smd_read_end) and runs the M6 search (nd100x smd_search_tick). */
     if (s->end_delay > 0u)
         s->end_delay--;
+
+    /* M1: zero for the rest of a sector the word count did not fill. */
+    if (s->phase == ND_SMD_PHASE_WRITE_FILL)
+    {
+        uint32_t end = s->chunk_sectors * SMD_SECTOR_WORDS;
+        for (u = 0; u < SMD_FILL_WORDS_PER_TICK && s->fill_at < end; u++)
+            s->block_buf[s->fill_at++] = 0;
+        if (s->fill_at >= end)
+            smd_submit_storage(s, ND_STORAGE_WRITE_BLOCK, ND_SMD_PHASE_STORAGE_WRITE);
+    }
 
     if (s->phase == ND_SMD_PHASE_END_PENDING && s->end_delay == 0u)
     {
@@ -1926,6 +1972,11 @@ bool nd_smd_init(nd_smd *s,
 
     s->dma   = dma;
     s->store = store;
+
+    /* The engines refuse a request that is already marked queued. The caller's
+     * memory may hold anything, so say it here: no request is queued yet. */
+    s->dreq._queued = false;
+    s->sreq._queued = false;
 
     /* Default controller model: the 15 MHz SMD card (ND632, cards 3043/3044),
      * with the memory address / word count flip-flop. nd100x defaults to the
