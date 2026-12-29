@@ -89,6 +89,7 @@ Consumers do **not** need this CMake file — the nd-120 harness just adds the
 | TAPE-400 papertape reader | implemented | 400-403 (thumbwheel 0)<br>404-407 (thumbwheel 1) | 02 / 22 | 12 | no |
 | Floppy DMA (3106/3112) | implemented | 1560-1567 | 021 | 11 | yes |
 | SMD disk | implemented | 1540-1547 | 017 | 11 | yes |
+| Winchester disk (3041/3038) | implemented | 500-507 (thumbwheel 0)<br>510-517 (thumbwheel 1) | 01 / 05 | 11 | yes |
 | SCSI (NCR 5386), with discs and a Tandberg TDC 3600 tape drive | implemented | 144300 (thumbwheel 0), +100 for each next | 140440-140443 | 11 | yes |
 
 The tape drive keeps its cartridge as a `.tap` image, the format of the SIMH

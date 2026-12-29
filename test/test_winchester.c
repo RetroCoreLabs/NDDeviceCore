@@ -142,13 +142,43 @@ static void fk_irq_set(void *ctx, uint16_t level, bool active)
     b->irq_last_active = active;
 }
 
+/* The bus side comes in where the disc side lets it: a test puts register reads
+ * and writes there. Not from inside a register access, nothing interrupts that. */
+static int  g_lock_depth;
+static void (*g_bus_hook)(void) = NULL;
+
+static uint32_t fk_lock(void *ctx)
+{
+    (void)ctx;
+    return (uint32_t)g_lock_depth++;
+}
+
+static void fk_unlock(void *ctx, uint32_t was)
+{
+    (void)ctx;
+    g_lock_depth = (int)was;
+    if (was == 0u && g_bus_hook != NULL)
+    {
+        g_lock_depth = 1;               /* the bus side itself is never let in twice */
+        g_bus_hook();
+        g_lock_depth = 0;
+    }
+}
+
+/* A clock for the tests that want one (g_clock_step: what a look at it adds). */
+static uint64_t g_clock;
+static uint32_t g_clock_step;
+static uint64_t fk_ticks(void *ctx) { (void)ctx; g_clock += g_clock_step; return g_clock; }
+
 static const nd_bus_hal FAKE_HAL = {
     .irq_set   = fk_irq_set,
     .dma_start = fk_dma_start,
     .dma_poll  = fk_dma_poll,
     .dma_busy  = fk_dma_busy,
     .ticks     = NULL,
-    .trace     = fk_trace
+    .trace     = fk_trace,
+    .lock      = fk_lock,
+    .unlock    = fk_unlock
 };
 
 /* --- Fake Winchester image (block backend) ------------------------------ *
@@ -239,9 +269,17 @@ static bool fs_busy(void *ctx)
     return ((fake_store *)ctx)->pending;
 }
 
+/* The disc side asks for the image without the lock: the bus side can come in there. */
+static void (*g_info_hook)(void) = NULL;
+
 static bool fs_info(void *ctx, uint8_t unit, uint64_t *sz, bool *ro, bool *att)
 {
     fake_store *s = (fake_store *)ctx;
+    void (*hook)(void) = g_info_hook;
+
+    g_info_hook = NULL;                 /* once */
+    if (hook != NULL)
+        hook();
     if (unit >= UNITS)
         return false;
     if (sz)  *sz  = s->size[unit];
@@ -344,7 +382,7 @@ static void rig_init(rig *r, uint8_t thumbwheel)
 static void rig_run(rig *r)
 {
     int guard = 0;
-    while ((r->wd.phase != ND_WD_PHASE_IDLE ||
+    while ((!nd_winchester_idle(&r->wd) ||
             !nd_dma_engine_idle(&r->eng) ||
             !nd_storage_queue_idle(&r->queue)) &&
            guard < 2000000)
@@ -436,6 +474,411 @@ static uint16_t transfer(rig *r, unsigned unit, unsigned op, unsigned c, unsigne
 
 /* The error bits 4-11 of the status word. */
 #define ST_ERRORS 0x0FF0u
+
+/* --- the bus side in the middle of the disc side's work ----------------- */
+
+static nd_bus_hal g_clock_hal;
+
+/* The rig with a clock. The controller only: the engine keeps the time-less one. */
+static void rig_clock(rig *r, uint32_t step)
+{
+    g_clock_hal        = FAKE_HAL;
+    g_clock_hal.ticks  = fk_ticks;
+    g_clock_step       = step;
+    r->wd.base.hal     = &g_clock_hal;
+}
+
+static void rig_tick(rig *r)
+{
+    r->dev->vt->tick(r->dev);
+    nd_dma_engine_tick(&r->eng);
+    nd_storage_queue_tick(&r->queue);
+}
+
+static rig      *g_brk;
+static unsigned  g_brk_at, g_brk_seen;
+static bool      g_brk_master, g_brk_go;
+static bool      g_brk_quiet;           /* no word may move after the clear */
+static uint16_t  g_brk_ram[RAM_WORDS];
+static uint32_t  g_brk_flight;          /* the word on the bus at the master clear */
+static uint16_t  g_brk_reg[6];
+
+static void registers(rig *r, uint16_t *v)
+{
+    v[0] = r->wd.memory_address;  v[1] = r->wd.memory_address_hi;
+    v[2] = r->wd.word_counter;    v[3] = rreg(r, R_STATUS);
+    v[4] = rreg(r, R_READ_BLOCK); v[5] = r->dev->interrupt_bits;
+}
+
+static void break_in(void)
+{
+    if (g_brk_seen++ != g_brk_at)
+        return;
+    if (g_brk_master)
+    {
+        g_brk->dev->vt->reset(g_brk->dev);
+        memcpy(g_brk_ram, g_brk->bus.ram, sizeof g_brk_ram);
+        g_brk_flight = g_brk->bus.pending ? g_brk->bus.addr : 0xFFFFFFFFu;
+        registers(g_brk, g_brk_reg);
+    }
+    else
+    {
+        wreg(g_brk, R_CONTROL, CW_DEVCLEAR);
+        /* A block of DMA that has begun runs to its end, but none begins. */
+        memcpy(g_brk_ram, g_brk->bus.ram, sizeof g_brk_ram);
+        g_brk_flight = 0xFFFFFFFFu;
+        g_brk_quiet  = !g_brk->wd.dreq._queued;
+    }
+    if (g_brk_go)
+    {
+        setup_transfer(g_brk, 5000, 0, 2, 512);
+        wreg(g_brk, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_ACTIVE | CW_INT_EN));
+    }
+}
+
+/* Device clear or master clear at EVERY place where the disc side lets the bus side
+ * in, from the start of an operation to its end, alone or with another operation at
+ * once. That one must run as if the first had never been: its data, its counters,
+ * one interrupt, no error of the other. After a master clear the registers are at
+ * once those of a card just switched on, and not one more word is moved. */
+static void test_break_in_everywhere(void)
+{
+    static const nd_wd_op first[] = { ND_WD_OP_READ, ND_WD_OP_WRITE, ND_WD_OP_READ_PARITY,
+                                      ND_WD_OP_COMPARE, ND_WD_OP_SEEK, ND_WD_OP_WRITE_FORMAT,
+                                      ND_WD_OP_RETURN_TO_ZERO,
+                                      ND_WD_OP_COMPARE, ND_WD_OP_READ };
+    /* The last two: test mode with a word that differs (two errors, one after the
+     * other), and a cylinder where the arm is not. */
+    enum { TEST_COMPARE = 7, NOT_FOUND = 8 };
+    static rig r;
+    uint16_t   fresh[6];
+    unsigned   i, how, w, places = 0;
+
+    rig_init(&r, 0);
+    registers(&r, fresh);
+
+    for (i = 0; i < sizeof(first) / sizeof(first[0]); i++)
+    for (how = 0; how < 4u; how++)
+    {
+        const nd_wd_op op = first[i];
+
+        g_brk_master = (how & 1u) != 0u;
+        g_brk_go     = (how & 2u) != 0u;
+        for (g_brk_at = 0; ; g_brk_at++)
+        {
+            unsigned early = 0, spoilt = 0, late = 0, wrong = 0;
+            uint32_t n;
+            uint16_t st, now[6];
+            char     msg[96];
+
+            rig_init(&r, 0);
+            fill_media(&r, 0);
+            /* A Write Format of the natural fields of cylinder 0, head 0: with
+             * others the next read would rightly end in an address mismatch. */
+            for (w = 0; w < 9u; w++)
+            {
+                r.bus.ram[100u + 2u * w]      = 0;
+                r.bus.ram[100u + 2u * w + 1u] = (uint16_t)w;
+            }
+            rig_clock(&r, 40u);
+            /* 1100 words: two blocks, and a sector to be filled up. The compare is
+             * of equal words, so that it goes on. */
+            for (w = 0; op == ND_WD_OP_COMPARE && w < 1100u; w++)
+                r.bus.ram[100u + w] = (uint16_t)(4u + w / 512u);
+            setup_transfer(&r, 100, (i == NOT_FOUND) ? 3u : 0u, 4, (op == ND_WD_OP_WRITE_FORMAT) ? 18
+                                        : (op == ND_WD_OP_SEEK)         ? 5 : 1100);
+            wreg(&r, R_CONTROL, cw(0, op, 0, CW_ACTIVE | CW_INT_EN | CW_DIRECTION |
+                                          (i == TEST_COMPARE ? CW_TEST : 0u)));
+
+            g_brk      = &r;
+            g_brk_seen = 0;
+            g_bus_hook = break_in;
+            for (n = 0; n < 200000u && (!nd_winchester_idle(&r.wd) || r.wd.seek_delay[0] != 0u ||
+                                        !nd_dma_engine_idle(&r.eng) ||
+                                        !nd_storage_queue_idle(&r.queue)); n++)
+            {
+                rig_tick(&r);
+                if (r.dev->interrupt_bits != 0u && !nd_winchester_idle(&r.wd))
+                    early++;            /* the end of the first shown as the second's */
+                if (r.wd.go_pending && g_brk_seen > g_brk_at &&
+                    (r.wd.memory_address != 5000u || r.wd.word_counter != 512u))
+                    spoilt++;           /* the first's counters over the new ones */
+            }
+            g_bus_hook = NULL;
+            if (g_brk_seen <= g_brk_at)
+                break;                  /* past the end of the first operation */
+            places++;
+
+            snprintf(msg, sizeof msg, "M%u, %s clear at place %u%s", (unsigned)op,
+                     g_brk_master ? "master" : "device", g_brk_at, g_brk_go ? ", new read" : "");
+            /* A seek to cylinder 5 that had begun when the DEVICE clear came goes on;
+             * the read of cylinder 0 then finds no address. */
+            if (g_brk_go && r.wd.cylinder_pos[0] != 0)
+            {
+                st = status(&r);
+                CHECK(op == ND_WD_OP_SEEK && !g_brk_master && (st & ST_ADDR_MISM) != 0u &&
+                      (st & ST_ON_CYL) != 0u, msg);
+                continue;
+            }
+            for (w = 0; g_brk_go && w < 512u; w++)
+                if (r.bus.ram[5000u + w] != 2u)
+                    wrong++;
+            for (w = 0; (g_brk_master || g_brk_quiet) && w < RAM_WORDS; w++)
+                if (!(g_brk_go && w >= 5000u && w < 5512u) && w != g_brk_flight &&
+                    r.bus.ram[w] != g_brk_ram[w])
+                    late++;
+            CHECK(early == 0u && spoilt == 0u && late == 0u && wrong == 0u && n < 200000u, msg);
+            if (g_brk_master)
+                CHECK(memcmp(g_brk_reg, fresh, sizeof fresh) == 0, msg);
+            if (g_brk_go)
+            {
+                st = status(&r);
+                CHECK((st & (ST_ACTIVE | ST_FINISHED | ST_ON_CYL | ST_ERRORS)) ==
+                      (ST_FINISHED | ST_ON_CYL) &&
+                      r.wd.memory_address == 5512u && r.wd.word_counter == 0u &&
+                      rreg(&r, R_READ_BLOCK) == 3u && r.dev->interrupt_bits == L11, msg);
+            }
+            else if (g_brk_master)
+            {
+                registers(&r, now);
+                CHECK(memcmp(now, fresh, sizeof fresh) == 0, msg);
+            }
+            else
+            {
+                st = status(&r);
+                CHECK((st & (ST_ACTIVE | ST_ON_CYL | ST_ERRORS)) == ST_ON_CYL &&
+                      r.wd.memory_address == 0u && r.wd.word_counter == 0u &&
+                      r.dev->interrupt_bits == 0u, msg);
+            }
+        }
+    }
+    printf("  %u places to break in\n", places);
+    CHECK(places > 300u, "there were places to break in");
+}
+
+/* With a clock the delays are times, however seldom tick() is called, and
+ * nd_winchester_has_work says when a call is worth it. */
+static void test_drive_times(void)
+{
+    static rig r;
+    uint32_t   rev = ND_WD_REVOLUTION_TICKS / 9u * 9u, sect = ND_WD_REVOLUTION_TICKS / 9u;
+    uint32_t   seek3 = 3165u + 11605u * 2u / 339u;
+
+    rig_init(&r, 0);
+    rig_clock(&r, 0u);
+    g_clock = 5000000u;
+    rig_tick(&r);
+    CHECK(!nd_winchester_has_work(&r.wd), "nothing to do");
+
+    wreg(&r, R_LOAD_WC, 3);
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_SEEK, 0, CW_ACTIVE | CW_DIRECTION));
+    CHECK(nd_winchester_has_work(&r.wd) && (status(&r) & (ST_ON_CYL | ST_ACTIVE)) == ST_ACTIVE,
+          "a seek just given: work, and not on cylinder");
+    rig_tick(&r);
+    rig_tick(&r);
+    CHECK(!nd_winchester_has_work(&r.wd), "heads on their way: nothing to do");
+    g_clock += seek3 - 1u;
+    rig_tick(&r);
+    CHECK((status(&r) & ST_ACTIVE) != 0u && !nd_winchester_has_work(&r.wd), "one tick too early");
+    g_clock += 1u;
+    CHECK(nd_winchester_has_work(&r.wd), "the heads arrive: work");
+    rig_tick(&r);
+    CHECK((status(&r) & (ST_ON_CYL | ST_ACTIVE | ST_FINISHED)) == (ST_ON_CYL | ST_FINISHED) &&
+          !nd_winchester_has_work(&r.wd), "on cylinder, finished, nothing to do");
+
+    /* The seek curve's other points: 340 of 1021 = 28 ms, the full stroke = 62 ms. */
+    wreg(&r, R_LOAD_WC, 340);
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_SEEK, 0, CW_ACTIVE | CW_DIRECTION));
+    rig_tick(&r);
+    CHECK_EQ(r.wd.end_delay, 14770u, "a third of the stroke: the average seek");
+    g_clock += 14770u;
+    rig_tick(&r);
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_RETURN_TO_ZERO, 0, CW_ACTIVE));
+    rig_tick(&r);
+    CHECK(r.wd.end_delay > 14770u, "343 back to 0 takes a little longer");
+    g_clock += r.wd.end_delay;
+    rig_tick(&r);
+    wreg(&r, R_LOAD_WC, 2000);
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_SEEK, 0, CW_ACTIVE | CW_DIRECTION));
+    rig_tick(&r);
+    CHECK_EQ(r.wd.end_delay, 32705u, "the full stroke");
+    CHECK_EQ(r.wd.cylinder_pos[0], 1021, "stops at the last cylinder");
+
+    /* A device clear does not stop the heads: on cylinder when they are there, no
+     * "finished" of the cleared seek, and the next operation waits for them. */
+    wreg(&r, R_CONTROL, CW_DEVCLEAR | CW_INT_EN);
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_RETURN_TO_ZERO, 0, CW_ACTIVE | CW_INT_EN));
+    rig_tick(&r);
+    rig_tick(&r);
+    CHECK(!nd_winchester_has_work(&r.wd) && (status(&r) & ST_ON_CYL) == 0u,
+          "the next one waits for the heads of the cleared seek");
+    g_clock += 32705u;
+    CHECK(nd_winchester_has_work(&r.wd), "they arrive");
+    rig_tick(&r);
+    CHECK((status(&r) & (ST_ON_CYL | ST_ACTIVE)) == ST_ACTIVE && r.wd.end_delay == 32705u,
+          "and leave at once for cylinder 0");
+    g_clock += 32705u;
+    rig_tick(&r);
+    CHECK((status(&r) & (ST_ON_CYL | ST_TRACK0 | ST_ACTIVE)) == (ST_ON_CYL | ST_TRACK0) &&
+          r.dev->interrupt_bits == L11, "on cylinder 0");
+
+    /* A transfer: the first sector comes round, then a sector time each. Sector 0
+     * passes the heads at every multiple of a revolution. */
+    g_clock = (uint64_t)rev * 1000u + 2u * sect + 1u;       /* just past the start of sector 2 */
+    (void)status(&r);
+    setup_transfer(&r, 100, 0, 2, 1024);
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_ACTIVE));
+    rig_tick(&r);
+    CHECK_EQ(r.wd.end_delay, rev - 1u + 2u * sect, "just missed: a whole turn, then two sectors");
+    while (r.wd.phase != ND_WD_PHASE_END_PENDING)
+        rig_tick(&r);
+    CHECK(!nd_winchester_has_work(&r.wd), "the data is there, the drive is not through");
+    g_clock += r.wd.end_delay - 1u;
+    rig_tick(&r);
+    CHECK((status(&r) & ST_ACTIVE) != 0u, "one tick too early");
+    g_clock += 1u;
+    rig_tick(&r);
+    CHECK((status(&r) & (ST_ACTIVE | ST_FINISHED)) == ST_FINISHED, "through");
+
+    /* An address that is not found: that sector has to pass too. Errors found
+     * before any sector passes: the short delay. */
+    (void)status(&r);
+    setup_transfer(&r, 100, 1, 0, 512);
+    g_clock = (uint64_t)rev * 2000u;
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_ACTIVE));
+    rig_tick(&r);
+    CHECK_EQ(r.wd.end_delay, sect, "address mismatch: after the first sector");
+    g_clock += sect;
+    rig_tick(&r);
+    (void)status(&r);
+    setup_transfer(&r, 100, 0, 31, 512);
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_ACTIVE));
+    rig_tick(&r);
+    CHECK_EQ(r.wd.end_delay, ND_WD_END_DELAY_TICKS, "no such sector on the track: the short delay");
+    g_clock += ND_WD_END_DELAY_TICKS;
+    rig_tick(&r);
+    CHECK((status(&r) & (ST_ADDR_MISM | ST_ACTIVE)) == ST_ADDR_MISM, "and the error");
+
+    /* A format is a whole track, from sector 0 on. */
+    setup_transfer(&r, 100, 0, 0, 18);
+    g_clock = (uint64_t)rev * 3000u;
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_WRITE_FORMAT, 0, CW_ACTIVE));
+    rig_tick(&r);
+    CHECK_EQ(r.wd.end_delay, rev, "M5: one turn");
+
+    /* Without a clock a wait counts as work: tick() is the time. */
+    rig_init(&r, 0);
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_RETURN_TO_ZERO, 0, CW_ACTIVE));
+    rig_tick(&r);
+    CHECK(nd_winchester_has_work(&r.wd), "no clock: call me");
+    CHECK(!nd_winchester_has_work(NULL), "no controller: no work");
+}
+
+/* Clears and commands at moments of their own. */
+static rig *g_hook_rig;
+static void clear_from_info(void) { g_hook_rig->dev->vt->reset(g_hook_rig->dev); }
+
+static void test_clears_and_commands(void)
+{
+    static rig r;
+    unsigned   master, n;
+
+    /* Before the disc side has seen the GO. */
+    for (master = 0; master < 2u; master++)
+    {
+        rig_init(&r, 0);
+        fill_media(&r, 0);
+        setup_transfer(&r, 100, 0, 4, 512);
+        wreg(&r, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_ACTIVE | CW_INT_EN));
+        if (master)
+            r.dev->vt->reset(r.dev);
+        else
+            wreg(&r, R_CONTROL, CW_DEVCLEAR);
+        CHECK(nd_winchester_idle(&r.wd), "a GO not yet begun is gone");
+        rig_run(&r);
+        CHECK(r.bus.ram[100] == 0u && r.dev->interrupt_bits == 0u, "and does nothing");
+    }
+
+    /* A seek not yet begun: the arm stays, on cylinder. */
+    wreg(&r, R_LOAD_WC, 5);
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_SEEK, 0, CW_ACTIVE | CW_DIRECTION));
+    wreg(&r, R_CONTROL, CW_DEVCLEAR);
+    CHECK((status(&r) & (ST_ON_CYL | ST_TRACK0)) == (ST_ON_CYL | ST_TRACK0), "the seek never began");
+
+    /* Master clear while the disc side works out a seek: the arm is at 0. */
+    rig_init(&r, 0);
+    g_hook_rig = &r;
+    wreg(&r, R_LOAD_WC, 5);
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_SEEK, 0, CW_ACTIVE | CW_DIRECTION));
+    g_info_hook = clear_from_info;
+    r.dev->vt->tick(r.dev);
+    CHECK(g_info_hook == NULL && r.wd.cylinder_pos[0] == 0 && r.wd.on_cylinder[0],
+          "master clear in the middle: the seek does not move the arm any more");
+    rig_run(&r);
+    CHECK(r.wd.cylinder_pos[0] == 0 && r.wd.on_cylinder[0] && !r.wd.ready_for_transfer,
+          "nor later");
+
+    /* A second GO while the first runs: active until the second is through. NOT
+     * known: what the card does with it; here it waits its turn. */
+    rig_init(&r, 0);
+    fill_media(&r, 0);
+    (void)status(&r);
+    setup_transfer(&r, 100, 0, 4, 512);
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_ACTIVE));
+    rig_tick(&r);
+    setup_transfer(&r, 3000, 0, 5, 512);
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_ACTIVE));
+    for (n = 0; n < 200000u && !nd_winchester_idle(&r.wd); n++)
+    {
+        rig_tick(&r);
+        if (!nd_winchester_idle(&r.wd) && !r.wd.active)
+            break;
+    }
+    CHECK(nd_winchester_idle(&r.wd), "never shown as finished before the second is");
+    CHECK(r.bus.ram[100] == 4u && r.bus.ram[3000] == 5u, "both are carried out");
+
+    /* A device clear while the drive is not through yet: work, at once. */
+    rig_init(&r, 0);
+    rig_clock(&r, 0u);
+    setup_transfer(&r, 100, 0, 4, 512);
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_ACTIVE));
+    for (n = 0; n < 200000u && r.wd.phase != ND_WD_PHASE_END_PENDING; n++)
+        rig_tick(&r);
+    CHECK(!nd_winchester_has_work(&r.wd), "waiting for the drive");
+    wreg(&r, R_CONTROL, CW_DEVCLEAR);
+    CHECK(nd_winchester_has_work(&r.wd), "the clear is work");
+    rig_tick(&r);
+    CHECK(nd_winchester_idle(&r.wd) && !nd_winchester_has_work(&r.wd), "and done in one tick");
+
+    /* The disc cannot be read: the end after the short delay (nd100x). */
+    wreg(&r, R_LOAD_WC, 5);
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_SEEK, 0, CW_ACTIVE | CW_DIRECTION));
+    rig_tick(&r);
+    g_clock += r.wd.end_delay;
+    rig_tick(&r);
+    setup_transfer(&r, 100, 5, 0, 512);     /* past the end of the test's little image */
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_ACTIVE));
+    for (n = 0; n < 200000u && r.wd.phase != ND_WD_PHASE_END_PENDING; n++)
+        rig_tick(&r);
+    CHECK_EQ(r.wd.end_delay, ND_WD_END_DELAY_TICKS, "disc fault: the short delay");
+    CHECK(r.wd.disk_fault, "disc fault");
+}
+
+/* The registers are the program's again as soon as the operation is activated. */
+static void test_registers_after_the_go(void)
+{
+    static rig r;
+
+    rig_init(&r, 0);
+    fill_media(&r, 0);
+    (void)status(&r);
+    setup_transfer(&r, 100, 0, 4, 512);
+    wreg(&r, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_ACTIVE));
+    setup_transfer(&r, 3000, 9, 1, 7);
+    rig_run(&r);
+    CHECK(r.bus.ram[100] == 4u && r.bus.ram[611] == 4u && r.bus.ram[3000] == 0u,
+          "loading registers right after the GO does not change the operation");
+}
 
 int main(void)
 {
@@ -590,8 +1033,7 @@ int main(void)
         setup_transfer(&r, 0x0100, 0, 0, 512);
         wreg(&r, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_ACTIVE));
 
-        CHECK(r.wd.phase != ND_WD_PHASE_IDLE || r.wd.words_left == 0,
-              "M0 left IDLE - the phase machine started");
+        CHECK(!nd_winchester_idle(&r.wd), "M0: the operation is under way");
         rig_run(&r);
 
         CHECK_EQ(r.bus.ram[0x0100], 0x1000, "M0: first word landed in ND memory");
@@ -1112,14 +1554,17 @@ int main(void)
         CHECK((st & ST_ACTIVE) != 0 && (st & ST_ON_CYL) == 0,
               "M4: active and not on cylinder straight after the activate (sec 3.4.5)");
 
-        /* It ends after exactly ND_WD_END_DELAY_TICKS device ticks. */
-        for (t = 1; t < ND_WD_END_DELAY_TICKS; t++)
+        /* It ends after exactly the time of a 3-cylinder seek: 6 ms for the
+         * first, and two of the 339 steps to 28 ms (1022 cylinders). */
+        for (t = 1; t < 3165u + 11605u * 2u / 339u; t++)
             r.dev->vt->tick(r.dev);
-        CHECK((status(&r) & ST_ACTIVE) != 0, "M4: still active one tick before the end delay");
+        st = status(&r);
+        CHECK((st & ST_ACTIVE) != 0 && (st & ST_ON_CYL) == 0,
+              "M4: still active, heads on their way, one tick before the end");
         r.dev->vt->tick(r.dev);
         st = status(&r);
         CHECK((st & ST_ACTIVE) == 0 && (st & ST_ON_CYL) != 0 && (st & ST_FINISHED) != 0,
-              "M4: ends on the end-delay tick, on cylinder again");
+              "M4: ends when the heads arrive, on cylinder again");
         CHECK_EQ(r.wd.word_counter, 3, "M4 leaves the step count in the word count");
         CHECK_EQ(r.wd.memory_address, 0x0345, "M4 leaves the memory address alone");
 
@@ -1484,6 +1929,11 @@ int main(void)
         CHECK((status(&r) & ST_ERRORS) == 0 && r.wd.memory_address == 0x0400 + 512,
               "the compare latched at activation runs to its end");
     }
+
+    test_drive_times();
+    test_registers_after_the_go();
+    test_clears_and_commands();
+    test_break_in_everywhere();
 
     printf("=== %d of %d checks passed ===\n", g_checks - g_failures, g_checks);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");

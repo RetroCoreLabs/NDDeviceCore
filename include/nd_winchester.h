@@ -200,16 +200,30 @@ typedef enum
 
 /**
  * Device ticks an operation stays active at the least, counted from its
- * activation. This is nd100x's IODELAY_HDD (devices_types.h, 10), the flat
- * delay its every operation ends on at the earliest; nd100x ticks its devices
- * once per executed instruction. It keeps an operation active long enough for
- * the status read a driver makes straight after the activate (SINTRAN
- * WINCHESTER:NPL, WDACT: "CONTROLLER NOT ACTIVE AFTER ACTIVATE"). It is NOT
- * the drive's real time: the seek curve, the rotation and the sector time of
- * nd100x (BUGS.md W9) are not modelled here, because the HAL tick counter has
- * no defined rate. Open item in HANDOFF.md.
+ * activation. This is nd100x's IODELAY_HDD (devices_types.h, 10), and the whole
+ * time of an operation that ends in an error before any sector has passed. It
+ * keeps an operation active long enough for the status read a driver makes
+ * straight after the activate (SINTRAN WINCHESTER:NPL, WDACT: "CONTROLLER NOT
+ * ACTIVE AFTER ACTIVATE").
  */
 #define ND_WD_END_DELAY_TICKS 10u
+
+/**
+ * The drive's times, in the ticks of nd_bus_hal.ticks (527.5 a ms), the figures of
+ * nd100x device_winchester.c: the Micropolis 1320 series' data (3600 rpm;
+ * track-to-track 6 ms, average 28 ms "including settling time", full stroke 62
+ * ms), given once for every member, the 1325 (DISC-74MB) included. Assumptions, not
+ * from a data sheet (nd100x BUGS.md W9): the seek curve is two straight lines
+ * through those three points, the average being a third of the stroke, and the
+ * other drive types get the same figures. nd100x measured why they matter: with
+ * every operation over after 10 ticks, DISC-TEMA's PARITY-CHECK now and then found
+ * "Controller not active after activate". Argument: tenths of a ms.
+ */
+#define ND_WD_MS_X10_TO_TICKS(ms_x10_) (((ms_x10_) * 5275u) / 100u)
+#define ND_WD_REVOLUTION_TICKS        ND_WD_MS_X10_TO_TICKS(167u)
+#define ND_WD_SEEK_ONE_TRACK_TICKS    ND_WD_MS_X10_TO_TICKS(60u)
+#define ND_WD_SEEK_AVERAGE_TICKS      ND_WD_MS_X10_TO_TICKS(280u)
+#define ND_WD_SEEK_FULL_STROKE_TICKS  ND_WD_MS_X10_TO_TICKS(620u)
 
 /**
  * Which card. Status bit 13 distinguishes them on a status read: the 3041
@@ -237,13 +251,14 @@ typedef enum
  * completion callback.
  *
  * EVERY activated operation ends LATER, never inside the IOX that activated
- * it: its last step moves it to END_PENDING, and tick() ends it once
- * ND_WD_END_DELAY_TICKS have passed since the activation (nd100x
- * device_winchester.c wd_end_later / wd_transfer_end).
+ * it: the register write only leaves it for tick(), its last step moves it to
+ * END_PENDING, and tick() ends it once the drive's time for it has passed since
+ * the activation (nd100x device_winchester.c wd_end_later / wd_transfer_end).
  */
 typedef enum
 {
     ND_WD_PHASE_IDLE = 0,       /**< no command running                     */
+    ND_WD_PHASE_START,          /**< taken, tick() is to begin it           */
     ND_WD_PHASE_STORAGE_READ,   /**< reading sectors: disk -> block_buf     */
     ND_WD_PHASE_DMA_TO_MEM,     /**< M0: block_buf -> ND memory             */
     ND_WD_PHASE_DMA_FROM_MEM,   /**< M1: ND memory -> block_buf             */
@@ -270,6 +285,22 @@ typedef struct
     uint8_t  head;
     uint16_t field[ND_WD_MAX_SECTORS_PER_TRACK][2];
 } nd_wd_track_format;
+
+/** An activated operation: the registers as they were when it was given. */
+typedef struct
+{
+    nd_wd_op       op;
+    nd_wd_seek_dir seek_dir;
+    uint8_t        unit;
+    uint8_t        head;
+    bool           test_mode;
+    bool           bad_track;
+    uint32_t       cylinder;
+    uint32_t       sector;
+    uint32_t       mem_addr;
+    uint32_t       words;         /**< the step count for M4                 */
+    uint64_t       at;            /**< when it was given                     */
+} nd_wd_command;
 
 /**
  * Instance state. Allocate it yourself; this library never allocates.
@@ -312,7 +343,7 @@ typedef struct nd_winchester
     nd_wd_seek_dir seek_dir;      /**< control word b14                      */
     /* Status b14, per unit. Master clear puts every arm on cylinder 0 and on
      * cylinder (sec 3.4.8, sec 5.5); M4 and M7 drop it while the arm travels
-     * and every completion puts it back (sec 3.4.5). */
+     * (sec 3.4.5). */
     bool     on_cylinder[ND_WD_MAX_UNITS];
 
     /* M4 is a RELATIVE step seek (step count in the word-count register,
@@ -320,6 +351,18 @@ typedef struct nd_winchester
      * each arm is. A transfer only finds its sectors on the cylinder the arm
      * is on (sec 2.2, sec 4.4 phase 2, sec 5.5). */
     int32_t  cylinder_pos[ND_WD_MAX_UNITS];
+    uint32_t seek_delay[ND_WD_MAX_UNITS]; /**< the heads travel this long, 0: they do not */
+    uint64_t seek_from[ND_WD_MAX_UNITS];  /**< they left then; later: arrived then */
+
+    /* --- bus side -> disc side ------------------------------------------ *
+     * A register write may come in the middle of the disc side's work
+     * (nd_bus_hal.lock). It never touches a running operation or a queue: it
+     * leaves one of these. */
+    bool          go_pending;     /**< an activation waits: 'go'             */
+    volatile bool aborted;        /**< device clear: the operation under way *
+                                   *   ends without showing in any register  */
+    volatile bool no_dma;         /**< master clear: ... and moves no more words */
+    nd_wd_command go;
 
     /* Tracks formatted with address fields other than the natural ones, per
      * unit (see nd_wd_track_format and ND_WD_MAX_FORMATTED_TRACKS). The pack
@@ -344,14 +387,16 @@ typedef struct nd_winchester
     bool     ma_write_ff;
     bool     ma_read_ff;
 
-    /* --- live command geometry (latched on GO from the selected unit) --- */
+    /* --- the operation under way (the disc side's) ---------------------- */
+    nd_wd_command cmd;            /**< as it was given                       */
+    int32_t  arm;                 /**< the unit's cylinder when it began     */
     nd_wd_phase phase;            /**< current phase                         */
     uint8_t  unit;                /**< selected drive for this command       */
     nd_wd_op op;                  /**< operation latched at activation: a    */
                                   /*   later control word must not change it */
-    uint8_t  op_head;             /**< head latched at activation (M5)       */
     uint64_t calls;               /**< of tick(): the time without a clock (nd_hal_now) */
-    uint64_t end_from;            /**< the activation: END_PENDING lasts a while from it */
+    uint64_t end_from;            /**< the activation: END_PENDING lasts ... */
+    uint32_t end_delay;           /**< ... this long from it                 */
     uint32_t sectors_total;       /**< sectors this transfer touches         */
     uint32_t test_index;          /**< test mode: words done (pattern phase) */
     uint32_t chunk_offset;        /**< words of the M0 chunk already handled */
@@ -403,6 +448,18 @@ bool nd_winchester_init(nd_winchester *w,
  * the equivalence-gate build. A NULL w is ignored.
  */
 void nd_winchester_set_controller(nd_winchester *w, nd_wd_controller controller);
+
+/** tick() can go on now: it waits for no DMA, no storage and not for the drive
+ *  (without a clock a wait for the drive counts as work: it is tick() that lets the
+ *  time pass). For a consumer that calls tick() only when there is something to do.
+ *  From either side. */
+bool nd_winchester_has_work(const nd_winchester *w);
+
+/** No operation under way and none waiting for tick() to begin it. */
+static inline bool nd_winchester_idle(const nd_winchester *w)
+{
+    return w->phase == ND_WD_PHASE_IDLE && !w->go_pending;
+}
 
 /** Convenience: the nd_device view of this core. */
 static inline nd_device *nd_winchester_device(nd_winchester *w)

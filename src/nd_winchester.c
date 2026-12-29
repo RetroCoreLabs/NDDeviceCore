@@ -198,6 +198,109 @@ static bool wd_unit_info(nd_winchester *w, uint8_t unit,
                                out_size, out_ro, out_attached);
 }
 
+/* --- the two sides ------------------------------------------------------ *
+ * Register accesses, IDENT and master clear are the bus side and may come at any
+ * moment, on another processor too; tick() and the completion callbacks are the
+ * disc side. A register write that starts an operation only leaves it in 'go':
+ * the disc side takes it from there. Everything a register shows is changed with
+ * the lock held (nd_bus_hal.lock), and the running operation (phase, cmd, the
+ * counters, the queues) is the disc side's alone. */
+#define WD_LOCK(w_)          nd_hal_lock((w_)->base.hal, (w_)->base.ctx)
+#define WD_UNLOCK(w_, was_)  nd_hal_unlock((w_)->base.hal, (w_)->base.ctx, (was_))
+
+static uint64_t wd_now(const nd_winchester *w)
+{
+    return nd_hal_now(w->base.hal, w->base.ctx, &w->calls);
+}
+
+/* The bus side's look at the phase. The disc side goes from one to the next
+ * without the lock, but to and from IDLE only with it: idle or not is sure. */
+ND_UNLOCKED_LOOK static nd_wd_phase wd_look_phase(const nd_winchester *w)
+{
+    return w->phase;
+}
+
+/* M4 and M7 move the arm. */
+static bool wd_moves_arm(nd_wd_op op)
+{
+    return op == ND_WD_OP_SEEK || op == ND_WD_OP_RETURN_TO_ZERO;
+}
+
+/* Status bit 14 of a unit: its heads stand still, and no seek waits to begin.
+ * (Sec 3.4.5: a seek "is completed when the heads are settled over the correct
+ * tracks".) A seek drops the bit in the activating register write already,
+ * though the disc side starts it a little later. With the lock held. */
+static void wd_show_arm(nd_winchester *w, uint32_t u)
+{
+    const bool waits  = w->go_pending && w->go.unit == u && wd_moves_arm(w->go.op);
+    const bool begins = !w->aborted && wd_look_phase(w) == ND_WD_PHASE_START &&
+                        w->cmd.unit == u && wd_moves_arm(w->cmd.op);
+
+    w->on_cylinder[u] = w->seek_delay[u] == 0u && !waits && !begins;
+}
+
+/* --- the drive's times (nd_winchester.h; nd100x wd_seek_ticks and the rest) -- */
+static uint32_t wd_seek_ticks(const nd_winchester *w, uint32_t from, uint32_t to)
+{
+    uint32_t       distance = (from > to) ? from - to : to - from;
+    const uint32_t full     = (w->geo_max_cyl > 0u) ? w->geo_max_cyl - 1u : 0u;
+    const uint32_t third    = full / 3u;
+
+    if (distance == 0u)
+        return 0u;
+    if (third < 2u)
+        return ND_WD_SEEK_ONE_TRACK_TICKS;
+    if (distance <= third)
+        return ND_WD_SEEK_ONE_TRACK_TICKS +
+               ((ND_WD_SEEK_AVERAGE_TICKS - ND_WD_SEEK_ONE_TRACK_TICKS) *
+                (distance - 1u)) / (third - 1u);
+    if (distance > full)
+        distance = full;
+    return ND_WD_SEEK_AVERAGE_TICKS +
+           ((ND_WD_SEEK_FULL_STROKE_TICKS - ND_WD_SEEK_AVERAGE_TICKS) *
+            (distance - third)) / (full - third);
+}
+
+/* How long the drive works on `sectors` sectors from `sector` on: the first one
+ * comes round, and they pass. The arm does not move; the driver seeks first (sec
+ * 2.2). The pack turns all the time, so where it is follows from the clock:
+ * sector 0 passes the heads at every multiple of a revolution. (nd100x works a
+ * finished transfer's time out after it has moved the sector register on, so it
+ * waits for the sector AFTER the transfer; here it is the first.) */
+static uint32_t wd_transfer_ticks(const nd_winchester *w, uint32_t sector, uint32_t sectors)
+{
+    const uint32_t spt         = (w->geo_spt > 0u) ? w->geo_spt : 1u;
+    const uint32_t sector_time = ND_WD_REVOLUTION_TICKS / spt;
+    const uint32_t rev         = sector_time * spt;
+    const uint32_t angle       = (uint32_t)(w->end_from % rev);
+    const uint32_t ticks       = (sector * sector_time + rev - angle) % rev +
+                                 sectors * sector_time;
+
+    return (ticks < ND_WD_END_DELAY_TICKS) ? ND_WD_END_DELAY_TICKS : ticks;
+}
+
+/* M4 and M7: the heads leave for `cylinder`. On-cylinder drops for a moment even
+ * when they are there already, as in nd100x. */
+static void wd_heads_move(nd_winchester *w, uint32_t cylinder)
+{
+    uint32_t ticks = wd_seek_ticks(w, (uint32_t)w->arm, cylinder);
+    uint32_t was;
+
+    if (ticks < ND_WD_END_DELAY_TICKS)
+        ticks = ND_WD_END_DELAY_TICKS;
+    w->end_delay = ticks;
+
+    was = WD_LOCK(w);
+    if (!w->aborted)
+    {
+        w->cylinder_pos[w->unit] = (int32_t)cylinder;
+        w->seek_from[w->unit]    = w->end_from;
+        w->seek_delay[w->unit]   = ticks;
+        wd_show_arm(w, w->unit);
+    }
+    WD_UNLOCK(w, was);
+}
+
 /* --- flip-flops (sec 3.2) ----------------------------------------------- *
  * "The upper/lower selection flip-flop is set by master clear, programmed
  * device clear, read status register or activation." All FOUR call this. */
@@ -362,11 +465,32 @@ static long wd_chs_to_lba(const nd_winchester *w, int cylinder, int head, int se
  * its retry and recalibrate path. Ported from nd100x wd_end_later.
  *
  * The error bits are set by the caller and stay set; wd_transfer_end only
- * ends the operation. tick() calls it once ND_WD_END_DELAY_TICKS have passed.
+ * ends the operation. tick() calls it once the drive's time for the operation
+ * (end_delay) has passed since the activation.
  */
 static void wd_end_later(nd_winchester *w)
 {
     w->phase = ND_WD_PHASE_END_PENDING;
+}
+
+/* The disc side sets an error bit of the operation it is working on - unless a
+ * device clear has ended that operation meanwhile. */
+static void wd_flag(nd_winchester *w, bool *bit)
+{
+    const uint32_t was = WD_LOCK(w);
+
+    if (!w->aborted)
+        *bit = true;
+    WD_UNLOCK(w, was);
+}
+
+/* The operation cannot go on: the error bit, and the end after the short delay
+ * (nd100x wd_end_later: IODELAY_HDD, whatever the drive had been doing). */
+static void wd_fail(nd_winchester *w, bool *bit)
+{
+    wd_flag(w, bit);
+    w->end_delay = ND_WD_END_DELAY_TICKS;
+    wd_end_later(w);
 }
 
 /*
@@ -375,9 +499,8 @@ static void wd_end_later(nd_winchester *w)
  * with a device operation" - an operation that ended in error has still
  * finished.
  *
- * Sec 3.4.5: a seek "is completed when the heads are settled over the correct
- * tracks", so the end of an operation is also the moment the unit's arm is on
- * cylinder again - for every operation, the ones that end in error included.
+ * Nothing of this shows when a device clear has ended the operation already
+ * (aborted), or when the program has given the next one meanwhile.
  *
  * INTERRUPT. Only the sec 4.1 condition (ready AND control bit 0) is
  * evaluated, as nd100x does (wd_transfer_end returns interruptEnabled); control
@@ -389,16 +512,20 @@ static void wd_end_later(nd_winchester *w)
  */
 static void wd_transfer_end(nd_winchester *w)
 {
-    if (w->unit < ND_WD_MAX_UNITS)
-        w->on_cylinder[w->unit] = true;
-
-    w->active = false;
-    w->ready_for_transfer = true;
-    wd_clear_flipflops(w);
+    const uint32_t was = WD_LOCK(w);
 
     w->phase = ND_WD_PHASE_IDLE;
-
-    wd_update_interrupt(w);
+    if (!w->aborted && !w->go_pending)
+    {
+        w->active = false;
+        w->ready_for_transfer = true;
+        wd_clear_flipflops(w);
+        wd_update_interrupt(w);
+    }
+    w->aborted = false;
+    w->no_dma  = false;
+    wd_show_arm(w, w->unit);    /* a seek that never began leaves the arm on cylinder */
+    WD_UNLOCK(w, was);
 }
 
 /* Write the running address and the residual count back into the registers,
@@ -408,9 +535,15 @@ static void wd_transfer_end(nd_winchester *w)
  * registers as loaded, as nd100x's early returns do. */
 static void wd_write_back(nd_winchester *w)
 {
-    w->memory_address    = (uint16_t)(w->mem_addr & 0xFFFFu);
-    w->memory_address_hi = (uint8_t)((w->mem_addr >> 16) & 0xFFu);
-    w->word_counter      = (uint16_t)(w->words_left & 0xFFFFu);
+    const uint32_t was = WD_LOCK(w);
+
+    if (!w->aborted)
+    {
+        w->memory_address    = (uint16_t)(w->mem_addr & 0xFFFFu);
+        w->memory_address_hi = (uint8_t)((w->mem_addr >> 16) & 0xFFu);
+        w->word_counter      = (uint16_t)(w->words_left & 0xFFFFu);
+    }
+    WD_UNLOCK(w, was);
 }
 
 /*
@@ -426,9 +559,15 @@ static void wd_write_back(nd_winchester *w)
  */
 static void wd_advance_block_address(nd_winchester *w, uint32_t sectors)
 {
-    uint16_t sec = (uint16_t)((w->block_address + (uint16_t)sectors) & 0x1Fu);
-    w->block_address = (uint16_t)((w->block_address & ~0x1Fu) | sec);
-    w->sector = sec;   /* the decoded copy follows the ONE register */
+    const uint32_t was = WD_LOCK(w);
+
+    if (!w->aborted)
+    {
+        uint16_t sec = (uint16_t)((w->block_address + (uint16_t)sectors) & 0x1Fu);
+        w->block_address = (uint16_t)((w->block_address & ~0x1Fu) | sec);
+        w->sector = sec;   /* the decoded copy follows the ONE register */
+    }
+    WD_UNLOCK(w, was);
 }
 
 /* A data transfer (M0-M3) ran to its end: registers back, block address on by
@@ -565,7 +704,7 @@ static bool wd_address_fields_found(nd_winchester *w, uint32_t cylinder,
     {
         nd_wd_track_format *t;
 
-        if ((int32_t)cylinder != w->cylinder_pos[w->unit])
+        if ((int32_t)cylinder != w->arm)
             return false;
 
         t = wd_find_track_format(w, w->unit, cylinder, head);
@@ -674,7 +813,7 @@ static void wd_start_dma_from_mem(nd_winchester *w, uint16_t *buffer,
 
     w->mismatch_at = words;   /* none */
     w->phase = phase;
-    nd_dma_submit_words(w->dma, &w->dreq, NULL, store);
+    nd_dma_submit_guarded(w->dma, &w->dreq, NULL, store, &w->no_dma);
 }
 
 /* Submit a DMA to ND memory of the next chunk's words from block_buf (M0 and
@@ -691,7 +830,7 @@ static void wd_start_dma_to_mem(nd_winchester *w, nd_wd_phase phase,
 
     w->chunk_offset = 0u;
     w->phase = phase;
-    nd_dma_submit_words(w->dma, &w->dreq, fetch, NULL);
+    nd_dma_submit_guarded(w->dma, &w->dreq, fetch, NULL, &w->no_dma);
 }
 
 /* A failed memory WRITE (M0, test-mode M0): nd100x carries on. wd_execute_go
@@ -713,7 +852,7 @@ static bool wd_skip_failed_word(nd_winchester *w, const nd_dma_request *req)
     w->dreq.buffer     = w->block_buf + w->chunk_offset;
     w->dreq.word_count = n - w->chunk_offset;
     /* The same per-word work goes on from the word after the lost one. */
-    nd_dma_submit_words(w->dma, &w->dreq, w->dreq._fetch, w->dreq._store);
+    nd_dma_submit_guarded(w->dma, &w->dreq, w->dreq._fetch, w->dreq._store, &w->no_dma);
     return true;
 }
 
@@ -767,7 +906,7 @@ static void wd_test_next(nd_winchester *w)
          * carry no valid check word, so every test mode transfer ends with CRC
          * error. (41030 has bit 13 clear; on a 3041 bit 13 always reads 1.)
          * The word count ends at 0; the block address does not move. */
-        w->crc_error = true;
+        wd_flag(w, &w->crc_error);
         wd_write_back(w);
         wd_end_later(w);
         return;
@@ -818,7 +957,7 @@ static void wd_test_dma_complete(nd_winchester *w, nd_dma_request *req)
          * address stops at the failing word and the operation ends as a test
          * mode transfer does (nd100x: "break", then the normal write-back with
          * the word count at 0). */
-        w->dma_channel_error = true;
+        wd_flag(w, &w->dma_channel_error);
         w->mem_addr  += req->words_moved;
         w->words_left = 0;
         wd_test_next(w);
@@ -831,7 +970,7 @@ static void wd_test_dma_complete(nd_winchester *w, nd_dma_request *req)
          * then change to 43030" - compare error, bit 10. nd100x does not stop
          * at the mismatch in test mode; the count runs to its end. */
         if (w->mismatch_at < n)
-            w->compare_error = true;
+            wd_flag(w, &w->compare_error);
     }
 
     w->mem_addr   += n;
@@ -842,10 +981,35 @@ static void wd_test_dma_complete(nd_winchester *w, nd_dma_request *req)
 
 /* --- ExecuteGO ----------------------------------------------------------- */
 
-/* ExecuteGO: the guest has loaded memory address / word count / block address
- * and just wrote a control word with bit 2 (active). Ported from nd100x
+/* The activated operation becomes the one under way. Only with the phase idle,
+ * and with the lock held. */
+static void wd_take_go(nd_winchester *w)
+{
+    w->go_pending = false;
+    w->cmd        = w->go;
+    w->unit       = w->cmd.unit;
+    w->op         = w->cmd.op;
+    w->arm        = w->cylinder_pos[w->unit];
+    w->mem_addr   = w->cmd.mem_addr;
+    w->words_left = w->cmd.words;
+    w->test_index = 0;
+    w->end_from   = w->cmd.at;
+    w->end_delay  = ND_WD_END_DELAY_TICKS;   /* unless the drive has work */
+    w->phase      = ND_WD_PHASE_START;
+}
+
+/* Test mode, and an operation that uses the pattern generator instead of the drive. */
+static bool wd_without_drive(const nd_winchester *w)
+{
+    return w->cmd.test_mode && w->op <= ND_WD_OP_COMPARE;
+}
+
+/* ExecuteGO, from tick(): the guest had loaded memory address / word count /
+ * block address and written a control word with bit 2 (active);
+ * wd_write_control_word kept them all in 'go', so what the registers are loaded
+ * with meanwhile does not touch this operation. Ported from nd100x
  * wd_execute_go, in its order. Every path ends through wd_end_later or the
- * phase machine, never inside this IOX. */
+ * phase machine. */
 static void wd_execute_go(nd_winchester *w)
 {
     uint64_t image_bytes = 0;
@@ -853,18 +1017,11 @@ static void wd_execute_go(nd_winchester *w)
     bool read_only = false;
     long lba;
 
-    w->unit       = w->selected_unit;
-    w->op         = w->device_operation;
-    w->op_head    = w->head;
-    w->mem_addr   = ((uint32_t)w->memory_address_hi << 16) | w->memory_address;
-    w->words_left = w->word_counter;
-    w->test_index = 0;
-
     /* --- test mode: the pattern generator, no drive (sec 5.4) ------------ *
      * Before the attach check: "the disk drive need not be connected". Only
      * the transfer operations M0-M3 use the generator; M4, M5 and M7 in test
      * mode take the normal path below. No address check is made. */
-    if (w->test_mode && w->op <= ND_WD_OP_COMPARE)
+    if (wd_without_drive(w))
     {
         wd_test_next(w);
         return;
@@ -880,12 +1037,16 @@ static void wd_execute_go(nd_winchester *w)
     if (!wd_unit_info(w, w->unit, &image_bytes, &read_only, &attached) ||
         !attached)
     {
-        w->disk_fault = true;
-        wd_end_later(w);
+        wd_fail(w, &w->disk_fault);
         return;
     }
 
     wd_select_geometry(w, image_bytes);
+
+    /* Heads that arrived after the activation (a seek ended by a device clear):
+     * the drive's time for this operation begins there. */
+    if (w->end_from < w->seek_from[w->unit])
+        w->end_from = w->seek_from[w->unit];
 
     switch (w->op)
     {
@@ -898,10 +1059,10 @@ static void wd_execute_go(nd_winchester *w)
          * means "towards cylinder 0". The memory address and the word count
          * are left as they are.
          */
-        int32_t steps = (int32_t)w->word_counter;
-        int32_t pos   = w->cylinder_pos[w->unit];
+        int32_t steps = (int32_t)w->cmd.words;
+        int32_t pos   = w->arm;
 
-        if (w->seek_dir == ND_WD_SEEK_IN)
+        if (w->cmd.seek_dir == ND_WD_SEEK_IN)
             pos -= steps;   /* bit 14 = 0: towards cylinder 0 */
         else
             pos += steps;
@@ -916,21 +1077,17 @@ static void wd_execute_go(nd_winchester *w)
         if ((uint32_t)pos > w->geo_max_cyl - 1u)
             pos = (int32_t)(w->geo_max_cyl - 1u);
 
-        w->cylinder_pos[w->unit] = pos;
-
-        /* Status bit 14 "On cylinder" reads 0 while the heads travel; the
-         * completion puts it back. */
-        w->on_cylinder[w->unit] = false;
+        /* Status bit 14 "On cylinder" reads 0 while the heads travel. */
+        wd_heads_move(w, (uint32_t)pos);
         wd_end_later(w);
         return;
     }
 
     case ND_WD_OP_RETURN_TO_ZERO:
         /* Sec 3.4.8: the disc seeks to cylinder 0 "and clears the seek error
-         * bit in the unit"; it is not on cylinder until it has settled. */
-        w->cylinder_pos[w->unit] = 0;
-        w->on_cylinder[w->unit]  = false;
-        w->rtz_violation = false;
+         * bit in the unit" (the activation cleared status bit 5 with the other
+         * error bits); it is not on cylinder until it has settled. */
+        wd_heads_move(w, 0u);
         wd_end_later(w);
         return;
 
@@ -954,12 +1111,11 @@ static void wd_execute_go(nd_winchester *w)
      * No sector on the pack carries such an address, so the compare finds
      * none: address mismatch. The block address does not move (nd100x returns
      * before wd_advance_block_address). */
-    if ((uint32_t)w->cylinder >= w->geo_max_cyl ||
-        (uint32_t)w->head >= w->geo_heads ||
-        (uint32_t)w->sector >= w->geo_spt)
+    if (w->cmd.cylinder >= w->geo_max_cyl ||
+        w->cmd.head >= w->geo_heads ||
+        w->cmd.sector >= w->geo_spt)
     {
-        w->address_mismatch = true;
-        wd_end_later(w);
+        wd_fail(w, &w->address_mismatch);
         return;
     }
 
@@ -969,8 +1125,7 @@ static void wd_execute_go(nd_winchester *w)
     if (read_only &&
         (w->op == ND_WD_OP_WRITE || w->op == ND_WD_OP_WRITE_FORMAT))
     {
-        w->disk_fault = true;
-        wd_end_later(w);
+        wd_fail(w, &w->disk_fault);
         return;
     }
 
@@ -983,9 +1138,11 @@ static void wd_execute_go(nd_winchester *w)
      * the first track's worth is used (W2). */
     if (w->op == ND_WD_OP_WRITE_FORMAT)
     {
-        uint32_t sectors = (uint32_t)w->word_counter / 2u;
+        uint32_t sectors = w->cmd.words / 2u;
         if (sectors > w->geo_spt)
             sectors = w->geo_spt;
+        /* A format writes the whole track from sector 0 round. */
+        w->end_delay = wd_transfer_ticks(w, 0u, w->geo_spt);
         w->sectors_total = sectors;
         wd_start_dma_from_mem(w, w->block_buf, 2u * sectors, ND_WD_PHASE_FORMAT_FETCH,
                               NULL);
@@ -994,22 +1151,23 @@ static void wd_execute_go(nd_winchester *w)
 
     /* --- every sector's address field must be found on the arm's cylinder */
     {
-        uint32_t count = ((uint32_t)w->word_counter + WD_SECTOR_WORDS - 1u) / WD_SECTOR_WORDS;
+        uint32_t count = (w->cmd.words + WD_SECTOR_WORDS - 1u) / WD_SECTOR_WORDS;
         uint32_t found = 0;
 
-        if (!wd_address_fields_found(w, w->cylinder, w->head, w->sector, count,
-                                     w->bad_track, &found))
+        if (!wd_address_fields_found(w, w->cmd.cylinder, w->cmd.head, w->cmd.sector, count,
+                                     w->cmd.bad_track, &found))
         {
             /* The sectors found, plus the one that was not. */
             wd_advance_block_address(w, found + 1u);
-            w->address_mismatch = true;
+            wd_flag(w, &w->address_mismatch);
+            w->end_delay = wd_transfer_ticks(w, w->cmd.sector, found + 1u);
             wd_end_later(w);
             return;
         }
         w->sectors_total = count;
     }
 
-    lba        = wd_chs_to_lba(w, (int)w->cylinder, (int)w->head, (int)w->sector);
+    lba        = wd_chs_to_lba(w, (int)w->cmd.cylinder, (int)w->cmd.head, (int)w->cmd.sector);
     w->position = (uint64_t)lba * w->geo_bps;
 
     if (w->words_left == 0u)
@@ -1019,6 +1177,7 @@ static void wd_execute_go(nd_winchester *w)
         wd_end_later(w);
         return;
     }
+    w->end_delay = wd_transfer_ticks(w, w->cmd.sector, w->sectors_total);
 
     if (w->op == ND_WD_OP_WRITE)
         wd_start_dma_from_mem(w, w->block_buf, chunk_words(w), ND_WD_PHASE_DMA_FROM_MEM,
@@ -1033,6 +1192,12 @@ static void wd_execute_go(nd_winchester *w)
 static void wd_dma_complete(void *requester, nd_dma_request *req)
 {
     nd_winchester *w = (nd_winchester *)requester;
+
+    if (nd_look_flag(&w->aborted))
+    {
+        wd_transfer_end(w);         /* a device clear ended the operation */
+        return;
+    }
 
     if (w->phase == ND_WD_PHASE_TEST_TO_MEM || w->phase == ND_WD_PHASE_TEST_FROM_MEM)
     {
@@ -1053,10 +1218,9 @@ static void wd_dma_complete(void *requester, nd_dma_request *req)
         /* A bus error on a memory READ is a channel error (status bit 11:
          * "FIFO over/under-run or dma channel error"); nd100x sets
          * dmaChannelError when dev_dma_read fails. */
-        w->dma_channel_error = true;
-
         if (w->phase == ND_WD_PHASE_DMA_COMPARE)
         {
+            wd_flag(w, &w->dma_channel_error);
             /* nd100x M3: "break" out of the compare and carry on to the
              * normal write-back, so the address stops at the failing word and
              * the count holds the rest; the block address moves on by the
@@ -1070,7 +1234,7 @@ static void wd_dma_complete(void *requester, nd_dma_request *req)
         /* M0, M1 and M5: the operation ends with the registers as loaded
          * (nd100x returns before its write-back). nd100x cannot fail a memory
          * WRITE, so the M0 case has no counterpart there. */
-        wd_end_later(w);
+        wd_fail(w, &w->dma_channel_error);
         return;
     }
 
@@ -1095,7 +1259,7 @@ static void wd_dma_complete(void *requester, nd_dma_request *req)
         uint32_t n = chunk_words(w);
         if (w->mismatch_at < n)
         {
-            w->compare_error = true;
+            wd_flag(w, &w->compare_error);
             w->mem_addr   += w->mismatch_at;
             w->words_left -= w->mismatch_at;
             wd_transfer_done(w);
@@ -1129,8 +1293,8 @@ static void wd_dma_complete(void *requester, nd_dma_request *req)
          * word count step past them (nd100x). The block address does not
          * move. */
         uint32_t sectors = w->sectors_total;
-        wd_store_track_format(w, w->unit, (uint32_t)w->cylinder_pos[w->unit],
-                              w->op_head, w->block_buf, sectors);
+        wd_store_track_format(w, w->unit, (uint32_t)w->arm,
+                              w->cmd.head, w->block_buf, sectors);
         w->mem_addr   += 2u * sectors;
         w->words_left  = (uint16_t)(w->words_left - 2u * sectors);
         wd_write_back(w);
@@ -1148,6 +1312,12 @@ static void wd_storage_complete(void *requester, nd_storage_request *req)
 {
     nd_winchester *w = (nd_winchester *)requester;
 
+    if (nd_look_flag(&w->aborted))
+    {
+        wd_transfer_end(w);         /* a device clear ended the operation */
+        return;
+    }
+
     switch (w->phase)
     {
     case ND_WD_PHASE_STORAGE_READ:
@@ -1157,8 +1327,7 @@ static void wd_storage_complete(void *requester, nd_storage_request *req)
              * clocks" (sec 3.5 bit 7), as nd100x reports a failed block read
              * (wd_execute_go: blocks_read != block_counter -> diskFault). The
              * registers stay as loaded. */
-            w->disk_fault = true;
-            wd_end_later(w);
+            wd_fail(w, &w->disk_fault);
             break;
         }
 
@@ -1194,8 +1363,7 @@ static void wd_storage_complete(void *requester, nd_storage_request *req)
     case ND_WD_PHASE_STORAGE_WRITE:
         if (req->error)
         {
-            w->disk_fault = true;
-            wd_end_later(w);
+            wd_fail(w, &w->disk_fault);
             break;
         }
         wd_step_chunk(w, chunk_words(w), chunk_sectors(w));
@@ -1280,6 +1448,19 @@ static void wd_write_control_word(nd_winchester *w, uint16_t value)
          * nd100x wd_device_clear. */
 
         wd_set_interrupt(w, false);
+
+        /* An operation not begun is gone. One under way is given up: the disc
+         * side finds out at its next step, and nothing of it shows any more - it
+         * must not end the operation given after this clear. A sector or DMA
+         * block already started still runs to its end first. Heads on their way
+         * arrive all the same; status bit 14 is 0 until then. (In nd100x the
+         * cleared operation's end still comes: "finished", and an interrupt if
+         * enabled, in the middle of whatever was given since.) */
+        w->go_pending = false;
+        if (wd_look_phase(w) != ND_WD_PHASE_IDLE)
+            w->aborted = true;
+        wd_show_arm(w, w->go.unit);
+        wd_show_arm(w, w->selected_unit);
     }
 
     /* Activation (bit 2). Sec 3.4: every device operation code is activated by
@@ -1295,7 +1476,6 @@ static void wd_write_control_word(nd_winchester *w, uint16_t value)
         w->active = true;
         w->ready_for_transfer = false;
         wd_clear_errors(w);
-        w->end_from = nd_hal_now(w->base.hal, w->base.ctx, &w->calls);
 
         /* Sec 4.1 states BINT11 as a condition on the CURRENT status - ready
          * (bit 3) AND enabled (bit 0). Activation drops bit 3, so the line
@@ -1303,7 +1483,23 @@ static void wd_write_control_word(nd_winchester *w, uint16_t value)
          * armed before the operation stays asserted for the whole transfer. */
         wd_set_interrupt(w, false);
 
-        wd_execute_go(w);
+        /* The registers as they are now; tick() begins the operation. Nothing
+         * a register shows depends on what it finds out there, but for "on
+         * cylinder", which a seek drops at once: a driver may look for it right
+         * after the activate. */
+        w->go.op        = w->device_operation;
+        w->go.unit      = w->selected_unit;
+        w->go.test_mode = w->test_mode;
+        w->go.bad_track = w->bad_track;
+        w->go.seek_dir  = w->seek_dir;
+        w->go.head      = w->head;
+        w->go.cylinder  = w->cylinder;
+        w->go.sector    = w->sector;
+        w->go.mem_addr  = ((uint32_t)w->memory_address_hi << 16) | w->memory_address;
+        w->go.words     = w->word_counter;
+        w->go.at        = wd_now(w);
+        w->go_pending   = true;
+        wd_show_arm(w, w->go.unit);
         return;
     }
 
@@ -1319,6 +1515,29 @@ static void wd_write_control_word(nd_winchester *w, uint16_t value)
 }
 
 /* --- device vtable ------------------------------------------------------- */
+
+/* No operation: the working fields as at power-up. */
+static void wd_forget_command(nd_winchester *w)
+{
+    w->phase         = ND_WD_PHASE_IDLE;
+    w->aborted       = false;
+    w->no_dma        = false;
+    w->unit          = 0;
+    w->op            = ND_WD_OP_READ;
+    w->arm           = 0;
+    w->end_from      = 0;
+    w->end_delay     = ND_WD_END_DELAY_TICKS;
+    w->sectors_total = 0;
+    w->test_index    = 0;
+    w->mem_addr      = 0;
+    w->position      = 0;
+    w->words_left    = 0;
+    w->geo_image_bytes = 0;
+    w->geo_heads     = 0;      /* 0: none chosen yet */
+    w->geo_spt       = 0;
+    w->geo_max_cyl   = 0;
+    w->geo_bps       = ND_WD_SECTOR_BYTES;
+}
 
 static void wd_reset(nd_device *dev)
 {
@@ -1351,6 +1570,7 @@ static void wd_reset(nd_device *dev)
     {
         w->on_cylinder[u]  = true;
         w->cylinder_pos[u] = 0;
+        w->seek_delay[u]   = 0;
     }
 
     w->device_operation = ND_WD_OP_READ;
@@ -1363,21 +1583,21 @@ static void wd_reset(nd_device *dev)
     w->cylinder          = 0;
     w->sector            = 0;
 
-    w->phase         = ND_WD_PHASE_IDLE;
-    w->unit          = 0;
-    w->op            = ND_WD_OP_READ;
-    w->op_head       = 0;
-    w->end_from      = 0;
-    w->sectors_total = 0;
-    w->test_index    = 0;
-    w->mem_addr      = 0;
-    w->position      = 0;
-    w->words_left    = 0;
-    w->geo_image_bytes = 0;
-    w->geo_heads     = 0;      /* 0: none chosen yet */
-    w->geo_spt       = 0;
-    w->geo_max_cyl   = 0;
-    w->geo_bps       = ND_WD_SECTOR_BYTES;
+    w->go_pending = false;
+
+    /* The fields of the running operation belong to the disc side, and a master
+     * clear may come in the middle of its work. An operation under way is given
+     * up, as at a device clear, and here it moves no more words either: after a
+     * master clear nothing of it may reach ND memory. */
+    if (wd_look_phase(w) != ND_WD_PHASE_IDLE)
+    {
+        w->aborted = true;
+        w->no_dma  = true;
+    }
+    else
+    {
+        wd_forget_command(w);
+    }
 
     nd_device_clear_interrupt(dev, dev->int_level);
 }
@@ -1389,11 +1609,49 @@ static void wd_reset(nd_device *dev)
 static uint16_t wd_tick(nd_device *dev)
 {
     nd_winchester *w = (nd_winchester *)dev;
+    uint32_t u, was;
+    uint64_t now;
+    bool     arm_travels;
+
+    w->calls++;
+
+    /* The drives: heads arrive when their seek time has run out. And the next
+     * operation, when none is under way. */
+    was = WD_LOCK(w);
+    now = wd_now(w);            /* with the lock: no delay began after this */
+    for (u = 0; u < ND_WD_MAX_UNITS; u++)
+    {
+        if (w->seek_delay[u] > 0u && now - w->seek_from[u] >= w->seek_delay[u])
+        {
+            w->seek_delay[u] = 0u;
+            w->seek_from[u]  = now;     /* from now on: when they arrived */
+            wd_show_arm(w, u);
+        }
+    }
+    if (w->go_pending && w->phase == ND_WD_PHASE_IDLE)
+        wd_take_go(w);
+    arm_travels = w->seek_delay[w->unit] > 0u;
+    WD_UNLOCK(w, was);
+
+    /* A device clear, and nothing in the queues to wait for: out at once. (With
+     * something in them the completion callbacks do it.) */
+    if (nd_look_flag(&w->aborted) && !w->dreq._queued && !w->sreq._queued)
+    {
+        wd_transfer_end(w);
+        return nd_look_16(&dev->interrupt_bits);
+    }
+
+    if (w->phase == ND_WD_PHASE_START)
+    {
+        /* A device clear has ended a seek whose heads are still on their way: the
+         * drive can do nothing before they have settled. */
+        if (!arm_travels || wd_without_drive(w))
+            wd_execute_go(w);
+    }
 
     /* Data movement happens in the DMA/storage completion callbacks. The tick
      * ends an operation that has waited its end delay
      * (nd100x dev_tick_io_delay -> wd_transfer_end). */
-    w->calls++;
 
     /* M1: zero for the rest of a sector the word count did not fill. */
     if (w->phase == ND_WD_PHASE_WRITE_FILL)
@@ -1407,10 +1665,45 @@ static uint16_t wd_tick(nd_device *dev)
     }
 
     if (w->phase == ND_WD_PHASE_END_PENDING &&
-        nd_hal_now(dev->hal, dev->ctx, &w->calls) - w->end_from >= ND_WD_END_DELAY_TICKS)
+        now - w->end_from >= w->end_delay)
         wd_transfer_end(w);
 
     return nd_look_16(&dev->interrupt_bits);
+}
+
+/* The drive is through with it - or there is no clock, and tick() must be called
+ * for time to pass. */
+ND_UNLOCKED_LOOK static bool wd_time_is_up(const nd_winchester *w, uint64_t from, uint32_t delay)
+{
+    return w->base.hal == NULL || w->base.hal->ticks == NULL ||
+           w->base.hal->ticks(w->base.ctx) - from >= delay;
+}
+
+ND_UNLOCKED_LOOK bool nd_winchester_has_work(const nd_winchester *w)
+{
+    uint32_t u;
+
+    if (w == NULL)
+        return false;
+    for (u = 0; u < ND_WD_MAX_UNITS; u++)
+        if (w->seek_delay[u] > 0u && wd_time_is_up(w, w->seek_from[u], w->seek_delay[u]))
+            return true;
+    if (w->aborted && !w->dreq._queued && !w->sreq._queued)
+        return true;
+    switch (w->phase)
+    {
+    case ND_WD_PHASE_IDLE:
+        return w->go_pending;
+    case ND_WD_PHASE_START:
+        /* it may wait for the heads: the loop above says when they are there */
+        return w->seek_delay[w->unit] == 0u || wd_without_drive(w);
+    case ND_WD_PHASE_WRITE_FILL:
+        return true;
+    case ND_WD_PHASE_END_PENDING:
+        return wd_time_is_up(w, w->end_from, w->end_delay);
+    default:
+        return false;
+    }
 }
 
 static uint16_t wd_read(nd_device *dev, uint32_t address)
@@ -1583,6 +1876,8 @@ bool nd_winchester_init(nd_winchester *w,
     w->dreq._queued = false;
     w->sreq._queued = false;
     w->calls        = 0;
+    w->go.unit      = 0;
+    wd_forget_command(w);
 
     /* Default card: the 3041 (5 1/4 inch ST506), whose status bit 13 reads as
      * a constant 1. Set here, not in wd_reset: which card this is, is a
@@ -1593,7 +1888,10 @@ bool nd_winchester_init(nd_winchester *w,
      * wd_reset: they belong to the pack, which a master clear does not
      * touch. */
     for (u = 0; u < ND_WD_MAX_UNITS; u++)
+    {
         w->format_count[u] = 0;
+        w->seek_from[u]    = 0;
+    }
 
     wd_reset(&w->base);
     return true;

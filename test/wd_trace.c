@@ -224,7 +224,7 @@ int main(void)
              * treats this step as a no-op - which is exactly why SETTLE prints
              * nothing, so the two traces still line up. */
             int guard = 0;
-            while ((wd.phase != ND_WD_PHASE_IDLE ||
+            while ((!nd_winchester_idle(&wd) ||
                     !nd_dma_engine_idle(&eng) ||
                     !nd_storage_queue_idle(&queue)) && guard < 2000000)
             {
