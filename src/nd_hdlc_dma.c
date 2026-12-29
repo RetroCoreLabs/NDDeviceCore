@@ -30,10 +30,20 @@
 ** A received byte stays read word, write word, write byte count, one at  **
 ** a time, as nd100x does: those three are not consecutive words.         **
 **                                                                        **
+** TWO SIDES (nd_bus_hal.h, lock). All of this file is the disc side, called **
+** from tick() and from the DMA completions, except hdlc_dma_command() and **
+** hdlc_dma_abort_job(): those are called by a register write or a master  **
+** clear, may come at any point of the rest, and only leave a note. What a **
+** register read shows is changed under the lock, and not any more once    **
+** job_abort is set: then the registers are those of a cleared card.       **
+**                                                                        **
 ** Ronny Hansen                                                           **
 ***************************************************************************/
 
 #include "nd_hdlc_internal.h"
+
+/* Internal command: the part of DEVICE CLEAR that no register shows. */
+#define CMD_CLEAR_LISTS 0xFFu
 
 /* --- Coroutine helpers ---------------------------------------------------- *
  * CO_BEGIN/CO_END open and close a routine's body. CO_DMA submits a request
@@ -103,6 +113,7 @@
 static void dma_complete(void *requester, nd_dma_request *req);
 static void job_step(nd_hdlc *h);
 static void pump_commands(nd_hdlc *h);
+static void clear_dma_command(nd_hdlc *h);
 
 /* ------------------------------------------------------------------------ */
 
@@ -141,7 +152,7 @@ static void dma_start(nd_hdlc *h, nd_dma_dir dir, uint32_t addr, uint16_t *buf, 
     r->requester = h;
     r->on_complete = dma_complete;
     h->job_wait_dma = true;
-    if (!nd_dma_submit(h->dma, r))
+    if (!nd_dma_submit_guarded(h->dma, r, NULL, NULL, &h->job_abort))
     {
         h->job_wait_dma = false;
         h->job_fault = true;
@@ -489,6 +500,8 @@ static int co_read_next_byte(nd_hdlc *h)
 
 /* nd100x dma_receiver_set_rxdma_flag: set flags and raise interrupt on level 13.
  * In: co.rxflag. */
+static void set_rx_status_bits(nd_hdlc *h, uint16_t rxflag);
+
 static int co_set_rxdma_flag(nd_hdlc *h)
 {
     nd_hdlc_co *c = &h->co;
@@ -497,7 +510,12 @@ static int co_set_rxdma_flag(nd_hdlc *h)
     /* LIST_EMPTY: stop the DMA receiver completely.
      * No more processing until SINTRAN issues RECEIVER_CONTINUE. */
     if (c->rxflag & ND_HDLC_RRTS_LIST_EMPTY)
-        hdlc_sig_set_rxa(h, false); /* stop_receiver: receiver active 0 */
+    {
+        const uint32_t was = HDLC_LOCK(h);
+        if (!h->job_abort)
+            hdlc_sig_set_rxa(h, false); /* stop_receiver: receiver active 0 */
+        HDLC_UNLOCK(h, was);
+    }
 
     /* 2. Add SD/DSR flags (burst mode always active) */
     c->rxflag |= ND_HDLC_RRTS_SIGNAL_DETECTOR | ND_HDLC_RRTS_DATA_SET_READY;
@@ -507,11 +525,26 @@ static int co_set_rxdma_flag(nd_hdlc *h)
     if (!c->r_next_valid)
         c->rxflag |= ND_HDLC_RRTS_LIST_EMPTY;
 
-    h->rrts |= c->rxflag;
+    set_rx_status_bits(h, c->rxflag);
+
+    CO_END(c->lc_rxflag);
+}
+
+/* The registers' part of it, in one go: a read sees all of it or nothing. */
+static void set_rx_status_bits(nd_hdlc *h, uint16_t rxflag)
+{
+    const uint32_t was = HDLC_LOCK(h);
+
+    if (h->job_abort)
+    {
+        HDLC_UNLOCK(h, was);
+        return;
+    }
+    h->rrts |= rxflag;
 
     /* C# checks the INPUT flag, not the accumulated status register.
      * This prevents stale listEmpty from previous calls triggering DMAModuleRequest. */
-    if (c->rxflag & ND_HDLC_RRTS_LIST_EMPTY)
+    if (rxflag & ND_HDLC_RRTS_LIST_EMPTY)
         h->rrts |= ND_HDLC_RRTS_DMA_REQUEST; /* List empty always triggers DMA request */
 
     if ((h->rtc & ND_HDLC_RTC_BLOCK_END_IE) && (h->rrts & ND_HDLC_RRTS_BLOCK_END))
@@ -523,8 +556,7 @@ static int co_set_rxdma_flag(nd_hdlc *h)
 
     if ((h->rtc & ND_HDLC_RTC_DMA_MODULE_IE) && (h->rrts & ND_HDLC_RRTS_DMA_REQUEST))
         hdlc_on_dma_interrupt(h, 13);
-
-    CO_END(c->lc_rxflag);
+    HDLC_UNLOCK(h, was);
 }
 
 /* nd100x dma_receiver_find_next_receive_buffer. Result in co.r_find_next. */
@@ -605,18 +637,25 @@ static int co_set_receiver_state(nd_hdlc *h)
     nd_hdlc_co *c = &h->co;
     CO_BEGIN(c->lc_rx_state);
 
-    /* Enable receiver DMA - this allows the receiver to process incoming data */
-    h->rtc |= ND_HDLC_RTC_ENABLE_RECEIVER_DMA;
+    {
+        const uint32_t was = HDLC_LOCK(h);
+        if (!h->job_abort)
+        {
+            /* Enable receiver DMA - this allows the receiver to process incoming data */
+            h->rtc |= ND_HDLC_RTC_ENABLE_RECEIVER_DMA;
 
-    /* Enable the HDLC receiver (the chip's receiver enable input) */
-    h->rtc |= ND_HDLC_RTC_ENABLE_RECEIVER;
-    hdlc_sig_set_rxe(h, true);
+            /* Enable the HDLC receiver (the chip's receiver enable input) */
+            h->rtc |= ND_HDLC_RTC_ENABLE_RECEIVER;
+            hdlc_sig_set_rxe(h, true);
 
-    /* Clear any previous receiver overrun or error states */
-    h->rrts &= (uint16_t)~(ND_HDLC_RRTS_RECEIVER_OVERRUN | ND_HDLC_RRTS_LIST_EMPTY);
+            /* Clear any previous receiver overrun or error states */
+            h->rrts &= (uint16_t)~(ND_HDLC_RRTS_RECEIVER_OVERRUN | ND_HDLC_RRTS_LIST_EMPTY);
 
-    /* Set receiver as active and ready to receive (receiver active signal) */
-    hdlc_sig_set_rxa(h, true);
+            /* Set receiver as active and ready to receive (receiver active signal) */
+            hdlc_sig_set_rxa(h, true);
+        }
+        HDLC_UNLOCK(h, was);
+    }
 
     /* Find the first empty receive buffer if not already loaded */
     if (!h->rx_dcb.valid)
@@ -714,7 +753,12 @@ static int co_receive_frame(nd_hdlc *h)
         if (c->fr_success)
         {
             /* Start and end of message into the chip's receive status byte, so SINTRAN can see it */
-            hdlc_sig_set_rx_status(h, HDLC_RXS_RSOM | HDLC_RXS_REOM);
+            {
+                const uint32_t was = HDLC_LOCK(h);
+                if (!h->job_abort)
+                    hdlc_sig_set_rx_status(h, HDLC_RXS_RSOM | HDLC_RXS_REOM);
+                HDLC_UNLOCK(h, was);
+            }
 
             /* RSOM and REOM */
             c->mark_status = 0x03;
@@ -751,7 +795,7 @@ static int co_receive_frame(nd_hdlc *h)
  * ------------------------------------------------------------------------ */
 
 /* nd100x dma_transmitter_set_txdma_flag: set DMA flags and raise interrupt on level 12 */
-static void set_txdma_flag(nd_hdlc *h, uint16_t flag)
+static void set_txdma_flag_locked(nd_hdlc *h, uint16_t flag)
 {
     h->rtts |= flag;
 
@@ -783,6 +827,28 @@ static void set_engine_sender_state(nd_hdlc *h, int32_t state)
 
     if (state == DMA_SENDER_BLOCK_READY_TO_SEND)
         h->dma_wait_ticks = 10; /* matches C# RetroCore */
+}
+
+static void set_txdma_flag(nd_hdlc *h, uint16_t flag)
+{
+    const uint32_t was = HDLC_LOCK(h);
+    if (!h->job_abort)
+        set_txdma_flag_locked(h, flag);
+    HDLC_UNLOCK(h, was);
+}
+
+/* The list is sent. The status and the fall of the transmitter enable go
+ * together: the ND may answer the interrupt at once with a new IOX+13, and its
+ * enable bit must not be taken away after that. */
+static void transmit_finished(nd_hdlc *h, uint16_t flag)
+{
+    const uint32_t was = HDLC_LOCK(h);
+    if (!h->job_abort)
+    {
+        set_txdma_flag_locked(h, flag);
+        set_engine_sender_state(h, DMA_SENDER_STOPPED);
+    }
+    HDLC_UNLOCK(h, was);
 }
 
 /* The transmit job: nd100x dma_transmitter_send_all_buffers. Reads the TX
@@ -850,8 +916,7 @@ static int co_send_all_buffers(nd_hdlc *h)
             if (!c->r_next_tx)
             {
                 c->tx_tmp_tsb |= ND_HDLC_RTTS_TRANSMISSION_FINISHED | ND_HDLC_RTTS_LIST_END;
-                set_txdma_flag(h, c->tx_tmp_tsb);
-                set_engine_sender_state(h, DMA_SENDER_STOPPED);
+                transmit_finished(h, c->tx_tmp_tsb);
                 CO_RETURN(c->lc_send_all);
             }
             else
@@ -863,8 +928,7 @@ static int co_send_all_buffers(nd_hdlc *h)
         else
         {
             /* End of list */
-            set_txdma_flag(h, ND_HDLC_RTTS_TRANSMISSION_FINISHED | ND_HDLC_RTTS_LIST_END);
-            set_engine_sender_state(h, DMA_SENDER_STOPPED);
+            transmit_finished(h, ND_HDLC_RTTS_TRANSMISSION_FINISHED | ND_HDLC_RTTS_LIST_END);
             CO_RETURN(c->lc_send_all);
         }
     }
@@ -878,11 +942,15 @@ static int co_send_all_buffers(nd_hdlc *h)
 
 static void clear_dma_command(nd_hdlc *h)
 {
-    /* nd100x hdlc_on_dma_clear_command */
-    h->dma_command = 0;
+    /* nd100x hdlc_on_dma_clear_command. Not when a newer command waits: IOX+16
+     * shows that one then. */
+    const uint32_t was = HDLC_LOCK(h);
+    if (!h->job_abort && h->cmd_q_count == 0)
+        h->dma_command = 0;
+    HDLC_UNLOCK(h, was);
 }
 
-static void command_device_clear(nd_hdlc *h)
+static void clear_lists(nd_hdlc *h)
 {
     /* dma_tx_clear */
     h->tx_active = false;
@@ -904,7 +972,17 @@ static void command_device_clear(nd_hdlc *h)
     h->outbound_size = 0;
 
     h->dma_enabled = false;
-    hdlc_sig_reset(h); /* the chip's reset input */
+}
+
+static void command_device_clear(nd_hdlc *h)
+{
+    uint32_t was;
+
+    clear_lists(h);
+    was = HDLC_LOCK(h);
+    if (!h->job_abort)
+        hdlc_sig_reset(h); /* the chip's reset input */
+    HDLC_UNLOCK(h, was);
     clear_dma_command(h);
 }
 
@@ -917,6 +995,9 @@ static int co_command(nd_hdlc *h)
     {
     case ND_HDLC_CMD_DEVICE_CLEAR:
         command_device_clear(h);
+        CO_RETURN(c->lc_cmd);
+    case CMD_CLEAR_LISTS:
+        clear_lists(h);
         CO_RETURN(c->lc_cmd);
     default:
         break;
@@ -953,9 +1034,16 @@ static int co_command(nd_hdlc *h)
 
         /* The chip's mode, sync/address and character length, stored for
          * DUMP DATA MODULE */
-        h->sig.mode = (uint8_t)(h->p_control_register & 0377);
-        h->sig.sync = (uint8_t)(h->p_sync_address & 0377);
-        h->sig.length = (uint8_t)(h->p_character_length & 0377);
+        {
+            const uint32_t was = HDLC_LOCK(h);
+            if (!h->job_abort)
+            {
+                h->sig.mode = (uint8_t)(h->p_control_register & 0377);
+                h->sig.sync = (uint8_t)(h->p_sync_address & 0377);
+                h->sig.length = (uint8_t)(h->p_character_length & 0377);
+            }
+            HDLC_UNLOCK(h, was);
+        }
 
         /* Store displacement parameters in DMA registers */
         h->dma_registers[5] = (uint16_t)h->p_displacement1;
@@ -1027,16 +1115,25 @@ static int co_command(nd_hdlc *h)
 
         /* The chip registers in nd100x's order (reading the receive status
          * clears some of its bits); then the 5 words in one request. */
-        h->mbuf[0] = h->sig.mode;
-        h->mbuf[1] = h->sig.sync;
-        h->mbuf[2] = h->sig.length;
-        h->mbuf[3] = hdlc_sig_read_rx_status(h);
-        h->mbuf[4] = h->sig.tx_control;
+        {
+            const uint32_t was = HDLC_LOCK(h);
+            h->mbuf[0] = h->sig.mode;
+            h->mbuf[1] = h->sig.sync;
+            h->mbuf[2] = h->sig.length;
+            h->mbuf[3] = hdlc_sig_read_rx_status(h);
+            h->mbuf[4] = h->sig.tx_control;
+            HDLC_UNLOCK(h, was);
+        }
         CO_DMA(c->lc_cmd, ND_DMA_TO_MEMORY, c->cmd_addr, h->mbuf, 5);
 
         /* OR the Receiver Status Register into the Receiver Dataflow Status Register to
          * prevent loss of information (nd100x hdlc_on_dma_update_receiver_status) */
-        h->rrts |= (uint16_t)(h->mbuf[3] & 0xFFu);
+        {
+            const uint32_t was = HDLC_LOCK(h);
+            if (!h->job_abort)
+                h->rrts |= (uint16_t)(h->mbuf[3] & 0xFFu);
+            HDLC_UNLOCK(h, was);
+        }
 
         clear_dma_command(h);
         CO_RETURN(c->lc_cmd);
@@ -1158,22 +1255,26 @@ static void rx_job_ended(nd_hdlc *h, bool consumed)
 /* End the current job. fault: it stopped on a bus error or an abort. */
 static void job_end(nd_hdlc *h, bool fault)
 {
-    uint8_t job = h->job;
-    bool consumed = h->rx_consumed;
+    const uint8_t job = h->job;
+    const bool consumed = h->rx_consumed;
+    uint32_t was;
 
-    h->job = JOB_NONE;
+    if (job == JOB_COMMAND && fault)
+        clear_dma_command(h);
     h->job_wait_dma = false;
     h->job_wait_host = false;
     h->job_fault = false;
-    h->job_abort = false;
     co_reset(h);
 
     if (job == JOB_RECEIVE)
         rx_job_ended(h, consumed || fault);
     if (job == JOB_TRANSMIT)
         h->dma_wait_ticks = -1; /* send_all done (or given up): disable */
-    if (job == JOB_COMMAND && fault)
-        clear_dma_command(h);
+
+    was = HDLC_LOCK(h);
+    h->job = JOB_NONE;
+    h->job_abort = false;       /* it was meant for this job */
+    HDLC_UNLOCK(h, was);
 }
 
 static int job_run(nd_hdlc *h)
@@ -1191,47 +1292,62 @@ static int job_run(nd_hdlc *h)
     }
 }
 
-/* Run the current job until it waits or ends; then start queued commands. */
+/* Run the current job until it waits or ends. No request of it is in the engine.
+ * @return true if it has ended. */
+static bool job_slice(nd_hdlc *h)
+{
+    int r;
+
+    if (h->job_abort)
+    {
+        job_end(h, true);
+        return true;
+    }
+    r = job_run(h);
+    if (r == CO_WAIT && h->job_wait_dma)
+        return false;           /* the completion goes on, or ends an aborted job */
+    if (h->job_fault || h->job_abort)
+        job_end(h, true);
+    else if (r == CO_DONE)
+        job_end(h, false);
+    else
+        return false;           /* waiting for the host */
+    return true;
+}
+
+/* The current job, then queued commands. */
 static void job_step(nd_hdlc *h)
 {
-    if (h->job != JOB_NONE)
-    {
-        int r = job_run(h);
-        if (h->job_fault)
-        {
-            job_end(h, true);
-        }
-        else if (r == CO_DONE)
-        {
-            job_end(h, false);
-        }
-        else
-        {
-            return; /* waiting for a DMA request or for the host */
-        }
-    }
+    if (h->job != JOB_NONE && !job_slice(h))
+        return;
     pump_commands(h);
 }
 
 static void pump_commands(nd_hdlc *h)
 {
-    while (h->job == JOB_NONE && h->cmd_q_count > 0)
+    while (h->job == JOB_NONE)
     {
-        nd_hdlc_cmd_entry *e = &h->cmd_queue[h->cmd_q_head];
+        nd_hdlc_cmd_entry e;
+        uint32_t          was;
+
+        if (h->cmd_q_count == 0)
+            return;
+        was = HDLC_LOCK(h);
+        if (h->cmd_q_count == 0)        /* a clear came first */
+        {
+            HDLC_UNLOCK(h, was);
+            return;
+        }
+        e = h->cmd_queue[h->cmd_q_head];
         h->cmd_q_head = (uint8_t)((h->cmd_q_head + 1u) % ND_HDLC_CMD_QUEUE);
         h->cmd_q_count--;
+        h->job = JOB_COMMAND;   /* from here on a clear calls it off */
+        HDLC_UNLOCK(h, was);
 
         co_reset(h);
-        h->co.cmd = e->cmd;
-        h->co.cmd_addr = e->address;
-        h->job = JOB_COMMAND;
-
-        int r = job_run(h);
-        if (h->job_fault)
-            job_end(h, true);
-        else if (r == CO_DONE)
-            job_end(h, false);
-        /* else: waiting; the completion goes on */
+        h->co.cmd = e.cmd;
+        h->co.cmd_addr = e.address;
+        (void)job_slice(h);
     }
 }
 
@@ -1240,14 +1356,7 @@ static void dma_complete(void *requester, nd_dma_request *req)
     nd_hdlc *h = (nd_hdlc *)requester;
     h->job_wait_dma = false;
 
-    if (h->job_abort)
-    {
-        job_end(h, true);
-        pump_commands(h);
-        return;
-    }
-
-    if (req->error)
+    if (req->error && !h->job_abort)
     {
         /* Not in nd100x (its memory never fails): stop the job, do not invent data. */
         h->bus_errors++;
@@ -1261,11 +1370,21 @@ static void dma_complete(void *requester, nd_dma_request *req)
     job_step(h);
 }
 
-static void start_job(nd_hdlc *h, uint8_t job)
+/* Receiver or transmitter: may it start its job now? Not while a command waits:
+ * the ND may have cleared the card and given a new list since the start of this
+ * tick, and the job would go on with the old one. */
+static bool take_turn(nd_hdlc *h, uint8_t job)
 {
-    co_reset(h);
-    h->job = job;
-    job_step(h);
+    const uint32_t was = HDLC_LOCK(h);
+    const bool     ok  = h->job == JOB_NONE && h->cmd_q_count == 0;
+
+    if (ok)
+    {
+        co_reset(h);
+        h->job = job;
+    }
+    HDLC_UNLOCK(h, was);
+    return ok;
 }
 
 /* ------------------------------------------------------------------------ *
@@ -1286,6 +1405,14 @@ void hdlc_dma_init(nd_hdlc *h)
 
 void hdlc_dma_command(nd_hdlc *h, uint8_t cmd, uint32_t address)
 {
+    if (cmd == ND_HDLC_CMD_DEVICE_CLEAR && h->job == JOB_NONE && h->cmd_q_count == 0)
+    {
+        /* What the registers show of it is done at once, as in nd100x: the
+         * register writes that follow must not be undone by it a tick later. */
+        hdlc_sig_reset(h);
+        h->dma_command = 0;
+        cmd = CMD_CLEAR_LISTS;
+    }
     if (h->cmd_q_count >= ND_HDLC_CMD_QUEUE)
     {
         h->cmd_queue_overflow++;
@@ -1295,11 +1422,7 @@ void hdlc_dma_command(nd_hdlc *h, uint8_t cmd, uint32_t address)
         &h->cmd_queue[(h->cmd_q_head + h->cmd_q_count) % ND_HDLC_CMD_QUEUE];
     e->cmd = cmd;
     e->address = address;
-    h->cmd_q_count++;
-
-    /* Start at once when nothing runs. */
-    if (h->job == JOB_NONE)
-        pump_commands(h);
+    h->cmd_q_count++;           /* carried out by the next tick */
 }
 
 void hdlc_dma_abort_job(nd_hdlc *h)
@@ -1314,16 +1437,11 @@ void hdlc_dma_abort_job(nd_hdlc *h)
     if (h->job == JOB_NONE)
         return;
 
-    h->jobs_aborted++;
-    if (h->job_wait_dma)
-    {
-        /* The request is in the engine's queue: the job ends when it completes. */
-        h->job_abort = true;
-    }
-    else
-    {
-        job_end(h, true);
-    }
+    /* From here on the job changes no register, sends no frame and moves no
+     * word more (dma_start); the disc side ends it. */
+    if (!h->job_abort)
+        h->jobs_aborted++;
+    h->job_abort = true;
 }
 
 void hdlc_dma_tick(nd_hdlc *h)
@@ -1334,6 +1452,7 @@ void hdlc_dma_tick(nd_hdlc *h)
         h->job_wait_host = false;
         job_step(h);
     }
+    pump_commands(h);
 
     /* RX MUST tick BEFORE TX so that incoming ACKs (RR frames) are delivered
      * to SINTRAN before SINTRAN's T1 timer fires and triggers retransmissions. */
@@ -1343,20 +1462,27 @@ void hdlc_dma_tick(nd_hdlc *h)
     {
         h->rx_process_delay--;
     }
-    else if (h->rx_q_count > 0 && h->job == JOB_NONE)
+    else if (h->rx_q_count > 0 && take_turn(h, JOB_RECEIVE))
     {
-        start_job(h, JOB_RECEIVE);
+        job_step(h);                    /* the job looks at the enable bit itself */
     }
 
     /* --- dma_tx_tick --- */
-    if (h->dma_sender_state == DMA_SENDER_BLOCK_READY_TO_SEND &&
-        (h->ttc & ND_HDLC_TTC_TRANSMITTER_ENABLED) && (h->ttc & ND_HDLC_TTC_ENABLE_TX_DMA))
+    if (h->dma_sender_state == DMA_SENDER_BLOCK_READY_TO_SEND)
     {
-        if (h->dma_wait_ticks > 0)
-            h->dma_wait_ticks--;
+        const uint32_t was = HDLC_LOCK(h);
+        bool           go  = false;
 
-        if (h->dma_wait_ticks == 0 && h->job == JOB_NONE)
-            start_job(h, JOB_TRANSMIT);
+        if ((h->ttc & ND_HDLC_TTC_TRANSMITTER_ENABLED) && (h->ttc & ND_HDLC_TTC_ENABLE_TX_DMA))
+        {
+            if (h->dma_wait_ticks > 0)
+                h->dma_wait_ticks--;
+            /* No clear can come between the enable bits and this. */
+            go = h->dma_wait_ticks == 0 && take_turn(h, JOB_TRANSMIT);
+        }
+        HDLC_UNLOCK(h, was);
+        if (go)
+            job_step(h);
     }
 }
 

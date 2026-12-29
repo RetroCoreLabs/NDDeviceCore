@@ -113,8 +113,11 @@ static void modem_set_rts(nd_hdlc *h, bool value)
 
 void nd_hdlc_set_carrier(nd_hdlc *h, bool up)
 {
+    uint32_t was;
+
     if (h == NULL)
         return;
+    was = HDLC_LOCK(h);
     /* nd100x modem_set_carrier_present: the levels are set directly (no
      * changed-test) and both handlers are called every time. */
     h->m_connected = up;
@@ -122,6 +125,7 @@ void nd_hdlc_set_carrier(nd_hdlc *h, bool up)
     h->m_sd = up;
     on_modem_data_set_ready(h, up);
     on_modem_signal_detector(h, up);
+    HDLC_UNLOCK(h, was);
 }
 
 /* ------------------------------------------------------------------------ *
@@ -185,6 +189,9 @@ static void hdlc_reset_card(nd_hdlc *h)
 static void hdlc_reset(nd_device *d)
 {
     hdlc_reset_card((nd_hdlc *)d);
+    /* Master clear: the enable bits are 0, so neither level is asked for. */
+    nd_device_set_interrupt_level(d, false, 12);
+    nd_device_set_interrupt_level(d, false, 13);
 }
 
 /* ------------------------------------------------------------------------ *
@@ -638,7 +645,7 @@ bool hdlc_send_outbound(nd_hdlc *h)
      * connected. The wire framing (flags, stuffing, FCS) is the host's job now,
      * so nd100x's "stuffed frame does not fit HDLC_MAX_FRAME_SIZE + 10" drop
      * is not here (see nd_hdlc.h). */
-    if (h->outbound_size == 0 || h->send_frame == NULL)
+    if (h->outbound_size == 0 || h->send_frame == NULL || h->job_abort)
         return true;
 
     if (!h->m_connected)

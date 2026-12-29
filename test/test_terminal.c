@@ -476,6 +476,34 @@ static void test_device_clear_while_sending(void)
     CHECK((iox_read(&t, OFF_READ_OUTPUT_STATUS) & TXS_READY) != 0, "and then ready");
 }
 
+/* A master clear throws away a character nobody took (nd_char_queue started anew,
+ * the request let go of). The next one must go out. */
+static void test_dropped_character(void)
+{
+    fake_backend b; nd_char_dev dev; nd_char_queue q;
+    nd_terminal t;
+
+    printf("test_dropped_character\n");
+    memset(&b, 0, sizeof(b));
+    dev = make_backend(&b);
+    nd_char_queue_init(&q, &dev);
+    CHECK(nd_terminal_init(&t, 0, NULL, NULL, &q), "init");
+
+    iox_write(&t, OFF_WRITE_DATA, 'A');
+    nd_terminal_device(&t)->vt->tick(nd_terminal_device(&t));
+    CHECK(t.creq._queued, "the character is in the queue");
+    nd_terminal_device(&t)->vt->reset(nd_terminal_device(&t));
+    t.creq._queued = false;
+    nd_char_queue_init(&q, &dev);
+    b.pending = false;
+
+    iox_write(&t, OFF_WRITE_DATA, 'B');
+    pump(&t, &q);
+    CHECK_EQ(b.tx_len, 1, "one character out");
+    CHECK_EQ(b.tx[0], 'B', "the new one");
+    CHECK(iox_read(&t, OFF_READ_OUTPUT_STATUS) & TXS_READY, "ready again");
+}
+
 int main(void)
 {
     printf("=== NDDeviceCore: TERMINAL ===\n");
@@ -486,6 +514,7 @@ int main(void)
     test_both_interrupts();
     test_loopback();
     test_device_clear();
+    test_dropped_character();
     test_device_clear_while_sending();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);

@@ -76,11 +76,14 @@ if(NDDEVICECORE_BUILD_TESTS)
 
     add_executable(test_floppy_dma test/test_floppy_dma.c)
     target_link_libraries(test_floppy_dma PRIVATE nddevicecore)
-    add_test(NAME floppy COMMAND test_floppy_dma)
+    add_test(NAME floppy COMMAND test_floppy_dma rest)
+    add_test(NAME floppy_clear COMMAND test_floppy_dma clear)
 
     add_executable(test_smd test/test_smd.c)
     target_link_libraries(test_smd PRIVATE nddevicecore)
-    add_test(NAME smd COMMAND test_smd)
+    add_test(NAME smd COMMAND test_smd rest)
+    add_test(NAME smd_places COMMAND test_smd places)
+    add_test(NAME smd_clear COMMAND test_smd clear)
 
     add_executable(test_winchester test/test_winchester.c)
     target_link_libraries(test_winchester PRIVATE nddevicecore)
@@ -118,7 +121,7 @@ if(NDDEVICECORE_BUILD_TESTS)
     add_test(NAME hdlc COMMAND test_hdlc)
 
     # A test that can pass silently can fail silently (nd-120 convention).
-    set_tests_properties(tape400 demo_dma dma storage char floppy smd winchester terminal lineprinter memcard bus_script hdlc PROPERTIES
+    set_tests_properties(tape400 demo_dma dma storage char floppy floppy_clear smd smd_places smd_clear winchester terminal lineprinter memcard bus_script hdlc PROPERTIES
         PASS_REGULAR_EXPRESSION "TB_RESULT: PASS"
         FAIL_REGULAR_EXPRESSION "TB_RESULT: FAIL"
     )

@@ -11,6 +11,10 @@
 
 #include "nd_hdlc.h"
 
+/* Held where the disc side changes what a register shows (nd_bus_hal.h, lock). */
+#define HDLC_LOCK(h_)         nd_hal_lock((h_)->base.hal, (h_)->base.ctx)
+#define HDLC_UNLOCK(h_, was_) nd_hal_unlock((h_)->base.hal, (h_)->base.ctx, (was_))
+
 /* --- Receive status byte (IOX+2, DUMP DATA MODULE word 3), COM5025 layout -- */
 #define HDLC_RXS_RSOM 0001u /* receiver start of message               */
 #define HDLC_RXS_REOM 0002u /* receiver end of message                 */
@@ -70,11 +74,11 @@ bool hdlc_send_outbound(nd_hdlc *h);
 
 /* --- nd_hdlc_dma.c -------------------------------------------------------- */
 void hdlc_dma_init(nd_hdlc *h);
-/** An IOX+17 write: run the DMA command now, or queue it behind a job. */
+/** Bus side, an IOX+17 write: queue the DMA command for the next tick. */
 void hdlc_dma_command(nd_hdlc *h, uint8_t cmd, uint32_t address);
 /** Per tick: receiver then transmitter (nd100x dma_engine_tick). */
 void hdlc_dma_tick(nd_hdlc *h);
-/** Device clear / master clear while a job runs: give the job up. */
+/** Bus side, device clear / master clear: drop queued commands, call off a job. */
 void hdlc_dma_abort_job(nd_hdlc *h);
 
 #endif /* ND_HDLC_INTERNAL_H */

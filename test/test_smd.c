@@ -2737,59 +2737,69 @@ static void test_field_search_one_a_tick(void)
     CHECK_EQ(r.store.reads, 0, "nothing read");
 }
 
-int main(void)
+/* Every test, or with an argument one part of them: "places" the ones that try
+ * every place the bus side can come in (seconds each), "clear" the master clear
+ * alone, "rest" all others. CTest runs the parts side by side. */
+int main(int argc, char **argv)
 {
+    const char *part = argc > 1 ? argv[1] : "";
+
     printf("=== NDDeviceCore: SMD DISC CONTROLLER (15MHz) ===\n");
 
-    test_addressing();
-    test_register_multiplex();
-    test_flipflop_loading();
-    test_ma_wc_flipflop();
-    test_read_transfer();
-    test_write_transfer();
-    test_read_parity();
-    test_read_parity_fault();
-    test_disk_not_ready();
-    test_illegal_load();
-    test_seek_error_on_illegal_address();
-    test_seek_ops();
-    test_no_interrupt_when_disabled();
-    test_device_clear();
-    test_m8_completes();
-    test_m3_compare();
-    test_m2_counts();
-    test_range_check();
-    test_seek_complete_rules();
-    test_failed_transfer_progress();
-    test_oncyl_and_illegal_per_op();
-    test_geometry_by_size();
-    test_select_release_no_hang();
-    test_dma_error_isolation();
-    test_mass_autoload();
-    test_mass_autoload_ecc();
-    test_default_is_15mhz();
-    test_15mhz_single_write_loads_24_bits();
-    test_controller_discriminator_bit();
-    test_go_on_missing_unit();
-    test_transfer_ends_later();
-    test_control_word_while_active();
-    test_illegal_load_off_cylinder();
-    test_seek_timing();
-    test_seek_complete_search();
-    test_error_interrupt_rule();
-    test_whole_sectors();
-    test_write_fault();
-    test_undefined_opcodes_stay_active();
-    test_compare_not_abnormal();
-    test_test_mode();
-    test_long_mode();
-    test_write_format();
-    test_start_in_steps();
-    test_device_clear_while_starting();
-    test_break_in_everywhere();
-    test_master_clear_everywhere();
-    test_layout_found_beforehand();
-    test_field_search_one_a_tick();
+    if (*part == 0 || strcmp(part, "places") == 0)
+        test_break_in_everywhere();
+    if (*part == 0 || strcmp(part, "clear") == 0)
+        test_master_clear_everywhere();
+    if (*part == 0 || strcmp(part, "rest") == 0)
+    {
+        test_addressing();
+        test_register_multiplex();
+        test_flipflop_loading();
+        test_ma_wc_flipflop();
+        test_read_transfer();
+        test_write_transfer();
+        test_read_parity();
+        test_read_parity_fault();
+        test_disk_not_ready();
+        test_illegal_load();
+        test_seek_error_on_illegal_address();
+        test_seek_ops();
+        test_no_interrupt_when_disabled();
+        test_device_clear();
+        test_m8_completes();
+        test_m3_compare();
+        test_m2_counts();
+        test_range_check();
+        test_seek_complete_rules();
+        test_failed_transfer_progress();
+        test_oncyl_and_illegal_per_op();
+        test_geometry_by_size();
+        test_select_release_no_hang();
+        test_dma_error_isolation();
+        test_mass_autoload();
+        test_mass_autoload_ecc();
+        test_default_is_15mhz();
+        test_15mhz_single_write_loads_24_bits();
+        test_controller_discriminator_bit();
+        test_go_on_missing_unit();
+        test_transfer_ends_later();
+        test_control_word_while_active();
+        test_illegal_load_off_cylinder();
+        test_seek_timing();
+        test_seek_complete_search();
+        test_error_interrupt_rule();
+        test_whole_sectors();
+        test_write_fault();
+        test_undefined_opcodes_stay_active();
+        test_compare_not_abnormal();
+        test_test_mode();
+        test_long_mode();
+        test_write_format();
+        test_start_in_steps();
+        test_device_clear_while_starting();
+        test_layout_found_beforehand();
+        test_field_search_one_a_tick();
+    }
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");

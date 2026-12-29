@@ -158,7 +158,38 @@ static void fk_irq_set(void *ctx, uint16_t level, bool active)
     b->irq_calls++;
 }
 
+/* The bus side may come in wherever the disc side does not hold the lock: the
+ * hook runs right before and right after every locked piece. */
+static int  g_lock_depth;
+static void (*g_bus_hook)(void) = NULL;
+
+static uint32_t fk_lock(void *ctx)
+{
+    (void)ctx;
+    if (g_lock_depth == 0 && g_bus_hook != NULL)
+    {
+        g_lock_depth = 1;
+        g_bus_hook();
+        g_lock_depth = 0;
+    }
+    return (uint32_t)g_lock_depth++;
+}
+
+static void fk_unlock(void *ctx, uint32_t was)
+{
+    (void)ctx;
+    g_lock_depth = (int)was;
+    if (was == 0u && g_bus_hook != NULL)
+    {
+        g_lock_depth = 1;               /* the bus side itself is never let in twice */
+        g_bus_hook();
+        g_lock_depth = 0;
+    }
+}
+
 static const nd_bus_hal FAKE_HAL = {
+    .lock      = fk_lock,
+    .unlock    = fk_unlock,
     .irq_set   = fk_irq_set,
     .dma_start = fk_dma_start,
     .dma_poll  = fk_dma_poll,
@@ -454,6 +485,8 @@ static void test_clears(void)
     static const uint8_t f[2] = {1, 2};
     CHECK(nd_hdlc_receive_frame(&g_h, f, 2, false), "frame queued");
     dma_cmd(ND_HDLC_CMD_DEVICE_CLEAR, 0);
+    CHECK_EQ(iox_r(ND_HDLC_REG_READ_DMA_COMMAND), 0, "DMA DEVICE CLEAR: the registers at once");
+    run(1);     /* the lists: the disc side's */
     CHECK_EQ(g_h.rx_q_count, 0, "DMA DEVICE CLEAR drops the frames waiting");
     CHECK_EQ(g_h.rx_list_pointer, 0, "DMA DEVICE CLEAR: list pointer 0");
     CHECK(!g_h.dma_enabled, "DMA DEVICE CLEAR: DMA module off");
@@ -1433,6 +1466,128 @@ static void test_seq_send_receive(void)
     CHECK_EQ(g_bus.ram[REC_RX_LIST + 12], ND_HDLC_KEY_EMPTY_RX, "fourth receive entry still empty");
 }
 
+/* MASTER CLEAR at every place where the bus side may come in, during a receive and
+ * a transmit list. The registers are those of a fresh card from then on, not one
+ * more word is started, no frame sent. Then again with new commands given at once,
+ * which must end as on a fresh card. */
+#define EV_LP  040000u
+#define EV_BUF 050000u
+#define EV_RX  010000u
+#define EV_LP2 060000u
+#define EV_BF2 061000u
+
+static unsigned g_ev_at, g_ev_seen;
+static bool     g_ev_go;
+static uint16_t g_ev_ram[RAM_WORDS];
+static uint16_t g_ev_reg[9], g_ev_fresh[9];
+static uint32_t g_ev_flight;
+static int      g_ev_frames;
+
+static void ev_registers(uint16_t *v)
+{
+    v[0] = g_h.rrts; v[1] = g_h.rtc; v[2] = g_h.rtts; v[3] = g_h.ttc;
+    v[4] = g_h.dma_address; v[5] = g_h.dma_command;
+    v[6] = nd_hdlc_device(&g_h)->interrupt_bits;
+    v[7] = (uint16_t)((g_h.sig.mode << 8) | g_h.sig.sync);
+    v[8] = (uint16_t)((g_h.sig.rx_status << 8) | g_h.sig.tx_control);
+}
+
+static void ev_start(uint32_t lp)
+{
+    dma_cmd(ND_HDLC_CMD_TRANSMITTER_START, lp);
+    iox_w(ND_HDLC_REG_TX_TRANSFER_CTRL, TTC_DMA_TX);
+}
+
+static void ev_clear(void)
+{
+    nd_device *d = nd_hdlc_device(&g_h);
+
+    if (g_ev_seen++ != g_ev_at)
+        return;
+    d->vt->reset(d);
+    memcpy(g_ev_ram, g_bus.ram, sizeof g_ev_ram);
+    g_ev_flight = g_bus.pending ? g_bus.addr : 0xFFFFFFFFu;
+    g_ev_frames = g_sink.n;
+    ev_registers(g_ev_reg);
+    if (g_ev_go)
+        ev_start(EV_LP2);
+}
+
+static void test_master_clear_everywhere(void)
+{
+    static const uint8_t f[5] = {1, 2, 3, 4, 5};
+    unsigned places = 0;
+
+    printf("test_master_clear_everywhere\n");
+    rig_setup();
+    ev_registers(g_ev_fresh);
+    for (int go = 0; go < 2; go++)
+    {
+        g_ev_go = go != 0;
+        for (g_ev_at = 0; ; g_ev_at++)
+        {
+            char     msg[80];
+            uint16_t after[9];
+            unsigned late = 0;
+            bool     offered = false;
+
+            rig_setup();
+            card_initialize(1, 0, 4);
+            rx_list(EV_RX, 4, 020000, 0100, true);
+            put_tx_entry(EV_LP, ND_HDLC_KEY_TO_TRANSMIT | 1, 4, EV_BUF);
+            put_tx_entry(EV_LP + 4, ND_HDLC_KEY_TO_TRANSMIT | 2, 2, EV_BUF + 0100);
+            g_bus.ram[EV_LP + 8] = 0;
+            put_tx_entry(EV_LP2, ND_HDLC_KEY_TO_TRANSMIT | 3, 2, EV_BF2);
+            g_bus.ram[EV_LP2 + 4] = 0;
+            g_bus.ram[EV_BF2] = 0x0077;     /* displacement 1: from the low byte on */
+            g_bus.ram[EV_BF2 + 1] = 0x8800;
+
+            iox_w(ND_HDLC_REG_RX_TRANSFER_CTRL, RTC_DMA_RX);
+            dma_cmd(ND_HDLC_CMD_RECEIVER_START, EV_RX);
+            ev_start(EV_LP);
+            g_ev_seen = 0;
+            g_bus_hook = ev_clear;
+            for (int i = 0; i < 1500; i++)
+            {
+                run(1);
+                if (!offered && g_ev_seen <= g_ev_at)
+                    offered = nd_hdlc_receive_frame(&g_h, f, 5, false);
+            }
+            g_bus_hook = NULL;
+            run(300);
+            if (g_ev_seen <= g_ev_at)
+            {
+                CHECK(g_h.frames_rx == 1 && g_h.frames_tx == 1, "undisturbed: one frame each way");
+                break;
+            }
+            places++;
+            snprintf(msg, sizeof msg, "cleared at place %u%s", g_ev_at, go ? ", new command" : "");
+
+            for (uint32_t w = 0; w < RAM_WORDS; w++)
+                if (g_bus.ram[w] != g_ev_ram[w] && w != g_ev_flight && !(go && w == EV_LP2))
+                    late++;
+            CHECK(memcmp(g_ev_reg, g_ev_fresh, sizeof g_ev_reg) == 0, msg);
+            CHECK(late == 0u && nd_hdlc_idle(&g_h) && !g_h.job_abort, msg);
+            CHECK_EQ(g_sink.n, g_ev_frames + go, msg);
+            ev_registers(after);
+            if (go)
+            {
+                const uint8_t *s = g_sink.data[g_sink.n - 1];
+                CHECK(g_sink.len[g_sink.n - 1] == 2 && s[0] == 0x77 && s[1] == 0x88, msg);
+                CHECK_EQ(g_bus.ram[EV_LP2], ND_HDLC_KEY_TRANSMITTED | 3, msg);
+                CHECK((after[2] & ND_HDLC_RTTS_TRANSMISSION_FINISHED) && after[5] == 0u &&
+                      after[6] == (1u << 12), msg);
+            }
+            else
+            {
+                CHECK(memcmp(after, g_ev_fresh, sizeof after) == 0, msg);
+            }
+        }
+    }
+    printf("  %u places\n", places);
+    CHECK(places > 40u, "there were places to clear at");
+}
+
 int main(void)
 {
     printf("=== nd_hdlc tests ===\n");
@@ -1466,6 +1621,7 @@ int main(void)
     test_seq_init();
     test_seq_send_receive();
     test_device_clear_keeps_carrier();
+    test_master_clear_everywhere();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", g_failures == 0 ? "PASS" : "FAIL");

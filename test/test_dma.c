@@ -566,6 +566,40 @@ static void test_rejects_bad_submits(void)
     CHECK(!nd_dma_submit(&e, &req), "reject re-submit of a queued request");
 }
 
+/* A master clear: the bus master drops the word it had on the bus and never answers
+ * it, and the device calls its request off. The request ends, the queue goes on. */
+static void test_dropped_word(void)
+{
+    fake_bus bus; nd_dma_engine e; nd_dma_request req, next;
+    uint16_t buf[8] = {1, 2, 3, 4, 5, 6, 7, 8}, other = 0123;
+    volatile bool cancel = false;
+    unsigned i;
+
+    printf("test_dropped_word\n");
+    fake_bus_reset(&bus);
+    nd_dma_engine_init(&e, &FAKE_HAL, &bus);
+    memset(&req, 0, sizeof(req));
+    req.dir = ND_DMA_TO_MEMORY; req.mem_addr = 300; req.buffer = buf; req.word_count = 8;
+    req.on_complete = on_complete;
+    next = req;
+    next.mem_addr = 400; next.buffer = &other; next.word_count = 1;
+    g_order_len = 0;
+    CHECK(nd_dma_submit_guarded(&e, &req, NULL, NULL, &cancel), "submit");
+    CHECK(nd_dma_submit(&e, &next), "submit the next");
+    nd_dma_engine_tick(&e);
+    CHECK_EQ(bus.starts, 1, "first word on the bus");
+    bus.pending = false;                        /* dropped */
+    for (i = 0; i < 10u; i++)
+        nd_dma_engine_tick(&e);
+    CHECK(!req.done, "without a clear it is waited for");
+    cancel = true;
+    for (i = 0; i < 50u && !next.done; i++)
+        nd_dma_engine_tick(&e);
+    CHECK(req.done && req.error && req.words_moved == 0u, "called off: ends with an error");
+    CHECK(next.done && !next.error && bus.ram[400] == 0123, "the next request goes on");
+    CHECK_EQ(bus.starts, 2, "no more words of the first");
+}
+
 int main(void)
 {
     printf("=== NDDeviceCore: DMA ENGINE ===\n");
@@ -574,6 +608,7 @@ int main(void)
     test_read_from_memory();
     test_words_as_they_pass();
     test_words_without_ticks();
+    test_dropped_word();
     test_own_memory();
     test_arbitration_two_devices();
     test_bus_error_does_not_stall_queue();

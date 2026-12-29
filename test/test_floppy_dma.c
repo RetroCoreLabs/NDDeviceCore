@@ -1226,30 +1226,38 @@ static void test_master_clear_everywhere(void)
     CHECK(places > 100u, "there were places to clear at");
 }
 
-int main(void)
+/* Every test, or with an argument one part of them: "clear" the master clear at
+ * every place (seconds), "rest" all others. CTest runs the parts side by side. */
+int main(int argc, char **argv)
 {
+    const char *part = argc > 1 ? argv[1] : "";
+
     printf("=== NDDeviceCore: FLOPPY DMA (3112) ===\n");
 
-    test_addressing();
-    test_read_data();
-    test_ready_after_status_block();
-    test_write_data();
-    test_write_protected();
-    test_drive_not_attached();
-    test_stub_command_completes();
-    test_read_format();
-    test_no_interrupt_when_disabled();
-    test_device_clear();
+    if (*part == 0 || strcmp(part, "clear") == 0)
+        test_master_clear_everywhere();
+    if (*part == 0 || strcmp(part, "rest") == 0)
+    {
+        test_addressing();
+        test_read_data();
+        test_ready_after_status_block();
+        test_write_data();
+        test_write_protected();
+        test_drive_not_attached();
+        test_stub_command_completes();
+        test_read_format();
+        test_no_interrupt_when_disabled();
+        test_device_clear();
 
-    /* Autoload (`1560&`) - the PIO byte server, against the microcode. */
-    test_autoload_byte_server();
-    test_autoload_no_ready_before_activate();
-    test_autoload_spans_chunks();
-    test_autoload_no_media();
-    test_autoload_device_clear_exits();
-    test_trace_seam();
-    test_bus_side_in_between();
-    test_master_clear_everywhere();
+        /* Autoload (`1560&`) - the PIO byte server, against the microcode. */
+        test_autoload_byte_server();
+        test_autoload_no_ready_before_activate();
+        test_autoload_spans_chunks();
+        test_autoload_no_media();
+        test_autoload_device_clear_exits();
+        test_trace_seam();
+        test_bus_side_in_between();
+    }
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");

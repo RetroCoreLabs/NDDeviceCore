@@ -322,6 +322,34 @@ static void test_device_clear(void)
     CHECK((st & ST_READY) != 0, "ready after clear (reset default)");
 }
 
+/* A master clear throws away a character nobody took (nd_char_queue started anew,
+ * the request let go of). The next one must go out. */
+static void test_dropped_character(void)
+{
+    fake_backend b; nd_char_dev dev; nd_char_queue q;
+    nd_lineprinter lp;
+
+    printf("test_dropped_character\n");
+    memset(&b, 0, sizeof(b));
+    dev = make_backend(&b);
+    nd_char_queue_init(&q, &dev);
+    CHECK(nd_lineprinter_init(&lp, 0, NULL, NULL, &q), "init");
+
+    iox_write(&lp, OFF_WRITE_DATA, 'A');
+    nd_lineprinter_device(&lp)->vt->tick(nd_lineprinter_device(&lp));
+    CHECK(lp.creq._queued, "the character is in the queue");
+    nd_lineprinter_device(&lp)->vt->reset(nd_lineprinter_device(&lp));
+    lp.creq._queued = false;
+    nd_char_queue_init(&q, &dev);
+    b.pending = false;
+
+    iox_write(&lp, OFF_WRITE_DATA, 'B');
+    pump(&lp, &q);
+    CHECK_EQ(b.tx_len, 1, "one character out");
+    CHECK_EQ(b.tx[0], 'B', "the new one");
+    CHECK(iox_read(&lp, OFF_READ_STATUS) & ST_READY, "ready again");
+}
+
 int main(void)
 {
     printf("=== NDDeviceCore: LINE PRINTER ===\n");
@@ -331,6 +359,7 @@ int main(void)
     test_print_interrupt_on_completion();
     test_status_and_mask();
     test_device_clear();
+    test_dropped_character();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");

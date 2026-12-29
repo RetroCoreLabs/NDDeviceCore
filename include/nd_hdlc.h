@@ -44,7 +44,7 @@
 **      running job, counts it in bus_errors and sets dma_fault. It does  **
 **      not invent a value. Nothing else of the card changes.            **
 **   4. A device clear (IOX+11 bit 5) or master clear while a job is in    **
-**      flight abandons that job at its next memory cycle (jobs_aborted)  **
+**      flight calls that job off (jobs_aborted): no more memory cycles   **
 **      and drops DMA commands still queued. In nd100x a job never spans  **
 **      an IOX, so it has no such case.                                  **
 **   5. The COM5025 chip is not modelled (nd100x is made the same way):  **
@@ -103,8 +103,8 @@ extern "C" {
 #define ND_HDLC_RX_QUEUE_FRAMES 2u
 #endif
 
-/** DMA commands that can wait behind a running job. */
-#define ND_HDLC_CMD_QUEUE 4u
+/** DMA commands that can wait: each for the next tick, or behind a running job. */
+#define ND_HDLC_CMD_QUEUE 5u
 
 /* --- IOX register offsets (nd100x HDLCRegister) ----------------------------- */
 #define ND_HDLC_REG_RX_DATA            000u /* R  RxDR                       */
@@ -380,13 +380,13 @@ typedef struct nd_hdlc
     bool     rx_consumed;          /**< the running receive job took the frame */
 
     /* Job runner. */
-    uint8_t  job;                  /**< 0 none, 1 command, 2 receive, 3 transmit */
+    volatile uint8_t job;          /**< 0 none, 1 command, 2 receive, 3 transmit */
     bool     job_wait_dma;
     bool     job_wait_host;
     bool     job_fault;
-    bool     job_abort;
+    volatile bool job_abort;       /**< called off by a clear                  */
     nd_hdlc_cmd_entry cmd_queue[ND_HDLC_CMD_QUEUE];
-    uint8_t  cmd_q_head, cmd_q_count;
+    volatile uint8_t cmd_q_head, cmd_q_count;
     nd_hdlc_co co;
     nd_dma_request dreq;
     uint16_t mbuf[ND_DMA_MAX_WORDS];
