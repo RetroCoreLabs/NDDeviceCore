@@ -144,6 +144,15 @@ int main(void)
     }
 
     /* ---- a word never written: all 22 bits zero -> syndrome 10101, fatal */
+    {
+        uint32_t d, bad = 0u;
+
+        for (d = 0u; d < 65536u; d++)
+            if (nd_memcard_ecc_gen_fast((uint16_t)d) != nd_memcard_ecc_gen((uint16_t)d))
+                bad++;
+        CHECK(bad == 0u, "table and parity trees give the same check bits for all words");
+    }
+
     eccr(04u);
     CHECK(g_card.eccr == 04u, "ECCR := 4");
     ans = mem_read(BASE + 02000u, &r);

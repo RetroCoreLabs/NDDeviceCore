@@ -136,6 +136,9 @@ nd_memcard_read_result nd_memcard_mem_read(nd_memcard *m, uint32_t address);
  */
 uint8_t nd_memcard_ecc_gen(uint16_t data);
 
+/* The same answer from a small table; what the memory cycles use. */
+uint8_t nd_memcard_ecc_gen_fast(uint16_t data);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

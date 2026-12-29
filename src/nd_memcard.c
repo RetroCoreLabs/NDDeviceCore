@@ -38,6 +38,39 @@ uint8_t nd_memcard_ecc_gen(uint16_t d)
     return g;
 }
 
+/* The same six trees for the memory cycles themselves. Each tree is an XOR, so
+ * the check bits of a word are the XOR of the check bits of its four 4-bit
+ * parts, each looked up. The trees above remain the definition: test_memcard
+ * compares the two for all 65536 words. */
+static const uint8_t k_ecc_part[4][16] =
+{
+    { 000u, 043u, 045u, 006u, 007u, 044u, 042u, 001u, 051u, 012u, 014u, 057u, 056u, 015u, 013u, 050u },
+    { 000u, 013u, 054u, 047u, 015u, 006u, 041u, 052u, 016u, 005u, 042u, 051u, 003u, 010u, 057u, 044u },
+    { 000u, 061u, 062u, 003u, 023u, 042u, 041u, 020u, 064u, 005u, 006u, 067u, 047u, 026u, 025u, 044u },
+    { 000u, 026u, 070u, 056u, 032u, 014u, 042u, 064u, 034u, 012u, 044u, 062u, 006u, 020u, 076u, 050u }
+};
+
+uint8_t nd_memcard_ecc_gen_fast(uint16_t d)
+{
+    return (uint8_t)(k_ecc_part[0][d & 017u] ^ k_ecc_part[1][(d >> 4) & 017u] ^
+                     k_ecc_part[2][(d >> 8) & 017u] ^ k_ecc_part[3][(d >> 12) & 017u]);
+}
+
+/* The data bit each 5-bit syndrome points at, 0 where it is none (a check bit,
+ * or a code no single bit makes). A table and not a search: a word with a bad
+ * bit has to be answered within the same bus cycle as a good one. */
+static const uint16_t k_fix_bit[32] =
+{
+    0000000u, 0000000u, 0000000u, 0000001u,
+    0000000u, 0000002u, 0000000u, 0000004u,
+    0000000u, 0000010u, 0000000u, 0000020u,
+    0000040u, 0000100u, 0000200u, 0000000u,
+    0000000u, 0000400u, 0001000u, 0002000u,
+    0004000u, 0000000u, 0010000u, 0000000u,
+    0020000u, 0000000u, 0040000u, 0000000u,
+    0100000u, 0000000u, 0000000u, 0000000u
+};
+
 /* The ten syndromes no single bit makes (ND-06.015 5.7.3): always FATAL. */
 static bool is_multi_code(uint8_t s)
 {
@@ -103,7 +136,7 @@ void nd_memcard_mem_write(nd_memcard *m, uint32_t address, uint16_t data)
     if (m->eccr & 002u) gen |= 0100000u;
     if (m->eccr & 020u) gen |= 0000100u;
 
-    const uint8_t  check = (uint8_t)(nd_memcard_ecc_gen(gen) ^ ND_MEMCARD_CHECK_INV);
+    const uint8_t  check = (uint8_t)(nd_memcard_ecc_gen_fast(gen) ^ ND_MEMCARD_CHECK_INV);
     const uint32_t word  = ((uint32_t)check << 16) | data;
 
     m->store.store(m->store.ctx, word_index(m, address), word);
@@ -119,7 +152,7 @@ nd_memcard_read_result nd_memcard_mem_read(nd_memcard *m, uint32_t address)
     const uint8_t  stored = (uint8_t)((word >> 16) & 077u);
 
     /* Syndrome = trees of the data XOR the stored check bits (un-inverted). */
-    const uint8_t s      = (uint8_t)(nd_memcard_ecc_gen(data) ^ (stored ^ ND_MEMCARD_CHECK_INV));
+    const uint8_t s      = (uint8_t)(nd_memcard_ecc_gen_fast(data) ^ (stored ^ ND_MEMCARD_CHECK_INV));
     const uint8_t syn    = (uint8_t)(s & 037u);
     const uint8_t ptot   = parity6(s);
     const bool    good   = (syn == 0u) && (ptot == 0u);
@@ -129,15 +162,7 @@ nd_memcard_read_result nd_memcard_mem_read(nd_memcard *m, uint32_t address)
     const uint8_t code   = b21 ? 037u : (uint8_t)((fatal ? 040u : 0u) | syn);
 
     /* Corrected data: flip the data bit whose own syndrome this is. */
-    uint16_t fix = 0u;
-    if (single && !b21)
-    {
-        for (unsigned b = 0u; b < 16u; b++)
-        {
-            if ((nd_memcard_ecc_gen((uint16_t)(1u << b)) & 037u) == syn)
-                fix |= (uint16_t)(1u << b);
-        }
-    }
+    const uint16_t fix = (single && !b21) ? k_fix_bit[syn] : 0u;
 
     const bool dis    = (m->eccr & 010u) != 0u;
     const bool report = !dis && !good && (((m->eccr & 004u) != 0u) || fatal);
