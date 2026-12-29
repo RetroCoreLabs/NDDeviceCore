@@ -272,6 +272,11 @@ static uint16_t term_tick(nd_device *dev)
     nd_terminal *t = (nd_terminal *)dev;
     uint32_t was;
 
+    /* A request the consumer dropped from the queue (a byte nobody took, thrown
+     * away at a master clear) never completes: the line is free again. */
+    if (t->req_busy && !t->creq._queued)
+        t->req_busy = false;
+
     if (!t->req_busy)
     {
         if (t->pending_tx)

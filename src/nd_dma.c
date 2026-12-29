@@ -202,8 +202,16 @@ static bool take_word(nd_dma_engine *e)
     uint16_t rdata = 0;
     bool     err   = false;
 
-    if (!e->_inflight || !e->hal->dma_poll(e->ctx, &rdata, &err))
-        return false;                 /* not acked yet */
+    if (!e->_inflight)
+        return false;
+    if (!e->hal->dma_poll(e->ctx, &rdata, &err))
+    {
+        /* Not acked yet - or never: a master clear makes the bus master drop its
+         * word, and calls the request off too (nd_dma_submit_guarded). */
+        if (req->_cancel == NULL || !*req->_cancel || e->hal->dma_busy(e->ctx))
+            return false;
+        err = true;
+    }
 
     e->_inflight = false;
     if (err)

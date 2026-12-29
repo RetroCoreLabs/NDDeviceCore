@@ -158,6 +158,10 @@ static uint16_t lp_tick(nd_device *dev)
 {
     nd_lineprinter *lp = (nd_lineprinter *)dev;
 
+    /* A request the consumer dropped from the queue never completes. */
+    if (lp->req_busy && !lp->creq._queued)
+        lp->req_busy = false;
+
     if (!lp->req_busy && lp->pending_tx)
     {
         const uint32_t was = nd_hal_lock(dev->hal, dev->ctx);
