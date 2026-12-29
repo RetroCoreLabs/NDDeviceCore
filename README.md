@@ -87,13 +87,12 @@ Consumers do **not** need this CMake file — the nd-120 harness just adds the
 | Device | Status | IOX | Ident | Level | DMA |
 |---|---|---|---|---|---|
 | TAPE-400 papertape reader | implemented | 400-403 (thumbwheel 0)<br>404-407 (thumbwheel 1) | 02 / 22 | 12 | no |
-| Floppy DMA (3106/3112) | not started | 1560-1567 | 021 | 11 | yes |
-| SMD disk | not started | 1540-1547 | 017 | 11 | yes |
+| Floppy DMA (3106/3112) | implemented | 1560-1567 | 021 | 11 | yes |
+| SMD disk | implemented | 1540-1547 | 017 | 11 | yes |
+| SCSI (NCR 5386), with discs and a Tandberg TDC 3600 tape drive | implemented | 144300 (thumbwheel 0), +100 for each next | 140440-140443 | 11 | yes |
 
-Floppy DMA and SMD are **blocked**: the Verilator harness has no DMA at all
-(the `BMEM_n` handler in `simDevices/NDBus.cpp` is commented out), so they
-cannot be gated through the C seam until bus-master cycles are implemented
-there. Without the gate there is no reason to trust the cores, so they wait.
+The tape drive keeps its cartridge as a `.tap` image, the format of the SIMH
+emulator. The discs' blocks are 1024 bytes, as SINTRAN has them.
 
 ## Consumers
 

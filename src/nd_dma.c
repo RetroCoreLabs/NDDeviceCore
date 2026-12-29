@@ -32,6 +32,8 @@ bool nd_dma_engine_init(nd_dma_engine *e, const nd_bus_hal *hal, void *ctx)
     e->_finished = false;
     e->_failed   = false;
     e->_local    = NULL;
+    e->_single   = NULL;
+    e->_single_inflight = false;
     return true;
 }
 
@@ -109,6 +111,40 @@ bool nd_dma_submit_guarded(nd_dma_engine *e, nd_dma_request *req,
     return true;
 }
 
+static void single_done(nd_dma_engine *e, nd_dma_single *s, uint16_t rdata, bool error)
+{
+    e->_single = NULL;
+    if (!s->is_write && !error)
+        s->data = rdata;
+    s->pending = false;
+    if (s->on_done != NULL)
+        s->on_done(s->requester, s, error);
+}
+
+bool nd_dma_single_word(nd_dma_engine *e, nd_dma_single *s)
+{
+    const uint32_t was = nd_hal_lock(e->hal, e->ctx);
+    const bool     ok  = e->_single == NULL && !s->pending;
+
+    if (ok)
+    {
+        e->_single    = s;
+        s->pending    = true;
+        s->called_off = false;
+        if (e->_local != NULL && e->_local->claims(e->_local->ctx, s->mem_addr))
+        {
+            uint16_t rdata = 0;
+            if (s->is_write)
+                e->_local->write(e->_local->ctx, s->mem_addr, s->data);
+            else
+                rdata = e->_local->read(e->_local->ctx, s->mem_addr);
+            single_done(e, s, rdata, false);
+        }
+    }
+    nd_hal_unlock(e->hal, e->ctx, was);
+    return ok;
+}
+
 /* The device has called its request off: it ends here, before its next word.
  * Not while a word is on the bus, that one is taken first. */
 static bool called_off(nd_dma_engine *e)
@@ -184,6 +220,18 @@ static void start_word(nd_dma_engine *e)
     uint16_t wdata = 0u;
     bool     is_write;
 
+    if (e->_single != NULL)
+    {
+        /* Goes first. While it waits for the bus master nothing else starts. */
+        nd_dma_single *s = e->_single;
+        if (!e->_inflight && e->hal->dma_start(e->ctx, s->mem_addr, s->is_write, s->data))
+        {
+            e->_inflight        = true;
+            e->_single_inflight = true;
+        }
+        return;
+    }
+
     if (req == NULL || req->word_count == 0u || e->_inflight || e->_finished ||
         called_off(e) || next_is_local(e))
         return;                       /* our own memory: local_words() */
@@ -211,6 +259,21 @@ static bool take_word(nd_dma_engine *e)
 
     if (!e->_inflight)
         return false;
+    if (e->_single_inflight)
+    {
+        nd_dma_single *s = e->_single;
+        if (!e->hal->dma_poll(e->ctx, &rdata, &err))
+        {
+            /* As below: a master clear makes the bus master drop its word. */
+            if (!s->called_off || e->hal->dma_busy(e->ctx))
+                return false;
+            err = true;
+        }
+        e->_inflight        = false;
+        e->_single_inflight = false;
+        single_done(e, s, rdata, err);
+        return true;
+    }
     if (!e->hal->dma_poll(e->ctx, &rdata, &err))
     {
         /* Not acked yet - or never: a master clear makes the bus master drop its
@@ -256,16 +319,29 @@ bool nd_dma_engine_word(nd_dma_engine *e)
  * the time it runs, the head has already advanced. It runs with the bus side
  * let in again: it may take long.
  * bus: this thread is the bus side too (nd_dma_engine_tick). */
+ND_UNLOCKED_LOOK static const nd_dma_single *look_single(const nd_dma_engine *e)
+{
+    return e->_single;
+}
+
 static bool engine_step(nd_dma_engine *e, bool bus)
 {
     nd_dma_request *req;
     uint32_t        was;
 
-    if (e == NULL || e->_head == NULL)
+    if (e == NULL || (e->_head == NULL && look_single(e) == NULL))
         return false;                       /* nothing queued */
 
     was = nd_hal_lock(e->hal, e->ctx);
     req = e->_head;
+    if (req == NULL || (e->_single != NULL && !e->_finished))
+    {
+        /* Only the single word, or the single word first. */
+        if (bus)
+            (void)nd_dma_engine_word(e);
+        nd_hal_unlock(e->hal, e->ctx, was);
+        return false;
+    }
     if (req->word_count == 0u)
         e->_finished = true;                /* no bus cycle: it only exists to  *
                                              * route an ordered completion      */
@@ -328,5 +404,5 @@ ND_UNLOCKED_LOOK bool nd_dma_engine_idle(const nd_dma_engine *e)
 {
     if (e == NULL)
         return true;
-    return (e->_head == NULL) && !e->_inflight;
+    return (e->_head == NULL) && !e->_inflight && e->_single == NULL;
 }

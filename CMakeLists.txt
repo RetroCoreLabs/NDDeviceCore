@@ -22,6 +22,12 @@ add_library(nddevicecore STATIC
     src/nd_char.c
     src/nd_floppy_dma.c
     src/nd_smd.c
+    src/nd_ncr5386.c
+    src/nd_scsi_target.c
+    src/nd_scsi_disc.c
+    src/nd_scsi_tape.c
+    src/nd_tape.c
+    src/nd_scsi.c
     src/nd_winchester.c
     src/nd_terminal.c
     src/nd_lineprinter.c
@@ -85,6 +91,14 @@ if(NDDEVICECORE_BUILD_TESTS)
     add_test(NAME smd_places COMMAND test_smd places)
     add_test(NAME smd_clear COMMAND test_smd clear)
 
+    add_executable(test_scsi test/test_scsi.c)
+    target_link_libraries(test_scsi PRIVATE nddevicecore)
+    add_test(NAME scsi COMMAND test_scsi)
+
+    add_executable(test_scsi_tape test/test_scsi_tape.c)
+    target_link_libraries(test_scsi_tape PRIVATE nddevicecore)
+    add_test(NAME scsi_tape COMMAND test_scsi_tape)
+
     add_executable(test_winchester test/test_winchester.c)
     target_link_libraries(test_winchester PRIVATE nddevicecore)
     add_test(NAME winchester COMMAND test_winchester)
@@ -121,7 +135,7 @@ if(NDDEVICECORE_BUILD_TESTS)
     add_test(NAME hdlc COMMAND test_hdlc)
 
     # A test that can pass silently can fail silently (nd-120 convention).
-    set_tests_properties(tape400 demo_dma dma storage char floppy floppy_clear smd smd_places smd_clear winchester terminal lineprinter memcard bus_script hdlc PROPERTIES
+    set_tests_properties(tape400 demo_dma dma storage char floppy floppy_clear smd smd_places smd_clear scsi scsi_tape winchester terminal lineprinter memcard bus_script hdlc PROPERTIES
         PASS_REGULAR_EXPRESSION "TB_RESULT: PASS"
         FAIL_REGULAR_EXPRESSION "TB_RESULT: FAIL"
     )

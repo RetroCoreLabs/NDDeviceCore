@@ -134,6 +134,23 @@ struct nd_dma_request
  */
 struct nd_dma_local;
 
+/**
+ * One word NOW, in front of whatever is queued: see nd_dma_single_word(). The
+ * device owns the struct and leaves it alone while pending is true.
+ */
+typedef struct nd_dma_single
+{
+    uint32_t mem_addr;
+    bool     is_write;              /**< towards the ND-100's memory          */
+    uint16_t data;                  /**< the word to write, or the word read  */
+    void    *requester;
+    /** The word is over. Runs on the BUS side, under the lock, so it is as
+     *  short as a register access. */
+    void   (*on_done)(void *requester, struct nd_dma_single *s, bool error);
+    bool     pending;               /**< waits, or is on the bus              */
+    bool     called_off;            /**< set by the device at a master clear  */
+} nd_dma_single;
+
 typedef struct nd_dma_engine
 {
     const nd_bus_hal *hal;
@@ -145,6 +162,8 @@ typedef struct nd_dma_engine
     bool            _finished;      /**< the head's words are done, not yet told */
     bool            _failed;        /**< ... it ended on a bus error            */
     const struct nd_dma_local *_local; /**< our own memory, or NULL             */
+    nd_dma_single  *_single;        /**< the word that goes first, or NULL      */
+    bool            _single_inflight; /**< the word in flight is that one       */
 } nd_dma_engine;
 
 /**
@@ -269,6 +288,21 @@ typedef struct nd_dma_local
     void     (*write) (void *ctx, uint32_t address, uint16_t data);
     void      *ctx;
 } nd_dma_local;
+
+/**
+ * One word before all queued ones, between two words of a running transfer.
+ *
+ * WHY: the SCSI card in test mode does a memory cycle when the program READS its
+ * address register, and the program takes the word from the data register with
+ * its next instruction. Behind a disc transfer of another controller the word
+ * would come a millisecond late, and the program would take an old one.
+ *
+ * Bus side, from a register access. A word of our own memory is done, with its
+ * on_done, before this returns; one on the bus is started by the next
+ * nd_dma_engine_word() or nd_dma_engine_tick().
+ * @return false if another single word is still pending
+ */
+bool nd_dma_single_word(nd_dma_engine *e, nd_dma_single *s);
 
 /** Set (or with NULL take away) our own memory. *local must stay valid.
  *  nd_dma_engine_init() starts without. */
