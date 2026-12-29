@@ -236,7 +236,7 @@ typedef enum
     ND_SMD_PHASE_TEST_COMPARE,   /**< test mode M3: ND mem vs pattern           */
     ND_SMD_PHASE_FORMAT_FETCH,   /**< M5: one track's address fields -> cmp_buf */
     ND_SMD_PHASE_SEARCH,         /**< M6: waiting for a seek-complete pulse    */
-    ND_SMD_PHASE_END_PENDING,    /**< done; ends when end_delay has run out    */
+    ND_SMD_PHASE_END_PENDING,    /**< done; ends ND_SMD_END_DELAY_TICKS after the GO */
     ND_SMD_PHASE_START_DISC,     /**< GO taken: the layout for the image size  */
     ND_SMD_PHASE_START_CHECK,    /**< block address and write protect          */
     ND_SMD_PHASE_START_FIELDS,   /**< address fields, one sector a tick        */
@@ -315,7 +315,7 @@ typedef struct nd_smd
      * with none there is no pulse to find and M6 times out. */
     uint8_t  seek_issued_mask;
 
-    /* The drives' own seeks: ticks until the heads arrive (0 = not seeking)
+    /* The drives' own seeks: how long the heads take, from seek_from on (0 = not seeking)
      * and whether it is a return to zero, which raises on-cylinder but no
      * seek-complete pulse (nd100x smd_seek_end / smd_rtz_end). */
     uint32_t seek_delay[ND_SMD_MAX_UNITS];
@@ -366,8 +366,10 @@ typedef struct nd_smd
     uint32_t ecc_words;           /**< long mode: data words shifted into it  */
     bool     long_mode;           /**< this transfer runs in long mode        */
     uint32_t test_index;          /**< test mode: next pattern word number    */
-    uint32_t end_delay;           /**< ticks before END_PENDING may end       */
-    uint32_t search_ticks;        /**< M6: ticks searched so far              */
+    uint64_t calls;               /**< of tick(): the time without a clock (nd_hal_now) */
+    uint64_t end_from;            /**< the GO: END_PENDING lasts a while from it */
+    uint64_t search_from;         /**< M6: when the search began              */
+    uint64_t seek_from[ND_SMD_MAX_UNITS]; /**< when the heads began to move  */
     /** The layout of each unit's pack, looked up by tick() when a pack is
      *  mounted, so that a seek does not search for it in the register write. */
     struct
@@ -375,7 +377,8 @@ typedef struct nd_smd
         uint64_t image_bytes;
         uint16_t heads, spt, cylinders;   /**< heads 0: not looked up yet */
     } pack[ND_SMD_MAX_UNITS];
-    uint32_t pack_ticks;          /**< whose pack tick() looks at next        */
+    uint64_t pack_from;           /**< when tick() last looked at a pack      */
+    uint8_t  pack_unit;           /**< whose                                  */
 
     uint64_t geo_image_bytes;     /**< the unit size the geometry is for      */
     uint32_t geo_heads;           /**< heads per cylinder (from unit size)    */
@@ -396,14 +399,20 @@ typedef struct nd_smd
         nd_smd_op op;
         uint8_t   unit;
         bool      read_only;
+        bool      test_mode;
+        bool      long_mode;      /**< ECC control bit 2                      */
         uint64_t  image_bytes;
         uint32_t  cylinder, head, sector;
         uint32_t  mem_addr, words;
+        uint64_t  at;             /**< when it was given                      */
     } go;
 
     /* --- taken over at the GO, used by the START steps ----------------- */
     uint64_t start_image_bytes;   /**< the unit's image size at the GO        */
     bool     start_read_only;     /**< the unit was write protected at the GO */
+    bool     cmd_test_mode;       /**< test mode when the GO was given: the control
+                                   *   word may change after a device clear    */
+    bool     cmd_long_mode;       /**< ECC control bit 2, likewise             */
     uint32_t start_cylinder;      /**< block address: cylinder                */
     uint32_t start_head;          /**< block address: head                    */
     uint32_t start_sector;        /**< block address: sector                  */
@@ -427,6 +436,11 @@ typedef struct nd_smd
     nd_dma_request     dreq;      /**< at most one DMA request in flight      */
     nd_storage_request sreq;      /**< at most one storage request in flight  */
 } nd_smd;
+
+/** tick() can go on now, or after a delay of a few ticks: it waits for no DMA, no
+ *  storage and not for a seek-complete search. For a consumer that calls tick()
+ *  only when there is something to do. From either side. */
+bool nd_smd_has_work(const nd_smd *s);
 
 /** No command under way and none waiting for tick() to begin it. */
 static inline bool nd_smd_idle(const nd_smd *s)

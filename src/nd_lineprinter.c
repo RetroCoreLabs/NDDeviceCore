@@ -162,7 +162,7 @@ static uint16_t lp_tick(nd_device *dev)
     if (lp->req_busy && !lp->creq._queued)
         lp->req_busy = false;
 
-    if (!lp->req_busy && lp->pending_tx)
+    if (!lp->req_busy && nd_look_flag(&lp->pending_tx))
     {
         const uint32_t was = nd_hal_lock(dev->hal, dev->ctx);
         const uint8_t  c   = lp->tx_char;
@@ -172,7 +172,7 @@ static uint16_t lp_tick(nd_device *dev)
         lp_submit(lp, c);
     }
 
-    return dev->interrupt_bits;
+    return nd_look_16(&dev->interrupt_bits);
 }
 
 static uint16_t lp_read(nd_device *dev, uint32_t address)

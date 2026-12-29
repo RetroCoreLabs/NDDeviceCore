@@ -279,7 +279,7 @@ static uint16_t term_tick(nd_device *dev)
 
     if (!t->req_busy)
     {
-        if (t->pending_tx)
+        if (nd_look_flag(&t->pending_tx))
         {
             /* Push the queued transmit byte to the endpoint. */
             uint8_t c;
@@ -290,7 +290,8 @@ static uint16_t term_tick(nd_device *dev)
             nd_hal_unlock(dev->hal, dev->ctx, was);
             term_submit(t, ND_CHAR_PUT, c);
         }
-        else if (t->loop_have && !t->rx_ready && t->tx_ready)
+        else if (nd_look_flag(&t->loop_have) && !nd_look_flag(&t->rx_ready) &&
+                 nd_look_flag(&t->tx_ready))
         {
             /* Test-mode loopback: the transmitted byte becomes a receive byte.
              * No backend request is used (the char never leaves the device).
@@ -304,7 +305,8 @@ static uint16_t term_tick(nd_device *dev)
             }
             nd_hal_unlock(dev->hal, dev->ctx, was);
         }
-        else if (t->rx_active && !t->rx_ready && t->tx_ready)
+        else if (nd_look_flag(&t->rx_active) && !nd_look_flag(&t->rx_ready) &&
+                 nd_look_flag(&t->tx_ready))
         {
             /* Pull a live receive byte ONLY when the backend reports one
              * waiting. Gating on rx_ready is essential: it stops an endless
@@ -321,7 +323,7 @@ static uint16_t term_tick(nd_device *dev)
         }
     }
 
-    return dev->interrupt_bits;
+    return nd_look_16(&dev->interrupt_bits);
 }
 
 static uint16_t term_read(nd_device *dev, uint32_t address)

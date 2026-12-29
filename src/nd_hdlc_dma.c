@@ -1330,7 +1330,7 @@ static void pump_commands(nd_hdlc *h)
         nd_hdlc_cmd_entry e;
         uint32_t          was;
 
-        if (h->cmd_q_count == 0)
+        if (nd_look_8(&h->cmd_q_count) == 0)
             return;
         was = HDLC_LOCK(h);
         if (h->cmd_q_count == 0)        /* a clear came first */
@@ -1446,6 +1446,9 @@ void hdlc_dma_abort_job(nd_hdlc *h)
 
 void hdlc_dma_tick(nd_hdlc *h)
 {
+    const int32_t elapsed   = (int32_t)nd_hal_elapsed(h->base.hal, h->base.ctx, &h->last_tick);
+    const bool    no_delay  = h->rx_process_delay <= 0;
+
     /* A transmit pass waiting for the host: offer the frame again. */
     if (h->job != JOB_NONE && h->job_wait_host)
     {
@@ -1458,9 +1461,10 @@ void hdlc_dma_tick(nd_hdlc *h)
      * to SINTRAN before SINTRAN's T1 timer fires and triggers retransmissions. */
 
     /* --- dma_rx_tick: one frame per pass, with a delay between passes --- */
+    /* A delay that a job set in this tick has not had the time before it. */
     if (h->rx_process_delay > 0)
     {
-        h->rx_process_delay--;
+        h->rx_process_delay -= no_delay ? 1 : elapsed;
     }
     else if (h->rx_q_count > 0 && take_turn(h, JOB_RECEIVE))
     {
@@ -1476,7 +1480,7 @@ void hdlc_dma_tick(nd_hdlc *h)
         if ((h->ttc & ND_HDLC_TTC_TRANSMITTER_ENABLED) && (h->ttc & ND_HDLC_TTC_ENABLE_TX_DMA))
         {
             if (h->dma_wait_ticks > 0)
-                h->dma_wait_ticks--;
+                h->dma_wait_ticks = (int32_t)nd_ticks_left((uint32_t)h->dma_wait_ticks, (uint32_t)elapsed);
             /* No clear can come between the enable bits and this. */
             go = h->dma_wait_ticks == 0 && take_turn(h, JOB_TRANSMIT);
         }
@@ -1484,6 +1488,15 @@ void hdlc_dma_tick(nd_hdlc *h)
         if (go)
             job_step(h);
     }
+}
+
+ND_UNLOCKED_LOOK bool nd_hdlc_has_work(const nd_hdlc *h)
+{
+    if (h == NULL || h->job != JOB_NONE)
+        return false;                   /* a job waits for its DMA or for the host */
+    return h->cmd_q_count != 0 ||
+           (h->dma_sender_state == DMA_SENDER_BLOCK_READY_TO_SEND && h->dma_wait_ticks >= 0 &&
+            (h->ttc & ND_HDLC_TTC_TRANSMITTER_ENABLED) && (h->ttc & ND_HDLC_TTC_ENABLE_TX_DMA));
 }
 
 bool nd_hdlc_idle(const nd_hdlc *h)

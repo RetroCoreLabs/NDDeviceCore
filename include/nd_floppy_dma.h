@@ -223,6 +223,10 @@ typedef struct nd_floppy_dma
     nd_storage_request sreq;      /**< at most one storage request in flight*/
 } nd_floppy_dma;
 
+/** tick() has something to begin now. For a consumer that calls tick() only when
+ *  there is something to do. From either side. */
+bool nd_floppy_dma_has_work(const nd_floppy_dma *f);
+
 /** No command and no autoload read under way or waiting for tick(). */
 static inline bool nd_floppy_dma_idle(const nd_floppy_dma *f)
 {

@@ -2163,6 +2163,18 @@ static void test_test_mode(void)
     CHECK(st & ST_DATAERR, "test M3 mismatch: data error b9");
     CHECK(st & ST_ABNORMAL, "test M3 mismatch: abnormal completion b12 (nd100x)");
     CHECK_EQ(r.smd.core_address, 1000u + 1050u, "test M3 mismatch: stops at the differing word");
+
+    /* "Count memory address & word count": only while the control word NOW has
+     * test mode and marginal recovery - no command has to be given first. */
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    smd_program(&r, 0, 1000, 0, 0, 0, 10);
+    wreg(&r, R_CONTROL, cw(0, 0, CW_CWR | (1u << 10)));
+    wreg(&r, R_LOAD_MEM, 0);
+    CHECK_EQ(r.smd.core_address, 1000, "count: not outside test mode");
+    wreg(&r, R_CONTROL, cw(0, 0, CW_CWR | CW_TEST | (1u << 10)));
+    wreg(&r, R_LOAD_MEM, 0);
+    CHECK_EQ(r.smd.core_address, 1001, "count: address on by one");
+    CHECK_EQ(r.smd.word_counter, 9, "count: word count down by one");
 }
 
 /* ECC control: ONE write loads it (sec 2.8; nd100x). Long mode (bit 2): 516
@@ -2666,6 +2678,62 @@ static void test_master_clear_everywhere(void)
     CHECK(places > 80u, "there were places to clear at");
 }
 
+/* With a clock the delays are times, however seldom tick() is called; a delay
+ * does not count the time before it began. */
+static uint64_t g_clock;
+static uint64_t fk_ticks(void *ctx) { (void)ctx; return g_clock; }
+
+static void test_delays_by_the_clock(void)
+{
+    static rig        r;
+    static nd_bus_hal hal;
+    unsigned          i;
+    printf("test_delays_by_the_clock\n");
+
+    hal = FAKE_HAL;
+    hal.ticks = fk_ticks;
+    g_clock = 5000000u;
+    rig_init(&r, 0);
+    r.smd.base.hal = &hal;
+    rig_tick(&r);
+    CHECK(!nd_smd_has_work(&r.smd), "nothing to do");
+
+    /* A seek: any number of ticks at one moment is no time. */
+    smd_program(&r, 0, 0, 3, 0, 0, 0);
+    g_clock += 100000u;                         /* idle for long before it */
+    smd_go(&r, 0, ND_SMD_OP_INITIATE_SEEK, 0);
+    CHECK(nd_smd_has_work(&r.smd), "a GO to begin");
+    rig_ticks(&r, 50u);
+    CHECK_EQ(r.smd.seek_delay[0], ND_SMD_END_DELAY_TICKS, "the seek has not had any time");
+    CHECK(!r.smd.on_cylinder[0] && nd_smd_has_work(&r.smd), "heads on their way: work soon");
+    g_clock += ND_SMD_END_DELAY_TICKS - 1u;
+    rig_ticks(&r, 3u);
+    CHECK(!r.smd.on_cylinder[0], "one tick too early");
+    g_clock += 1u;
+    rig_tick(&r);
+    CHECK(r.smd.on_cylinder[0], "on cylinder");
+    CHECK(!nd_smd_has_work(&r.smd), "and nothing to do");
+
+    /* The search that finds nothing: 500 ms, looked at once a ms. */
+    rig_init(&r, 0);
+    r.smd.base.hal = &hal;
+    rig_tick(&r);
+    g_clock += 300000u;
+    smd_program(&r, 0, 0, 0, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_SEEK_COMPLETE, 0);
+    rig_ticks(&r, 20u);
+    CHECK(r.smd.active && !nd_smd_has_work(&r.smd), "searching: no reason to call often");
+    for (i = 0; i < 499u; i++)
+    {
+        g_clock += 527u;
+        rig_tick(&r);
+    }
+    CHECK(r.smd.active, "still searching after 499 ms");
+    g_clock += 1000u;
+    rig_ticks(&r, 2u);
+    CHECK(!r.smd.active && (rreg(&r, R_STATUS) & ST_TIMEOUT), "the window has ended");
+}
+
 /* The layout is found when a pack is mounted, and the seek uses what was found. */
 static void test_layout_found_beforehand(void)
 {
@@ -2798,6 +2866,7 @@ int main(int argc, char **argv)
         test_start_in_steps();
         test_device_clear_while_starting();
         test_layout_found_beforehand();
+        test_delays_by_the_clock();
         test_field_search_one_a_tick();
     }
 

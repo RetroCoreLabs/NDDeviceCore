@@ -373,6 +373,7 @@ typedef struct nd_hdlc
     int32_t  tx_bytes_sent;
     int32_t  rx_bytes_received;
     int32_t  rx_process_delay;     /**< ticks before the next receive job       */
+    uint64_t last_tick;            /**< the clock at the last tick()            */
 
     /* Receive frames from the host (stands for nd100x's TCP receive buffer). */
     nd_hdlc_rx_slot rx_queue[ND_HDLC_RX_QUEUE_FRAMES];
@@ -460,6 +461,11 @@ uint8_t nd_hdlc_rx_credit(const nd_hdlc *h);
 
 /** True when no job runs and no DMA command waits. */
 bool nd_hdlc_idle(const nd_hdlc *h);
+
+/** A command waits, or a transmit pass that begins within a few ticks. For a
+ *  consumer that calls tick() only when there is something to do. From either
+ *  side. */
+bool nd_hdlc_has_work(const nd_hdlc *h);
 
 #ifdef __cplusplus
 } /* extern "C" */

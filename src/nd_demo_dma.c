@@ -160,7 +160,7 @@ static uint16_t demo_tick(nd_device *dev)
         }
     }
 
-    return dev->interrupt_bits;
+    return nd_look_16(&dev->interrupt_bits);
 }
 
 static uint16_t demo_read(nd_device *dev, uint32_t address)

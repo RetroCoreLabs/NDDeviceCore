@@ -226,7 +226,25 @@ void     nd_dma_media_store(void *requester, nd_dma_request *req, uint32_t index
 bool nd_dma_engine_tick(nd_dma_engine *e);
 
 /**
- * The bus master finished a word: take it and start the next one, at once.
+ * nd_dma_engine_tick() without its bus actions: the words of our own memory, and
+ * the end of a request with its on_complete.
+ *
+ * For a consumer that gives the bus to a thread or a core of its own. That side
+ * calls nd_dma_engine_word(), this one never touches the bus master: only one
+ * side then ever calls hal->dma_start and hal->dma_poll. The hal needs a lock()
+ * that keeps the other core out.
+ *
+ * @return as nd_dma_engine_tick().
+ */
+bool nd_dma_engine_work(nd_dma_engine *e);
+
+/** nd_dma_engine_work() would get something done now: it does not wait for a word
+ *  on the bus. To ask from its own side. */
+bool nd_dma_engine_has_work(const nd_dma_engine *e);
+
+/**
+ * The bus side: take the word in flight if it is done, and start the next one
+ * (or the first one of a new request), at once. Call it with the hal's lock held.
  *
  * OPTIONAL. For a consumer whose bus master interrupts when a word is done
  * (the RP2350): called from that interrupt, the words of a transfer follow each

@@ -95,7 +95,7 @@ static uint16_t tape400_tick(nd_device *dev)
 {
     /* PaperTape::Tick() calls TickIODelay() then returns interruptBits.
      * TAPE-400 queues no delayed I/O, so the tick is pure bookkeeping. */
-    return dev->interrupt_bits;
+    return nd_look_16(&dev->interrupt_bits);
 }
 
 static uint16_t tape400_read(nd_device *dev, uint32_t address)

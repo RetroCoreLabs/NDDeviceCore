@@ -510,6 +510,44 @@ static void test_modem_change(void)
 }
 
 /* A SINTRAN-style receive ring of 4 blocks + new-list-pointer. */
+/* With a clock the time between two received frames is a time, however seldom or
+ * often tick() is called. */
+static uint64_t g_clock;
+static uint64_t fk_ticks(void *ctx) { (void)ctx; return g_clock; }
+
+static void test_receive_delay_by_the_clock(void)
+{
+    static nd_bus_hal    hal;
+    static const uint8_t f[3] = {1, 2, 3};
+    const uint32_t LP = 010000;
+
+    printf("test_receive_delay_by_the_clock\n");
+    hal = FAKE_HAL;
+    hal.ticks = fk_ticks;
+    g_clock = 7000000u;
+    rig_setup();
+    g_h.base.hal = &hal;
+    CHECK(!nd_hdlc_has_work(&g_h), "nothing to do");
+    card_initialize(0, 0, 16);
+    rx_list(LP, 4, 020000, 0400, true);
+    iox_w(ND_HDLC_REG_RX_TRANSFER_CTRL, RTC_DMA_RX | ND_HDLC_RTC_FRAME_END_IE);
+    dma_cmd(ND_HDLC_CMD_RECEIVER_START, LP);
+    CHECK(nd_hdlc_has_work(&g_h), "a command waits");
+    run(200);
+    CHECK(!nd_hdlc_has_work(&g_h), "done");
+    g_clock += 5000u;
+    CHECK(nd_hdlc_receive_frame(&g_h, f, 3, false) && nd_hdlc_receive_frame(&g_h, f, 3, false),
+          "two frames taken");
+    run(3000);
+    CHECK_EQ(g_h.frames_rx, 1, "no time gone: only the first is in memory");
+    g_clock += 499u;
+    run(100);
+    CHECK_EQ(g_h.frames_rx, 1, "one tick too early");
+    g_clock += 1u;
+    run(100);
+    CHECK_EQ(g_h.frames_rx, 2, "the second");
+}
+
 static void test_receive_ring(void)
 {
     printf("test_receive_ring\n");
@@ -1596,6 +1634,7 @@ int main(void)
     test_clears();
     test_modem_change();
     test_receive_ring();
+    test_receive_delay_by_the_clock();
     test_list_empty_queued_frame();
     test_transmit_list();
     test_ident();

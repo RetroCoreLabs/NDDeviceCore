@@ -941,7 +941,16 @@ static uint16_t floppy_tick(nd_device *dev)
         start_fetch(f);
     else if (begin == FLOPPY_PHASE_BOOT_READ)
         boot_start_read(f);
-    return dev->interrupt_bits;
+    return nd_look_16(&dev->interrupt_bits);
+}
+
+ND_UNLOCKED_LOOK bool nd_floppy_dma_has_work(const nd_floppy_dma *f)
+{
+    if (f == NULL)
+        return false;
+    if (f->phase == FLOPPY_PHASE_IDLE)
+        return f->go_pending || f->boot_refill;
+    return (f->aborted || f->boot_stale) && !f->dreq._queued && !f->sreq._queued;
 }
 
 /* The register read itself; floppy_read() wraps it so EVERY IOX read is

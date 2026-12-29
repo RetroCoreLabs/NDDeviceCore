@@ -132,7 +132,10 @@ static bool next_is_local(const nd_dma_engine *e)
 /* Move words of our own memory, no bus cycle. Only with no word on the bus: the
  * bus side leaves the request alone then (nd_dma_engine_word). It is kept out
  * for one word at a time, because it answers the CPU's cycles to this same
- * memory and must not meet a word that is half stored. */
+ * memory and must not meet a word that is half stored.
+ * The step to the next word is under the lock too: where the bus side runs on
+ * another core it looks at the request at any moment, and between "one further"
+ * and "that was the last" it would start a word behind the end. */
 static void local_words(nd_dma_engine *e)
 {
     nd_dma_request *req = e->_head;
@@ -149,11 +152,12 @@ static void local_words(nd_dma_engine *e)
         {
             data = (req->_fetch != NULL) ? req->_fetch(req->requester, req, i) : req->buffer[i];
             was  = nd_hal_lock(e->hal, e->ctx);
-            if (!called_off(e))
-                e->_local->write(e->_local->ctx, addr, data);
-            nd_hal_unlock(e->hal, e->ctx, was);
-            if (e->_finished)
+            if (called_off(e))
+            {
+                nd_hal_unlock(e->hal, e->ctx, was);
                 return;
+            }
+            e->_local->write(e->_local->ctx, addr, data);
         }
         else
         {
@@ -164,9 +168,11 @@ static void local_words(nd_dma_engine *e)
                 req->_store(req->requester, req, i, data);
             else
                 req->buffer[i] = data;
+            was = nd_hal_lock(e->hal, e->ctx);
         }
         if (++req->_index >= req->word_count)
             e->_finished = true;
+        nd_hal_unlock(e->hal, e->ctx, was);
     }
 }
 
@@ -178,7 +184,8 @@ static void start_word(nd_dma_engine *e)
     uint16_t wdata = 0u;
     bool     is_write;
 
-    if (req == NULL || e->_inflight || e->_finished || called_off(e) || next_is_local(e))
+    if (req == NULL || req->word_count == 0u || e->_inflight || e->_finished ||
+        called_off(e) || next_is_local(e))
         return;                       /* our own memory: local_words() */
 
     /* On a memory write we present the buffer word; on a read the master
@@ -238,8 +245,8 @@ bool nd_dma_engine_word(nd_dma_engine *e)
 {
     if (e == NULL)
         return false;
-    if (take_word(e))
-        start_word(e);
+    (void)take_word(e);
+    start_word(e);                      /* nothing if a word is in flight */
     return e->_finished;
 }
 
@@ -247,8 +254,9 @@ bool nd_dma_engine_word(nd_dma_engine *e)
  * nd_dma_engine_word): dequeue it, publish its result, and MESSAGE the
  * requester. on_complete may safely submit the device's next-phase request - by
  * the time it runs, the head has already advanced. It runs with the bus side
- * let in again: it may take long. */
-bool nd_dma_engine_tick(nd_dma_engine *e)
+ * let in again: it may take long.
+ * bus: this thread is the bus side too (nd_dma_engine_tick). */
+static bool engine_step(nd_dma_engine *e, bool bus)
 {
     nd_dma_request *req;
     uint32_t        was;
@@ -262,14 +270,17 @@ bool nd_dma_engine_tick(nd_dma_engine *e)
         e->_finished = true;                /* no bus cycle: it only exists to  *
                                              * route an ordered completion      */
     else if (e->_inflight)
-        (void)take_word(e);
+    {
+        if (bus)
+            (void)take_word(e);
+    }
     else if (!e->_finished && !called_off(e) && next_is_local(e))
     {
         nd_hal_unlock(e->hal, e->ctx, was);
         local_words(e);
         was = nd_hal_lock(e->hal, e->ctx);
     }
-    else
+    else if (bus)
         start_word(e);
 
     if (!e->_finished)
@@ -295,7 +306,25 @@ bool nd_dma_engine_tick(nd_dma_engine *e)
     return true;
 }
 
-bool nd_dma_engine_idle(const nd_dma_engine *e)
+bool nd_dma_engine_tick(nd_dma_engine *e)
+{
+    return engine_step(e, true);
+}
+
+bool nd_dma_engine_work(nd_dma_engine *e)
+{
+    return engine_step(e, false);
+}
+
+bool nd_dma_engine_has_work(const nd_dma_engine *e)
+{
+    const nd_dma_request *req = (e != NULL) ? e->_head : NULL;
+
+    return req != NULL && !e->_inflight &&
+           (e->_finished || req->word_count == 0u || next_is_local(e));
+}
+
+ND_UNLOCKED_LOOK bool nd_dma_engine_idle(const nd_dma_engine *e)
 {
     if (e == NULL)
         return true;

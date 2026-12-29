@@ -350,7 +350,8 @@ typedef struct nd_winchester
     nd_wd_op op;                  /**< operation latched at activation: a    */
                                   /*   later control word must not change it */
     uint8_t  op_head;             /**< head latched at activation (M5)       */
-    uint16_t end_delay;           /**< ticks left of ND_WD_END_DELAY_TICKS   */
+    uint64_t calls;               /**< of tick(): the time without a clock (nd_hal_now) */
+    uint64_t end_from;            /**< the activation: END_PENDING lasts a while from it */
     uint32_t sectors_total;       /**< sectors this transfer touches         */
     uint32_t test_index;          /**< test mode: words done (pattern phase) */
     uint32_t chunk_offset;        /**< words of the M0 chunk already handled */

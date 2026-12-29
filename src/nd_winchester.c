@@ -362,7 +362,7 @@ static long wd_chs_to_lba(const nd_winchester *w, int cylinder, int head, int se
  * its retry and recalibrate path. Ported from nd100x wd_end_later.
  *
  * The error bits are set by the caller and stay set; wd_transfer_end only
- * ends the operation. tick() calls it once end_delay has run out.
+ * ends the operation. tick() calls it once ND_WD_END_DELAY_TICKS have passed.
  */
 static void wd_end_later(nd_winchester *w)
 {
@@ -1295,7 +1295,7 @@ static void wd_write_control_word(nd_winchester *w, uint16_t value)
         w->active = true;
         w->ready_for_transfer = false;
         wd_clear_errors(w);
-        w->end_delay = (uint16_t)ND_WD_END_DELAY_TICKS;
+        w->end_from = nd_hal_now(w->base.hal, w->base.ctx, &w->calls);
 
         /* Sec 4.1 states BINT11 as a condition on the CURRENT status - ready
          * (bit 3) AND enabled (bit 0). Activation drops bit 3, so the line
@@ -1367,7 +1367,7 @@ static void wd_reset(nd_device *dev)
     w->unit          = 0;
     w->op            = ND_WD_OP_READ;
     w->op_head       = 0;
-    w->end_delay     = 0;
+    w->end_from      = 0;
     w->sectors_total = 0;
     w->test_index    = 0;
     w->mem_addr      = 0;
@@ -1391,10 +1391,9 @@ static uint16_t wd_tick(nd_device *dev)
     nd_winchester *w = (nd_winchester *)dev;
 
     /* Data movement happens in the DMA/storage completion callbacks. The tick
-     * counts the end delay down and ends an operation that is waiting for it
+     * ends an operation that has waited its end delay
      * (nd100x dev_tick_io_delay -> wd_transfer_end). */
-    if (w->end_delay > 0u)
-        w->end_delay--;
+    w->calls++;
 
     /* M1: zero for the rest of a sector the word count did not fill. */
     if (w->phase == ND_WD_PHASE_WRITE_FILL)
@@ -1407,10 +1406,11 @@ static uint16_t wd_tick(nd_device *dev)
             wd_start_write_chunk(w);
     }
 
-    if (w->phase == ND_WD_PHASE_END_PENDING && w->end_delay == 0u)
+    if (w->phase == ND_WD_PHASE_END_PENDING &&
+        nd_hal_now(dev->hal, dev->ctx, &w->calls) - w->end_from >= ND_WD_END_DELAY_TICKS)
         wd_transfer_end(w);
 
-    return dev->interrupt_bits;
+    return nd_look_16(&dev->interrupt_bits);
 }
 
 static uint16_t wd_read(nd_device *dev, uint32_t address)
@@ -1582,6 +1582,7 @@ bool nd_winchester_init(nd_winchester *w,
      * memory may hold anything, so say it here: no request is queued yet. */
     w->dreq._queued = false;
     w->sreq._queued = false;
+    w->calls        = 0;
 
     /* Default card: the 3041 (5 1/4 inch ST506), whose status bit 13 reads as
      * a constant 1. Set here, not in wd_reset: which card this is, is a

@@ -85,12 +85,14 @@ typedef struct nd_bus_hal
     bool (*dma_busy)(void *ctx);
 
     /**
-     * Free-running tick counter, for cores that measure elapsed time (seek
-     * delays, timeouts). OPTIONAL - may be NULL.
+     * Free-running clock for the delays and timeouts of the cores (seek, end
+     * of a transfer, HDLC receive). OPTIONAL - may be NULL.
      *
-     * Units are consumer-defined and NOT wall-clock: CPU ticks in the sim,
-     * whatever core 1 counts on hardware. Cores must only ever compare
-     * differences, never assume a rate.
+     * The unit is nd100x's: one tick is one ND-100 instruction, 527.5 a ms. The
+     * delays are nd100x's numbers. With NULL a delay counts calls of tick()
+     * instead: for a consumer that calls tick() once an instruction, and for
+     * tests. A consumer that calls tick() when it has something to do needs the
+     * clock, or a delay lasts as long as nobody calls. (nd_hal_now, nd_hal_elapsed)
      */
     uint64_t (*ticks)(void *ctx);
 
@@ -110,12 +112,13 @@ typedef struct nd_bus_hal
      * one thread does everything (the sim, most tests).
      *
      * On the RP2350 the bus side - a device's read(), write() and ident(), and
-     * the words of a DMA transfer - runs in an interrupt, which may come at any
+     * the words of a DMA transfer - runs on the other processor, at any
      * point of the disc side: tick() and the completion callbacks. The disc side
      * takes this lock where it changes something a register read shows, or
      * something a register write changes too. The ND-100 waits for as long as it
      * is held, so: a fixed handful of stores, never a loop over data, never a
-     * call to the storage. The bus side needs no lock, nothing interrupts it.
+     * call to the storage. Where the two sides are two processors, the consumer
+     * takes it too around each call of the bus side; the cores need not.
      *
      * @return what unlock has to be given back (locks may be nested).
      */
@@ -132,6 +135,60 @@ static inline void nd_hal_unlock(const nd_bus_hal *hal, void *ctx, uint32_t was)
 {
     if (hal != NULL && hal->unlock != NULL)
         hal->unlock(ctx, was);
+}
+
+/** Ticks since the last call with the same `last`: 1 without a clock. */
+static inline uint32_t nd_hal_elapsed(const nd_bus_hal *hal, void *ctx, uint64_t *last)
+{
+    uint64_t now, d;
+
+    if (hal == NULL || hal->ticks == NULL)
+        return 1u;
+    now   = hal->ticks(ctx);
+    d     = now - *last;
+    *last = now;
+    return (d > 0x7FFFFFFFu) ? 0x7FFFFFFFu : (uint32_t)d;
+}
+
+/** The time now, for a delay kept as its start. Without a clock: `calls`, which
+ *  the device counts up at the start of each tick(). */
+static inline uint64_t nd_hal_now(const nd_bus_hal *hal, void *ctx, const uint64_t *calls)
+{
+    return (hal != NULL && hal->ticks != NULL) ? hal->ticks(ctx) : *calls;
+}
+
+/** What is left of a delay after `n` ticks. */
+static inline uint32_t nd_ticks_left(uint32_t left, uint32_t n)
+{
+    return (left > n) ? left - n : 0u;
+}
+
+/* --- a look at the other side's data WITHOUT the lock ---------------------- *
+ * Allowed for one aligned byte or word, where an old value does no harm: the
+ * reader looks again with the lock before it acts, or comes round again. These
+ * say so in the code, and to the thread checker (-fsanitize=thread), which
+ * reports every other unlocked use. */
+#if defined(__clang__)
+#define ND_UNLOCKED_LOOK __attribute__((no_sanitize("thread"), unused))
+#elif defined(__GNUC__) && defined(__SANITIZE_THREAD__)
+#define ND_UNLOCKED_LOOK __attribute__((no_sanitize_thread, unused))
+#else
+#define ND_UNLOCKED_LOOK
+#endif
+
+ND_UNLOCKED_LOOK static inline bool nd_look_flag(const volatile bool *p)
+{
+    return *p;
+}
+
+ND_UNLOCKED_LOOK static inline uint8_t nd_look_8(const volatile uint8_t *p)
+{
+    return *p;
+}
+
+ND_UNLOCKED_LOOK static inline uint16_t nd_look_16(const volatile uint16_t *p)
+{
+    return *p;
 }
 
 #ifdef __cplusplus

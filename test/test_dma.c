@@ -422,6 +422,102 @@ static void test_own_memory(void)
     }
 }
 
+/* A consumer with the bus on a core of its own: that side only calls
+ * nd_dma_engine_word(), the other only nd_dma_engine_work(). The master may only
+ * be touched from the bus side, and the bus side gets in at every place where the
+ * other one lets go of the lock. */
+static bool           g_bus_side;           /* in nd_dma_engine_word() now     */
+static bool           g_bus_barges;         /* it comes at every unlock        */
+static unsigned       g_wrong_side;         /* the master touched from the other */
+static int            g_held;
+static nd_dma_engine *g_two;
+
+static bool two_start(void *ctx, uint32_t a, bool w, uint16_t d)
+{
+    if (!g_bus_side) g_wrong_side++;
+    return FAKE_HAL.dma_start(ctx, a, w, d);
+}
+static bool two_poll(void *ctx, uint16_t *d, bool *err)
+{
+    if (!g_bus_side) g_wrong_side++;
+    return FAKE_HAL.dma_poll(ctx, d, err);
+}
+static bool bus_side_word(void)
+{
+    bool done;
+    g_bus_side = true;
+    done = nd_dma_engine_word(g_two);
+    g_bus_side = false;
+    return done;
+}
+static uint32_t two_lock(void *ctx) { (void)ctx; return (uint32_t)g_held++; }
+static void two_unlock(void *ctx, uint32_t was)
+{
+    (void)ctx;
+    g_held = (int)was;
+    if (g_held == 0 && g_bus_barges)
+        (void)bus_side_word();
+}
+
+static void test_two_sides(void)
+{
+    static const nd_dma_local own = { own_claims, own_read, own_write, NULL };
+    static uint16_t buf[ND_DMA_MAX_WORDS], back[ND_DMA_MAX_WORDS];
+    nd_bus_hal hal = FAKE_HAL;
+    unsigned barge;
+
+    printf("test_two_sides\n");
+    hal.dma_start = two_start; hal.dma_poll = two_poll;
+    hal.lock = two_lock; hal.unlock = two_unlock;
+    for (barge = 0; barge < 2u; barge++)
+    {
+        fake_bus bus; nd_dma_engine e; nd_dma_request req, none;
+        const uint32_t first = OWN_FIRST - 50u;
+        unsigned i, wrong = 0, guard;
+
+        fake_bus_reset(&bus);
+        memset(g_own, 0, sizeof g_own);
+        g_own_outside = 0; g_wrong_side = 0; g_held = 0; g_two = &e;
+        g_bus_barges = (barge != 0u);
+        nd_dma_engine_init(&e, &hal, &bus);
+        nd_dma_engine_set_local(&e, &own);
+        for (i = 0; i < 700u; i++)
+            buf[i] = pat(i + 7u);
+        memset(&req, 0, sizeof(req));
+        req.on_complete = on_complete;
+        none = req;                             /* no words: only its place in the row */
+        req.dir = ND_DMA_TO_MEMORY; req.mem_addr = first; req.buffer = buf; req.word_count = 700;
+        g_order_len = 0;
+        nd_dma_submit(&e, &req);
+        nd_dma_submit(&e, &none);
+        for (guard = 0; !nd_dma_engine_idle(&e) && guard < 100000u; guard++)
+        {
+            bus_side_word();
+            if (guard % 5u == 0u)               /* the other side is the slow one */
+                nd_dma_engine_work(&e);
+        }
+        for (i = 0; i < 700u; i++)
+            if ((own_claims(NULL, first + i) ? g_own[first + i - OWN_FIRST] : bus.ram[first + i]) != pat(i + 7u))
+                wrong++;
+        CHECK_EQ(wrong, 0, "each word in the memory that has its address");
+        CHECK_EQ(bus.starts, 700 - OWN_WORDS, "no bus cycle too many");
+        CHECK_EQ(g_order_len, 2, "each request told once");
+
+        req.dir = ND_DMA_FROM_MEMORY; req.buffer = back;
+        nd_dma_submit(&e, &req);
+        for (guard = 0; !nd_dma_engine_idle(&e) && guard < 100000u; guard++)
+        {
+            bus_side_word();
+            nd_dma_engine_work(&e);
+        }
+        CHECK(memcmp(buf, back, 700u * 2u) == 0 && req.words_moved == 700u && !req.error, "and read back");
+        CHECK_EQ(bus.starts, 2 * (700 - OWN_WORDS), "again only the others on the bus");
+        CHECK_EQ(g_own_outside, 0, "only our own words in our own memory");
+        CHECK_EQ(g_wrong_side, 0, "only the bus side touches the bus master");
+    }
+    g_bus_barges = false;
+}
+
 static void test_arbitration_two_devices(void)
 {
     fake_bus bus; nd_dma_engine e;
@@ -610,6 +706,7 @@ int main(void)
     test_words_without_ticks();
     test_dropped_word();
     test_own_memory();
+    test_two_sides();
     test_arbitration_two_devices();
     test_bus_error_does_not_stall_queue();
     test_zero_word_request();

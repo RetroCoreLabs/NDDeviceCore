@@ -207,7 +207,7 @@ static uint16_t hdlc_tick(nd_device *d)
      * clock to run: its serial side is not modelled. */
     hdlc_dma_tick(h);
 
-    return h->base.interrupt_bits;
+    return nd_look_16(&h->base.interrupt_bits);
 }
 
 /* ------------------------------------------------------------------------ *
