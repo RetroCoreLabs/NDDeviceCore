@@ -84,42 +84,54 @@ extern "C" {
 #endif
 
 /**
- * Floppy function codes (command word bits 0-5). Only READ_DATA and
- * WRITE_DATA move real data in this port; every other code still COMPLETES
- * (sets ready, writes status, raises the interrupt) but moves no data - the
- * same "acknowledge even a stubbed command" behaviour as both references.
- * Never silently drop a command: that would leave RFT clear and hang the
- * guest waiting for an interrupt.
+ * Floppy function codes (command word bits 0-5): the table of the card's own
+ * program, Z80 ROM 34300G at 0AF9H, and 036 (octal) at 03D0H. Any other code
+ * ends with error 43 octal, "illegal command" (1EC0H) - every command ends with
+ * ready for transfer, or the program that waits for it would hang.
  */
 typedef enum
 {
-    FLOPPY_FUNC_READ_DATA      = 0x00, /**< floppy -> ND memory  (implemented) */
-    FLOPPY_FUNC_WRITE_DATA     = 0x01, /**< ND memory -> floppy  (implemented) */
-    FLOPPY_FUNC_FIND_EOF       = 0x02, /**< read to local buffer only (stub)   */
-    FLOPPY_FUNC_WRITE_EOF      = 0x05, /**< write deleted record       (stub)  */
-    FLOPPY_FUNC_FORMAT_FLOPPY  = 0x21, /**< format whole floppy        (stub)  */
-    FLOPPY_FUNC_READ_FORMAT    = 0x22, /**< read format -> status 2    (stub)  */
-    FLOPPY_FUNC_READ_DELETED   = 0x23, /**< read a deleted record      (stub)  */
-    FLOPPY_FUNC_WRITE_DELETED  = 0x24, /**< write a deleted record     (stub)  */
-    FLOPPY_FUNC_COPY_FLOPPY    = 0x2C, /**< copy drive to drive        (stub)  */
-    FLOPPY_FUNC_FORMAT_TRACK   = 0x2D, /**< format one track           (stub)  */
-    FLOPPY_FUNC_CHECK_FLOPPY   = 0x2E, /**< CRC check into local buffer (stub) */
-    FLOPPY_FUNC_IDENTIFY       = 0x38  /**< identify floppy            (stub)  */
+    FLOPPY_FUNC_READ_DATA       = 0x00, /**< floppy -> ND memory                */
+    FLOPPY_FUNC_WRITE_DATA      = 0x01, /**< ND memory -> floppy                */
+    FLOPPY_FUNC_FIND_EOF        = 0x02, /**< read, no transfer; deleted? bit 5  */
+    FLOPPY_FUNC_WRITE_EOF       = 0x05, /**< write the sectors back as deleted  */
+    FLOPPY_FUNC_EXTENDED_STATUS = 0x1E, /**< which card, its program, last status */
+    FLOPPY_FUNC_FORMAT_FLOPPY   = 0x21, /**< format the whole floppy            */
+    FLOPPY_FUNC_READ_FORMAT     = 0x22, /**< the floppy's format -> status 2    */
+    FLOPPY_FUNC_READ_DELETED    = 0x23, /**< read, a deleted record is no error */
+    FLOPPY_FUNC_WRITE_DELETED   = 0x24, /**< write as deleted records           */
+    FLOPPY_FUNC_COPY_FLOPPY     = 0x2C, /**< whole floppy, to unit in bits 14-15 */
+    FLOPPY_FUNC_FORMAT_TRACK    = 0x2D, /**< format one track on one side       */
+    FLOPPY_FUNC_CHECK_FLOPPY    = 0x2E, /**< read, stop at the first CRC error  */
+    FLOPPY_FUNC_IDENTIFY        = 0x38  /**< in the manual, not in ROM 34300G: 43 */
 } nd_floppy_function;
 
 /**
- * Error codes reported in status word 1 bits 9-14 (octal in the manual;
- * decimal values here). Only the handful the port actually raises are named;
- * see the C# oracle / nd100x header for the full ND-11.021.1 §3.9 table.
+ * Error codes in status word 1 bits 9-14 (ND-11.021.1 sec 3.9, octal there;
+ * raised by the ROM at 1E8DH-1EC8H). Only those this core can raise.
  */
 typedef enum
 {
-    FLOPPY_ERR_OK             = 0,     /**< transfer ok                        */
-    FLOPPY_ERR_CRC            = 5,     /**< CRC error (used for a media fault) */
-    FLOPPY_ERR_WRITE_PROTECTED = 14,   /**< oct 16 - write-protected diskette  */
-    FLOPPY_ERR_DRIVE_NOT_READY = 16,   /**< oct 20 - drive not attached/ready  */
-    FLOPPY_ERR_NO_BOOTSTRAP   = 0x28,  /**< oct 50 - no bootstrap on diskette  */
-    FLOPPY_ERR_RAM_ERROR      = 57     /**< oct 71 - controller RAM error      */
+    FLOPPY_ERR_OK               = 0,
+    FLOPPY_ERR_CRC              = 005,  /**< CRC error (also: the image cannot be read) */
+    FLOPPY_ERR_SECTOR_NOT_FOUND = 006,
+    FLOPPY_ERR_TRACK_NOT_FOUND  = 007,
+    FLOPPY_ERR_NO_FORMAT        = 010,  /**< no format found on the diskette    */
+    FLOPPY_ERR_CANNOT_FORMAT    = 011,  /**< diskette defect                    */
+    FLOPPY_ERR_FORMAT_MISMATCH  = 012,  /**< status 2 has the diskette's format */
+    FLOPPY_ERR_ILLEGAL_FORMAT   = 013,
+    FLOPPY_ERR_SINGLE_SIDED     = 014,  /**< double sided asked, single there   */
+    FLOPPY_ERR_WRITE_PROTECTED  = 016,
+    FLOPPY_ERR_DELETED_RECORD   = 017,
+    FLOPPY_ERR_DRIVE_NOT_READY  = 020,
+    FLOPPY_ERR_OUT_OF_RANGE_MP  = 025,  /**< microprogram out of range          */
+    FLOPPY_ERR_TIMEOUT          = 026,
+    FLOPPY_ERR_TRACK_RANGE      = 030,  /**< track past the last one            */
+    FLOPPY_ERR_BUS_COMMAND      = 040,  /**< ND-100 bus error: command fetch    */
+    FLOPPY_ERR_BUS_STATUS       = 041,  /**< ... status transfer (and bit 7)    */
+    FLOPPY_ERR_BUS_DATA         = 042,  /**< ... data transfer                  */
+    FLOPPY_ERR_ILLEGAL_COMMAND  = 043,
+    FLOPPY_ERR_NO_BOOTSTRAP     = 050
 } nd_floppy_error;
 
 /**
@@ -138,7 +150,12 @@ typedef enum
     FLOPPY_PHASE_DMA_FROM_MEM,   /**< reading one block: ND mem -> block_buf */
     FLOPPY_PHASE_STORAGE_WRITE,  /**< writing one block: block_buf -> floppy */
     FLOPPY_PHASE_WRITEBACK,      /**< DMA-writing the 6-word status block    */
-    FLOPPY_PHASE_BOOT_READ       /**< autoload: refilling the byte-server buf */
+    FLOPPY_PHASE_BOOT_READ,      /**< autoload: refilling the byte-server buf */
+    FLOPPY_PHASE_EXT_STATUS,     /**< DMA-writing the extended status        */
+    FLOPPY_PHASE_TEST_STAGE,     /**< test: the boot block into the card's RAM */
+    FLOPPY_PHASE_TEST_FIELD,     /**< test 13/14: fetching the 3-word field  */
+    FLOPPY_PHASE_TEST_TO_MEM,    /**< test: card RAM -> ND memory            */
+    FLOPPY_PHASE_TEST_FROM_MEM   /**< test: ND memory -> card RAM            */
 } nd_floppy_phase;
 
 /**
@@ -151,6 +168,35 @@ typedef enum
  * Verilog's boot path. 512 words fits inside block_buf (1024 words).
  */
 #define FLOPPY_BOOT_CHUNK_WORDS 512u
+
+/** The card's Z80 RAM, 2000H-5FFFH. Its real size is not known here; test 6
+ *  answers the first address above it. The autoload leaves the first 2048 bytes
+ *  of the diskette at 2200H, and the floppy monitor on ND's boot diskettes
+ *  fetches the rest of itself from there with test 14. */
+#define FLOPPY_Z80_RAM_BASE     0x2000u
+#define FLOPPY_Z80_RAM_SIZE     0x4000u
+#define FLOPPY_Z80_BUFFER       0x2200u
+#define FLOPPY_Z80_BOOT_BYTES   2048u
+
+/** Test 1 stops the card's program until its watchdog ends it (ROM 0066H), "10
+ *  seconds" (ND-11.021.1 sec 3.10). As nd100x: 80 x 65535 ND-100 instructions. */
+#define FLOPPY_WATCHDOG_TICKS   (80u * 65535u)
+
+/** What an image file has no place for: deleted records, and the sectors and
+ *  tracks tests 16, 17 and 18 destroy. Kept while the card has power. */
+#define FLOPPY_MAX_MARKS        16u
+
+/** Tracks on both sides together. Each may be formatted by itself, with another
+ *  sector size or density; that too is only kept while the card has power. */
+#define FLOPPY_TRACKS           154u
+typedef struct
+{
+    uint8_t error;   /**< 005, 006, 007 or 017 (deleted record); 0 = free */
+    uint8_t unit;
+    uint8_t track;
+    uint8_t side;
+    uint8_t sector;  /**< from 1; 0 = the whole track */
+} nd_floppy_mark;
 
 /**
  * Instance state. Allocate it yourself; this library never allocates.
@@ -185,13 +231,29 @@ typedef struct nd_floppy_dma
     /* --- live command state (latched on GO from the command block) ------ */
     nd_floppy_phase phase;        /**< current phase                        */
     uint32_t cb_addr;             /**< ND word address of the command block */
+    uint16_t control;             /**< control word of the GO (bit 12: 153 tracks) */
     nd_floppy_function command;   /**< function code being executed         */
     uint8_t  unit;                /**< selected drive for this command      */
+    uint8_t  to_unit;             /**< copy: the other drive                */
     uint32_t mem_addr;            /**< running ND word address (read/write) */
-    uint64_t position;            /**< running BYTE position in the media   */
     uint32_t words_left;          /**< words still to move                  */
-    uint32_t words_done;          /**< words moved so far (status write-back)*/
+    uint32_t sector;              /**< next logical sector, from 0          */
+    uint32_t end_sector;          /**< first one past the last track        */
+    uint32_t bps;                 /**< bytes in a sector, of the command    */
+    uint32_t spt;                 /**< sectors on a track, of the command   */
+    uint8_t  sides;               /**< 1 or 2, of the command               */
+    uint8_t  format;              /**< sector size and density, of the command */
+    uint8_t  media_sides;         /**< 1 or 2, of the diskette              */
+    uint8_t  media_format;        /**< its tracks have this, see track_format */
+    uint32_t track_bytes;         /**< a track's place in the image         */
+    uint32_t chunk;               /**< words of the block being moved       */
+    uint32_t chunk_sectors;       /**< and its sectors                      */
+    bool     crc_seen;            /**< a bad sector was read: error 05 at the end */
+    bool     deleted_seen;        /**< a deleted record was read            */
+    uint32_t last_addr;           /**< CB+8/9: where the ND memory transfer is */
+    uint32_t remaining;           /**< CB+10/11: words not transferred      */
     uint32_t status2;             /**< status word 2 (CB+7)                 */
+    uint16_t last_status[6];      /**< the status block before this one     */
 
     /* --- autoload byte-server state (`1560&`, see execute_autoload) ------ *
      * NOT a DMA path and NOT a command: the CPU microcode drives a pure PIO
@@ -203,6 +265,24 @@ typedef struct nd_floppy_dma
     uint32_t boot_words;          /**< valid words currently in block_buf    */
     uint64_t boot_pos;            /**< BYTE position of the next chunk       */
     uint32_t boot_served;         /**< total words served (trace/diagnostics)*/
+
+    /* --- test mode (control word bit 3) --------------------------------- */
+    uint16_t data_out;            /**< IOX +0: DHI in bits 8-15, DLO 0-7     */
+    uint8_t  test_number;         /**< control word bits 9-15               */
+    uint32_t test_pointer;        /**< POH, POM, POL as they were at the GO */
+    uint16_t z80_sp;              /**< tests 22 and 23                      */
+    uint16_t z80_at;              /**< next Z80 address of a test's transfer */
+    uint8_t  fdc_track;           /**< track register of the FD1797 (test 24) */
+    bool     staged;              /**< the boot block is at 2200H           */
+    bool     test_pending;        /**< a test waits for tick()              */
+    bool     watchdog;            /**< test 1 has stopped the card          */
+    uint64_t watchdog_from;       /**< since then                           */
+    uint64_t calls;               /**< tick() calls, the clock if the HAL has none */
+    nd_floppy_mark marks[FLOPPY_MAX_MARKS];
+    uint8_t  track_format[4][FLOPPY_TRACKS]; /**< 0, or 0x80 + another format than the image's */
+    uint8_t  new_diskettes;       /**< units (bits) with another diskette, see
+                                       nd_floppy_dma_new_diskette()          */
+    uint8_t  z80_ram[FLOPPY_Z80_RAM_SIZE];
 
     /* --- bus side -> disc side ------------------------------------------ *
      * A register write may come in an interrupt, in the middle of the disc
@@ -230,7 +310,8 @@ bool nd_floppy_dma_has_work(const nd_floppy_dma *f);
 /** No command and no autoload read under way or waiting for tick(). */
 static inline bool nd_floppy_dma_idle(const nd_floppy_dma *f)
 {
-    return f->phase == FLOPPY_PHASE_IDLE && !f->go_pending && !f->boot_refill;
+    return f->phase == FLOPPY_PHASE_IDLE && !f->go_pending && !f->boot_refill &&
+           !f->test_pending;
 }
 
 /**
@@ -258,6 +339,13 @@ static inline nd_device *nd_floppy_dma_device(nd_floppy_dma *f)
 {
     return &f->base;
 }
+
+/**
+ * Another diskette was put in this drive, or it was taken out. What the card
+ * remembers of the old one (nd_floppy_mark, track_format) is forgotten before the
+ * next command. May be called from either side.
+ */
+void nd_floppy_dma_new_diskette(nd_floppy_dma *f, uint8_t unit);
 
 #ifdef __cplusplus
 } /* extern "C" */

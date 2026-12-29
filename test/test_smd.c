@@ -227,6 +227,7 @@ typedef struct
     bool     pending;
     int      latency;
     int      reads;         /* READ_BLOCK requests served */
+    int      writes;        /* WRITE_BLOCK requests served */
 } fake_store;
 
 static bool fs_start(void *ctx, nd_storage_request *req)
@@ -276,6 +277,7 @@ static bool fs_poll(void *ctx, nd_storage_request *req)
         break;
 
     case ND_STORAGE_WRITE_BLOCK:
+        s->writes++;
         if (s->read_only[req->unit] || req->position + req->byte_count > MEDIA_BYTES)
         {
             req->error = true;
@@ -1784,8 +1786,8 @@ static void test_go_on_missing_unit(void)
     CHECK_EQ(r.store.reads, 0, "no pack: nothing read");
 }
 
-/* A data transfer ends LATER, through tick(), at least ND_SMD_END_DELAY_TICKS
- * after the GO (nd100x dev_queue_io_delay with IODELAY_HDD_SMD). Status bit 3
+/* A data transfer ends LATER, through tick(), when the drive is done with it
+ * (nd100x dev_queue_io_delay with smd_transfer_ticks). Status bit 3
  * drops at the GO and returns at the end (nd100x smd_write). */
 static void test_transfer_ends_later(void)
 {
@@ -1801,12 +1803,15 @@ static void test_transfer_ends_later(void)
         CHECK(st & ST_ACTIVE, "active straight after the GO");
         CHECK(!(st & ST_READY), "b3 drops at the GO");
     }
-    rig_ticks(&r, ND_SMD_END_DELAY_TICKS - 1u);
+    /* The clock is at 0, with the start of the track under the heads: sector 1
+     * comes after one sector time. */
+    rig_tick(&r);                               /* now the pack's layout is known */
+    rig_ticks(&r, ND_SMD_REVOLUTION_TICKS / r.smd.geo_spt - 2u);
     CHECK_EQ(r.smd.phase, ND_SMD_PHASE_END_PENDING, "zero words: waiting to end");
-    CHECK(r.smd.active, "still active one tick before the end delay");
+    CHECK(r.smd.active, "still active one tick before the drive is done");
     CHECK_EQ(r.dev->interrupt_bits, 0, "no interrupt before the end");
     rig_tick(&r);
-    CHECK(!r.smd.active, "ends when the end delay has run out");
+    CHECK(!r.smd.active, "ends when the drive is done");
     CHECK(rreg(&r, R_STATUS) & ST_READY, "b3 back at the end");
     CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "end interrupt at the end");
 }
@@ -1896,7 +1901,9 @@ static void test_seek_timing(void)
     }
     CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "M4: end interrupt with bit 0");
     CHECK_EQ(rreg(&r, R_SEEK) & 0xFFu, 0, "M4: no seek-complete before the heads arrive");
-    rig_ticks(&r, ND_SMD_END_DELAY_TICKS - 1u);
+    /* 100 of 411 cylinders: 6 ms and 99/135 of the way from there to 30 ms (a
+     * third of the stroke is 136). In ticks 3165 + 12660 * 99 / 135. */
+    rig_ticks(&r, 12449u - 1u);
     CHECK(!r.smd.on_cylinder[1], "M4: still seeking one tick early");
     rig_tick(&r);
     CHECK(r.smd.on_cylinder[1], "M4: on cylinder when the heads arrive");
@@ -2163,6 +2170,28 @@ static void test_test_mode(void)
     CHECK(st & ST_DATAERR, "test M3 mismatch: data error b9");
     CHECK(st & ST_ABNORMAL, "test M3 mismatch: abnormal completion b12 (nd100x)");
     CHECK_EQ(r.smd.core_address, 1000u + 1050u, "test M3 mismatch: stops at the differing word");
+
+    /* M1 and M2: DISC-TEMA FUNCTION test 5 writes with cylinder 52525B. */
+    r.store.writes = 0;
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    smd_program(&r, 0, 1000, 052525, 0252, 0252, 1100);
+    smd_go(&r, 0, ND_SMD_OP_WRITE, CW_TEST);
+    rig_run(&r);
+    st = rreg(&r, R_STATUS);
+    CHECK(!(st & (ST_ABNORMAL | ST_ACTIVE)) && (st & ST_READY), "test M1: a normal end");
+    CHECK_EQ(r.smd.core_address, 1000u + 1100u, "test M1: the words were counted");
+    smd_program(&r, 0, 1000, 0, 0, 0, 1100);         /* an address that exists */
+    smd_go(&r, 0, ND_SMD_OP_WRITE, CW_TEST);
+    rig_run(&r);
+    CHECK_EQ(r.store.writes, 0, "test M1: nothing is written on the disc");
+    i = (uint32_t)r.bus.dma_starts;
+    smd_program(&r, 0, 1000, 052525, 0, 0, 1100);
+    smd_go(&r, 0, ND_SMD_OP_READ_PARITY, CW_TEST);
+    rig_run(&r);
+    CHECK_EQ(rreg(&r, R_STATUS), 041030, "test M2: status as the other test reads");
+    CHECK_EQ(r.smd.core_address, 1000u + 1100u, "test M2: the words were counted");
+    CHECK_EQ(r.bus.dma_starts, i, "test M2: no memory cycles");
+    CHECK_EQ(r.store.reads, 0, "test M2: the disc is not read");
 
     /* "Count memory address & word count": only while the control word NOW has
      * test mode and marginal recovery - no command has to be given first. */
@@ -2702,14 +2731,16 @@ static void test_delays_by_the_clock(void)
     smd_program(&r, 0, 0, 3, 0, 0, 0);
     g_clock += 100000u;                         /* idle for long before it */
     smd_go(&r, 0, ND_SMD_OP_INITIATE_SEEK, 0);
-    CHECK(nd_smd_has_work(&r.smd), "a GO to begin");
+    CHECK(!nd_smd_has_work(&r.smd), "a GO is taken in the write: nothing for tick()");
     rig_ticks(&r, 50u);
-    CHECK_EQ(r.smd.seek_delay[0], ND_SMD_END_DELAY_TICKS, "the seek has not had any time");
-    CHECK(!r.smd.on_cylinder[0] && nd_smd_has_work(&r.smd), "heads on their way: work soon");
-    g_clock += ND_SMD_END_DELAY_TICKS - 1u;
+    CHECK_EQ(r.smd.seek_delay[0], 3165u + 12660u * 2u / 135u, "3 cylinders; no time has gone by");
+    CHECK(!r.smd.on_cylinder[0] && !nd_smd_has_work(&r.smd),
+          "heads on their way: nothing to do meanwhile");
+    g_clock += r.smd.seek_delay[0] - 1u;
     rig_ticks(&r, 3u);
-    CHECK(!r.smd.on_cylinder[0], "one tick too early");
+    CHECK(!r.smd.on_cylinder[0] && !nd_smd_has_work(&r.smd), "one tick too early");
     g_clock += 1u;
+    CHECK(nd_smd_has_work(&r.smd), "the heads arrive: work");
     rig_tick(&r);
     CHECK(r.smd.on_cylinder[0], "on cylinder");
     CHECK(!nd_smd_has_work(&r.smd), "and nothing to do");
@@ -2732,6 +2763,84 @@ static void test_delays_by_the_clock(void)
     g_clock += 1000u;
     rig_ticks(&r, 2u);
     CHECK(!r.smd.active && (rreg(&r, R_STATUS) & ST_TIMEOUT), "the window has ended");
+}
+
+/* How long the drive takes (CDC 976x: 6, 30 and 55 ms, 3600 r/min; nd100x
+ * smd_seek_ticks, smd_transfer_ticks). On a 75 MB pack: 823 cylinders, 18 sectors. */
+static void test_drive_times(void)
+{
+    static rig        r;
+    static nd_bus_hal hal;
+    static const struct { uint16_t to; uint32_t ticks; const char *what; } seeks[] = {
+        {   1,  3165u, "one cylinder: 6 ms" },
+        { 275, 15825u, "a third of the stroke: 30 ms" },
+        { 275,    10u, "the cylinder it is on" },
+        { 822, 15825u + 13187u * 273u / 548u, "547 cylinders" },
+        {   0, 29012u, "the full stroke: 55 ms" },
+    };
+    const uint32_t sector = 8809u / 18u;            /* 489 ticks */
+    unsigned       i;
+    printf("test_drive_times\n");
+
+    hal = FAKE_HAL;
+    hal.ticks = fk_ticks;
+    g_clock = 0u;
+    rig_init(&r, 0);
+    r.store.size[0] = 75847680u;
+    r.smd.base.hal = &hal;
+    for (i = 0; i < sizeof(seeks) / sizeof(seeks[0]); i++)
+    {
+        smd_program(&r, 0, 0, seeks[i].to, 0, 0, 0);
+        smd_go(&r, 0, ND_SMD_OP_INITIATE_SEEK, 0);
+        CHECK_EQ(r.smd.seek_delay[0], seeks[i].ticks, seeks[i].what);
+        g_clock += r.smd.seek_delay[0];
+        rig_tick(&r);
+        CHECK(r.smd.on_cylinder[0], "arrived");
+    }
+    smd_program(&r, 0, 0, 1, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_INITIATE_SEEK, 0);
+    g_clock += 3165u;
+    rig_tick(&r);
+    smd_go(&r, 0, ND_SMD_OP_RETURN_TO_ZERO, 0);
+    CHECK_EQ(r.smd.seek_delay[0], 3165u, "return to zero from cylinder 1: 6 ms");
+    g_clock += 3165u;
+    rig_tick(&r);
+
+    /* Sector 5 with the start of sector 3 under the heads, two sectors long. */
+    g_clock = 18u * sector * 1000u + 3u * sector;
+    smd_program(&r, 0, 100, 0, 0, 5, 1024);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_ticks(&r, 5000u);                       /* the data has long been moved */
+    CHECK_EQ(r.smd.phase, ND_SMD_PHASE_END_PENDING, "the data is there, the drive not done");
+    CHECK(!nd_smd_has_work(&r.smd), "nothing to do till then");
+    g_clock += 4u * sector - 1u;
+    rig_ticks(&r, 3u);
+    CHECK(r.smd.active, "active till sector 6 has passed");
+    g_clock += 1u;
+    CHECK(nd_smd_has_work(&r.smd), "sector 6 has passed: work");
+    rig_tick(&r);
+    CHECK(!r.smd.active && !(rreg(&r, R_STATUS) & ST_ABNORMAL), "the read has ended");
+
+    /* A transfer moves the heads itself, and leaves them there. */
+    smd_program(&r, 0, 100, 1, 0, 0, 512);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    rig_ticks(&r, 5000u);
+    CHECK(r.smd.end_delay >= 3165u + sector && r.smd.end_delay < 3165u + 19u * sector,
+          "a seek, the wait for sector 0, one sector");
+    CHECK_EQ(r.smd.arm[0], 1u, "the heads stay on cylinder 1");
+    g_clock += r.smd.end_delay;
+    rig_tick(&r);
+
+    /* The heads are where they are after a master clear too. */
+    r.dev->vt->reset(r.dev);
+    CHECK_EQ(r.smd.arm[0], 1u, "a master clear moves nothing");
+
+    /* A format begins at sector 0: here that is just under the heads. */
+    g_clock = 18u * sector * 2000u;
+    smd_program(&r, 0, 100, 1, 0, 0, 2u * 36u);
+    smd_go(&r, 0, ND_SMD_OP_WRITE_FORMAT, 0);
+    rig_ticks(&r, 500u);
+    CHECK_EQ(r.smd.end_delay, 2u * 18u * sector, "two tracks: two revolutions");
 }
 
 /* The layout is found when a pack is mounted, and the seek uses what was found. */
@@ -2866,6 +2975,7 @@ int main(int argc, char **argv)
         test_start_in_steps();
         test_device_clear_while_starting();
         test_layout_found_beforehand();
+        test_drive_times();
         test_delays_by_the_clock();
         test_field_search_one_a_tick();
     }

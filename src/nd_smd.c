@@ -294,6 +294,63 @@ ND_UNLOCKED_LOOK static nd_smd_phase smd_look_phase(const nd_smd *s)
     return s->phase;
 }
 
+/* --- the drive's times (nd_smd.h; nd100x smd_seek_ticks and the rest) -------- *
+ * 32 bits are enough (a 1024-cylinder stroke: 13.5 million), and the seek is
+ * worked out in a register write. */
+static uint32_t smd_seek_ticks(const nd_smd *s, uint32_t from, uint32_t to)
+{
+    uint32_t       distance = (from > to) ? from - to : to - from;
+    const uint32_t full     = (s->geo_max_cyl > 0u) ? s->geo_max_cyl - 1u : 0u;
+    const uint32_t third    = full / 3u;
+
+    if (distance == 0u)
+        return 0u;
+    if (third < 2u)
+        return ND_SMD_SEEK_ONE_TRACK_TICKS;
+    if (distance <= third)
+        return ND_SMD_SEEK_ONE_TRACK_TICKS +
+               ((ND_SMD_SEEK_AVERAGE_TICKS - ND_SMD_SEEK_ONE_TRACK_TICKS) *
+                (distance - 1u)) / (third - 1u);
+    if (distance > full)
+        distance = full;
+    return ND_SMD_SEEK_AVERAGE_TICKS +
+           ((ND_SMD_SEEK_FULL_STROKE_TICKS - ND_SMD_SEEK_AVERAGE_TICKS) *
+            (distance - third)) / (full - third);
+}
+
+/* How long the drive works on `sectors` sectors from `sector` of `cylinder` on:
+ * the heads move there, the first sector comes round, and the sectors pass. The
+ * pack turns all the time, so where it is follows from the clock: sector 0 passes
+ * the heads at every multiple of a revolution. The heads stay there. */
+static uint32_t smd_drive_ticks(nd_smd *s, uint32_t cylinder, uint32_t sector,
+                                uint32_t sectors)
+{
+    const uint32_t spt         = (s->geo_spt > 0u) ? s->geo_spt : 1u;
+    const uint32_t sector_time = ND_SMD_REVOLUTION_TICKS / spt;
+    const uint32_t rev         = sector_time * spt;
+    const uint32_t seek        = smd_seek_ticks(s, s->arm[s->unit], cylinder);
+    const uint32_t angle       = (uint32_t)((s->end_from + seek) % rev);
+    const uint32_t ticks       = seek + (sector * sector_time + rev - angle) % rev +
+                                 sectors * sector_time;
+
+    s->arm[s->unit] = cylinder;
+    return (ticks < ND_SMD_END_DELAY_TICKS) ? ND_SMD_END_DELAY_TICKS : ticks;
+}
+
+/* M4 and M7: the heads leave for `cylinder`. NOT known: what the drive does for a
+ * seek to the cylinder it is on. As nd100x, on-cylinder still drops for a moment,
+ * and the seek-complete pulse still comes. */
+static void smd_heads_move(nd_smd *s, uint32_t cylinder, bool rtz)
+{
+    const uint32_t seek = smd_seek_ticks(s, s->arm[s->unit], cylinder);
+
+    s->arm[s->unit]         = cylinder;
+    s->on_cylinder[s->unit] = false;
+    s->seek_rtz[s->unit]    = rtz;
+    s->seek_delay[s->unit]  = (seek > 0u) ? seek : ND_SMD_END_DELAY_TICKS;
+    s->seek_from[s->unit]   = smd_now(s);
+}
+
 /* Now and then tick() looks whether a unit has another pack than last time, and
  * finds its layout: the search takes a few us on the RP2350, too long for the
  * register write of a seek. A seek right after a mount, before this has come
@@ -708,8 +765,8 @@ static void smd_flag(nd_smd *s, bool *bit)
     SMD_UNLOCK(s, was);
 }
 
-/* End the operation LATER, through tick(), once at least ND_SMD_END_DELAY_TICKS
- * have passed since the activation. nd100x ends every transfer through
+/* End the operation LATER, through tick(), once the drive's time for it has
+ * passed since the activation (end_delay). nd100x ends every transfer through
  * dev_queue_io_delay (at least IODELAY_HDD_SMD ticks after the GO), so the
  * controller is seen active straight after the GO; nd100x found (DISC-TEMA
  * PARITY-CHECK) that a program reading status right after the GO takes "not
@@ -739,7 +796,8 @@ static void smd_sync_progress(nd_smd *s)
 }
 
 /* A data transfer (M0-M3) moved its last word. A test-mode M0/M3 ends with
- * data error b9 (sec 4.4, see smd_test_pattern_word), and so does a long-mode
+ * data error b9 (sec 4.4, see smd_test_pattern_word; M2 too, not in the manual by
+ * name: it reads the same stream), and so does a long-mode
  * read, parity or compare: ND-11.020.01 sec 5.4 (BIGFUNC) item 11, "Status bit
  * 9 is checked by reading with word count 1004B and bit 2 in ECC control
  * loaded (long bit)" - the extra 64 bits are read as part of the data field,
@@ -747,8 +805,7 @@ static void smd_sync_progress(nd_smd *s)
 static void smd_transfer_done(nd_smd *s)
 {
     smd_sync_progress(s);
-    if (s->op != ND_SMD_OP_WRITE && (s->long_mode ||
-        (s->cmd_test_mode && (s->op == ND_SMD_OP_READ || s->op == ND_SMD_OP_COMPARE))))
+    if (s->op != ND_SMD_OP_WRITE && (s->long_mode || s->cmd_test_mode))
         smd_flag(s, &s->crc_error);
     smd_end_later(s);
 }
@@ -955,6 +1012,14 @@ static void smd_start_chunk(nd_smd *s)
                        NULL, smd_store_compare_pattern);
         return;
     }
+    if (s->cmd_test_mode && s->op == ND_SMD_OP_READ_PARITY)
+    {
+        /* Test mode M2: the pattern, and no memory cycles: nothing but counting. */
+        s->mem_addr  += s->words_left;
+        s->words_left = 0;
+        smd_transfer_done(s);
+        return;
+    }
     if (s->op == ND_SMD_OP_WRITE)
     {
         /* M1: ND memory -> block_buf, then to the disk. */
@@ -1049,6 +1114,7 @@ static void smd_take_go(nd_smd *s)
     s->words_left        = s->go.words;
     s->test_index        = 0;
     s->end_from          = s->go.at;
+    s->end_delay         = ND_SMD_END_DELAY_TICKS;   /* unless the drive has work */
     s->phase             = ND_SMD_PHASE_START_DISC;
 }
 
@@ -1130,6 +1196,11 @@ static void smd_start_check(nd_smd *s)
      * NEW seek must time out (nd100x, DISC-TEMA section 6). */
     if (transfer)
     {
+        /* Whole sectors of 512 words, in long mode too, as nd100x counts. */
+        if (!s->cmd_test_mode)
+            s->end_delay = smd_drive_ticks(s, s->start_cylinder, s->start_sector,
+                                           (s->words_left + SMD_SECTOR_WORDS - 1u) /
+                                               SMD_SECTOR_WORDS);
         was = SMD_LOCK(s);
         s->seek_issued_mask &= (uint8_t)~unit_bit;
         SMD_UNLOCK(s, was);
@@ -1220,8 +1291,8 @@ static void smd_start_run(nd_smd *s)
          * memory and compared bit by bit; a mismatch sets compare error (b10).
          * Nothing is written to memory. The counters step as in M0.
          *
-         * Test mode: M0 and M3 run against the pattern generator; M1 and M2
-         * use the disk as normal (nd100x). A zero word count still ends later. */
+         * Test mode: M0, M2 and M3 run against the pattern generator, M1 only
+         * fetches its words; none of them touches the disc. A zero word count still ends later. */
         if (s->words_left > 0)
             smd_start_chunk(s);
         else
@@ -1239,9 +1310,7 @@ static void smd_start_run(nd_smd *s)
      *    Complete Search (M6) waits for.
      * nd100x found that keeping the controller active for the whole head
      * movement made the M6 that SINTRAN's WSEEK gives right after its status
-     * poll an illegal load. The drive's seek takes ND_SMD_END_DELAY_TICKS here
-     * whatever the distance: nd100x times it with the CDC 976x curve, which
-     * needs a time base this core does not have (HANDOFF.md open items). */
+     * poll an illegal load. */
     case ND_SMD_OP_INITIATE_SEEK:
         /* The seek address is validated even in TEST MODE (the address check
          * above is test-mode-exempt): control word bit 2 hands the cylinder to
@@ -1258,10 +1327,7 @@ static void smd_start_run(nd_smd *s)
             break;
         }
         s->seek_error = false;
-        s->on_cylinder[s->unit] = false;     /* heads moving */
-        s->seek_rtz[s->unit]    = false;
-        s->seek_delay[s->unit]  = ND_SMD_END_DELAY_TICKS;
-        s->seek_from[s->unit]   = smd_now(s);
+        smd_heads_move(s, s->start_cylinder, false);
         s->seek_issued_mask    |= unit_bit;
         smd_end_now(s);
         break;
@@ -1279,10 +1345,7 @@ static void smd_start_run(nd_smd *s)
          * do not state the RTZ case). The unit is still marked as having a
          * seek issued, as nd100x does. */
         s->seek_error = false;
-        s->on_cylinder[s->unit] = false;
-        s->seek_rtz[s->unit]    = true;
-        s->seek_delay[s->unit]  = ND_SMD_END_DELAY_TICKS;
-        s->seek_from[s->unit]   = smd_now(s);
+        smd_heads_move(s, 0u, true);
         s->seek_issued_mask    |= unit_bit;
         smd_end_now(s);
         break;
@@ -1330,8 +1393,7 @@ static void smd_start_run(nd_smd *s)
          * are not stepped (nd100x reads the fields through a copy of the
          * address). Formatting starts at the index and writes whole
          * revolutions (sec 3.7.2 normal end 3, "completion of formatting one
-         * track"); that timing is not modelled, the end comes later as for a
-         * transfer. */
+         * track"): tick() works out how long. */
         s->fmt_tracks_left = word_count / fmt_words;
         s->fmt_cylinder    = s->start_cylinder;
         s->fmt_head        = s->start_head;
@@ -1500,6 +1562,16 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
          * sector writes zero for the rest of it (nd100x BUGS.md S5: sec 2.8
          * says the count is a whole number of sectors for M0-M3, so what the
          * drive writes after the last word is not described). */
+        if (s->cmd_test_mode)
+        {
+            /* Test mode has no disc in it: ND-11.020.01 chapter 4 runs it (step 3)
+             * before a drive is connected (step 4), and its block address is "a
+             * special pattern used only in test mode" (4.4.1). The words are
+             * counted and go nowhere. DISC-TEMA FUNCTION test 5 does this with
+             * cylinder 52525B; it went to the disc image until 2026-12-29. */
+            smd_chunk_done(s);
+            break;
+        }
         s->fill_at = s->chunk_words;
         if (s->long_mode && s->fill_at > SMD_SECTOR_WORDS)
             s->fill_at = SMD_SECTOR_WORDS;
@@ -2018,7 +2090,11 @@ static uint16_t smd_tick(nd_device *dev)
 
     /* M5: the checks were made in the write; the DMA starts here. */
     if (s->phase == ND_SMD_PHASE_START_FORMAT)
+    {
+        s->end_delay = smd_drive_ticks(s, s->start_cylinder, 0u,
+                                       s->fmt_tracks_left * s->geo_spt);
         smd_start_format_fetch(s);
+    }
 
     /* A transfer being started: one step a tick (see nd_smd_phase). */
     if (smd_is_starting(s))
@@ -2040,7 +2116,7 @@ static uint16_t smd_tick(nd_device *dev)
         return nd_look_16(&dev->interrupt_bits);
     }
 
-    if (s->phase == ND_SMD_PHASE_END_PENDING && now - s->end_from >= ND_SMD_END_DELAY_TICKS)
+    if (s->phase == ND_SMD_PHASE_END_PENDING && now - s->end_from >= s->end_delay)
     {
         smd_end_now(s);
     }
@@ -2063,6 +2139,14 @@ static uint16_t smd_tick(nd_device *dev)
     return nd_look_16(&dev->interrupt_bits);
 }
 
+/* The drive is through with it - or there is no clock, and tick() must be called
+ * for time to pass. */
+ND_UNLOCKED_LOOK static bool smd_time_is_up(const nd_smd *s, uint64_t from, uint32_t delay)
+{
+    return s->base.hal == NULL || s->base.hal->ticks == NULL ||
+           s->base.hal->ticks(s->base.ctx) - from >= delay;
+}
+
 ND_UNLOCKED_LOOK bool nd_smd_has_work(const nd_smd *s)
 {
     uint32_t u;
@@ -2070,23 +2154,27 @@ ND_UNLOCKED_LOOK bool nd_smd_has_work(const nd_smd *s)
     if (s == NULL)
         return false;
     for (u = 0; u < ND_SMD_MAX_UNITS; u++)
-        if (s->seek_delay[u] > 0u)
+        if (s->seek_delay[u] > 0u && smd_time_is_up(s, s->seek_from[u], s->seek_delay[u]))
             return true;
     switch (s->phase)
     {
     case ND_SMD_PHASE_IDLE:
         return s->go_pending;
+    case ND_SMD_PHASE_END_PENDING:
+        if (smd_time_is_up(s, s->end_from, s->end_delay))
+            return true;
+        break;
     case ND_SMD_PHASE_START_DISC:
     case ND_SMD_PHASE_START_CHECK:
     case ND_SMD_PHASE_START_FIELDS:
     case ND_SMD_PHASE_START_RUN:
     case ND_SMD_PHASE_START_FORMAT:
     case ND_SMD_PHASE_WRITE_FILL:
-    case ND_SMD_PHASE_END_PENDING:
         return true;
     default:
-        return s->aborted && !s->dreq._queued && !s->sreq._queued;
+        break;
     }
+    return s->aborted && !s->dreq._queued && !s->sreq._queued;
 }
 
 static uint16_t smd_read(nd_device *dev, uint32_t address)
@@ -2325,7 +2413,10 @@ bool nd_smd_init(nd_smd *s,
 
     /* Nor looked at. A master clear does not change what is mounted. */
     for (u = 0; u < ND_SMD_MAX_UNITS; u++)
+    {
         s->pack[u].heads = 0;
+        s->arm[u] = 0;                  /* nor does it move any heads */
+    }
     s->pack_from = 0;
     s->pack_unit = 0;
     s->calls     = 0;

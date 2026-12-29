@@ -33,6 +33,7 @@ const char *nd_trace_event_name(uint16_t evt)
     case ND_TRACE_FLP_GO:            return "FLP-GO";
     case ND_TRACE_FLP_COMMAND:       return "FLP-COMMAND";
     case ND_TRACE_FLP_PHASE:         return "FLP-PHASE";
+    case ND_TRACE_FLP_MARK_FULL:     return "FLP-MARK-FULL";
     case ND_TRACE_FLP_DONE:          return "FLP-DONE";
     case ND_TRACE_FLP_BOOT_ENTER:    return "FLP-BOOT-ENTER";
     case ND_TRACE_FLP_BOOT_ACTIVATE: return "FLP-BOOT-ACTIVATE";

@@ -119,16 +119,30 @@ extern "C" {
 #define ND_SMD_SECTOR_BYTES 1024u
 
 /** Device ticks from activation to the end of a data transfer, at the least,
- *  and the time a seek takes the drive. It is nd100x's IODELAY_HDD_SMD (one
- *  tick per instruction there). The drive's real times (seek curve, rotation)
- *  are NOT modelled: the HAL tick has no defined rate. See the SMD open items
- *  in HANDOFF.md. */
+ *  and the time of a seek to the cylinder the heads are on. nd100x's
+ *  IODELAY_HDD_SMD. A test-mode transfer takes this too: it has no disc in it. */
 #define ND_SMD_END_DELAY_TICKS 10u
+
+/* THE DRIVE'S TIMING, as in nd100x (device_smd.c). One tick is one ND-100
+ * instruction, 527.5 a ms (nd_bus_hal.ticks). The figures are the CDC SMD family's
+ * (DISC-75MB is a CDC 9762), from the CDC 976x brochure of March 1977:
+ *   3600 r/min: one revolution 16.7 ms
+ *   accessing: one track 6 ms, average 30 ms, full stroke 55 ms
+ * NOT in the brochure: the curve between those points. Two straight lines here,
+ * the average at a third of the stroke, as "average seek" is commonly meant.
+ *
+ * Programs depend on it. DISC-TEMA PARITY-CHECK reads the status right after the
+ * GO and wants "active", also when a clock interrupt came between; FUNCTION test 5
+ * loads a register after a seek and wants an illegal load, the heads still moving. */
+#define ND_SMD_MS_X10_TO_TICKS(ms_x10) (((ms_x10) * 5275u) / 100u)
+#define ND_SMD_REVOLUTION_TICKS        ND_SMD_MS_X10_TO_TICKS(167u)
+#define ND_SMD_SEEK_ONE_TRACK_TICKS    ND_SMD_MS_X10_TO_TICKS(60u)
+#define ND_SMD_SEEK_AVERAGE_TICKS      ND_SMD_MS_X10_TO_TICKS(300u)
+#define ND_SMD_SEEK_FULL_STROKE_TICKS  ND_SMD_MS_X10_TO_TICKS(550u)
 
 /** Device ticks a Seek Complete Search (M6) waits for a seek-complete pulse
  *  before the controller timeout (status bit 6). nd100x's SMD_TIMEOUT_TICKS:
- *  500 ms at nd100x's 527.5 instructions per ms. Same unit caveat as
- *  ND_SMD_END_DELAY_TICKS. */
+ *  500 ms, longer than the longest seek. */
 #define ND_SMD_TIMEOUT_TICKS 263750u
 
 /** tick() looks at one unit's pack every this many ticks. */
@@ -154,7 +168,7 @@ extern "C" {
  * Data transfers: M0 read, M1 write, M2 read parity (words counted, no memory
  *   cycle) and M3 compare (compare error b10 on a mismatch). Each sector's
  *   address field is checked against the Write Format table first; test mode
- *   (control bit 3) runs M0 and M3 against the pattern generator; long mode
+ *   (control bit 3) runs them against the pattern generator, without the disc; long mode
  *   (ECC control bit 2) moves 516 words per sector.
  * M4 initiate seek and M7 return to zero end at once; the drive then drops
  *   on-cylinder and raises it again when its heads arrive.
@@ -236,7 +250,7 @@ typedef enum
     ND_SMD_PHASE_TEST_COMPARE,   /**< test mode M3: ND mem vs pattern           */
     ND_SMD_PHASE_FORMAT_FETCH,   /**< M5: one track's address fields -> cmp_buf */
     ND_SMD_PHASE_SEARCH,         /**< M6: waiting for a seek-complete pulse    */
-    ND_SMD_PHASE_END_PENDING,    /**< done; ends ND_SMD_END_DELAY_TICKS after the GO */
+    ND_SMD_PHASE_END_PENDING,    /**< done; ends end_delay ticks after the GO  */
     ND_SMD_PHASE_START_DISC,     /**< GO taken: the layout for the image size  */
     ND_SMD_PHASE_START_CHECK,    /**< block address and write protect          */
     ND_SMD_PHASE_START_FIELDS,   /**< address fields, one sector a tick        */
@@ -320,6 +334,10 @@ typedef struct nd_smd
      * seek-complete pulse (nd100x smd_seek_end / smd_rtz_end). */
     uint32_t seek_delay[ND_SMD_MAX_UNITS];
     bool     seek_rtz[ND_SMD_MAX_UNITS];
+    uint32_t arm[ND_SMD_MAX_UNITS];   /**< the cylinder the heads are on, or on the
+                                       *   way to: where the next seek starts. A
+                                       *   drive powers up at cylinder 0. Changed
+                                       *   by the command under way only. */
 
     nd_smd_op device_operation;   /**< control word bits 11-14                */
     nd_smd_op op;                 /**< the operation latched at activation    */
@@ -367,7 +385,8 @@ typedef struct nd_smd
     bool     long_mode;           /**< this transfer runs in long mode        */
     uint32_t test_index;          /**< test mode: next pattern word number    */
     uint64_t calls;               /**< of tick(): the time without a clock (nd_hal_now) */
-    uint64_t end_from;            /**< the GO: END_PENDING lasts a while from it */
+    uint64_t end_from;            /**< the GO: the drive's time counts from it */
+    uint32_t end_delay;           /**< how long the drive takes for the command */
     uint64_t search_from;         /**< M6: when the search began              */
     uint64_t seek_from[ND_SMD_MAX_UNITS]; /**< when the heads began to move  */
     /** The layout of each unit's pack, looked up by tick() when a pack is
@@ -437,8 +456,9 @@ typedef struct nd_smd
     nd_storage_request sreq;      /**< at most one storage request in flight  */
 } nd_smd;
 
-/** tick() can go on now, or after a delay of a few ticks: it waits for no DMA, no
- *  storage and not for a seek-complete search. For a consumer that calls tick()
+/** tick() can go on now: it waits for no DMA, no storage, no seek-complete search
+ *  and not for the drive (without a clock a wait for the drive counts as work: it
+ *  is tick() that lets the time pass). For a consumer that calls tick()
  *  only when there is something to do. From either side. */
 bool nd_smd_has_work(const nd_smd *s);
 

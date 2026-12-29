@@ -74,6 +74,7 @@ typedef struct
     bool     is_write;
     uint16_t wdata;
     int      latency;
+    uint32_t bad_from, bad_to;  /* no memory answers here (0, 0 = everywhere it does) */
 
     /* interrupt push instrumentation */
     int      irq_calls;
@@ -103,7 +104,9 @@ static bool fk_dma_poll(void *ctx, uint16_t *out_rdata, bool *out_err)
 
     b->pending = false;
     if (out_err)
-        *out_err = false;
+        *out_err = b->bad_from != 0u && b->addr >= b->bad_from && b->addr <= b->bad_to;
+    if (b->bad_from != 0u && b->addr >= b->bad_from && b->addr <= b->bad_to)
+        return true;
 
     if (b->is_write)
     {
@@ -172,6 +175,7 @@ static int g_st_latency = ST_LATENCY;   /* a test may have a slow disc */
 typedef struct
 {
     uint8_t  media[UNITS][MEDIA_BYTES];
+    uint8_t *big[UNITS];            /* or a whole diskette */
     uint64_t size[UNITS];
     bool     read_only[UNITS];
     bool     attached[UNITS];
@@ -210,7 +214,7 @@ static bool fs_poll(void *ctx, nd_storage_request *out)
         return true;
     }
 
-    uint8_t *m = s->media[req->unit];
+    uint8_t *m = (s->big[req->unit] != NULL) ? s->big[req->unit] : s->media[req->unit];
     uint64_t sz = s->size[req->unit];
 
     switch (req->op)
@@ -415,8 +419,8 @@ static void test_addressing(void)
     CHECK(!nd_floppy_dma_init(&fx, 0, &FAKE_HAL, &bus, NULL, &q), "reject NULL dma");
     CHECK(!nd_floppy_dma_init(&fx, 0, &FAKE_HAL, &bus, &eng, NULL), "reject NULL store");
 
-    /* Read-data register returns the documented constant 0x1. */
-    CHECK_EQ(d0->vt->read(d0, 01560 + R_READDATA), 0x1u, "read-data returns 0x1 constant");
+    /* What the card's program leaves in it when it starts (ROM 003FH-0045H). */
+    CHECK_EQ(d0->vt->read(d0, 01560 + R_READDATA), 0x0008u, "read-data after the start");
 }
 
 static void test_read_data(void)
@@ -459,9 +463,9 @@ static void test_read_data(void)
     /* Last mem address = start + words. */
     CHECK_EQ(r.bus.ram[CB + 9], (MEM + WC) & 0xFFFF, "CB+9 last mem addr lo");
     CHECK_EQ(r.bus.ram[CB + 8], ((MEM + WC) >> 16) & 0xFF, "CB+8 last mem addr hi");
-    /* Words transferred. */
-    CHECK_EQ(r.bus.ram[CB + 11], WC & 0xFFFF, "CB+11 words transferred lo");
-    CHECK_EQ(r.bus.ram[CB + 10], (WC >> 16) & 0xFF, "CB+10 words transferred hi");
+    /* Words NOT transferred; above them the options of the command stay. */
+    CHECK_EQ(r.bus.ram[CB + 11], 0, "CB+11 remaining words lo");
+    CHECK_EQ(r.bus.ram[CB + 10], 0x8000, "CB+10 remaining words hi");
 
     /* Interrupt raised (enabled), IDENT returns 021 and drops it. */
     CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "interrupt pending on level 11");
@@ -509,7 +513,7 @@ static void test_ready_after_status_block(void)
     CHECK(st & (1u << 3), "the command ends");
     CHECK(!(st & (1u << 2)), "ready: no longer active");
     CHECK(st1 & (1u << 3), "ready seen: status word 1 is in memory");
-    CHECK_EQ(last, 16, "ready seen: the last word of the status block is in memory");
+    CHECK_EQ(last, 0, "ready seen: the last word of the status block is in memory");
 }
 
 static void test_write_data(void)
@@ -546,7 +550,7 @@ static void test_write_data(void)
     uint16_t st1 = r.bus.ram[CB + 6];
     CHECK(st1 & (1u << 3), "status1 ready after write");
     CHECK_EQ((st1 >> 9) & 0x3Fu, 0, "status1 no error after write");
-    CHECK_EQ(r.bus.ram[CB + 11], WC & 0xFFFF, "CB+11 words written");
+    CHECK_EQ(r.bus.ram[CB + 11], 0, "CB+11 no words remain");
     CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "interrupt raised after write");
 }
 
@@ -601,25 +605,25 @@ static void test_drive_not_attached(void)
     CHECK(st1 & (1u << 3), "ready set");
 }
 
-static void test_stub_command_completes(void)
+static void test_illegal_command_completes(void)
 {
     static rig r;
     const uint32_t CB = 80, MEM = 6000, WC = 32;
 
-    printf("test_stub_command_completes\n");
+    printf("test_illegal_command_completes\n");
     rig_init(&r, 0);
 
-    /* A stubbed function (Identify) must still complete: ready + interrupt,
-     * no data movement, no error. */
+    /* Identify is in the manual but not in the card's ROM. It must still
+     * complete: ready + interrupt, no data movement, error 43 (octal). */
     put_command_block(&r, CB, FLOPPY_FUNC_IDENTIFY, 0, 0, 0, MEM, WC);
     program_go(&r, CB, CW_INT_ENABLE);
     rig_run(&r);
 
     uint16_t st1 = r.bus.ram[CB + 6];
-    CHECK(st1 & (1u << 3), "stub command sets ready-for-transfer");
-    CHECK_EQ((st1 >> 9) & 0x3Fu, 0, "stub command no error");
-    CHECK_EQ(r.bus.ram[CB + 11], 0, "stub command transferred 0 words");
-    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "stub command raises interrupt");
+    CHECK(st1 & (1u << 3), "illegal command sets ready-for-transfer");
+    CHECK_EQ((st1 >> 9) & 0x3Fu, 043, "illegal command");
+    CHECK_EQ(r.bus.ram[CB + 11], WC, "illegal command: all words remain");
+    CHECK_EQ(r.dev->interrupt_bits, (1u << 11), "illegal command raises interrupt");
 }
 
 static void test_read_format(void)
@@ -888,7 +892,7 @@ static void test_autoload_device_clear_exits(void)
      * the bootstrap has run). +0 goes back to its ordinary reading. */
     wreg(&r, R_CONTROL, CW_DEV_CLEAR);
     CHECK(!r.flp.boot_active, "device clear exits boot mode");
-    CHECK_EQ(rreg(&r, R_READDATA), 0x1u, "read data reverts to the normal value");
+    CHECK_EQ(rreg(&r, R_READDATA), 0x0008u, "read data as after the start of the card");
 }
 
 /* --- the trace seam ----------------------------------------------------- *
@@ -1226,6 +1230,374 @@ static void test_master_clear_everywhere(void)
     CHECK(places > 100u, "there were places to clear at");
 }
 
+/* --- the card's other commands and its test mode ------------------------- */
+
+#define BIG_BYTES 1261568u              /* 77 tracks, 2 sides, 8 sectors of 1024 */
+#define BIG_FMT   017u
+static uint8_t g_big[UNITS][BIG_BYTES];
+
+/* Two diskettes as ND used them, each sector different. */
+static void rig_big(rig *r)
+{
+    unsigned u, i;
+
+    rig_init(r, 0);
+    for (u = 0; u < UNITS; u++)
+    {
+        for (i = 0; i < BIG_BYTES; i++)
+            g_big[u][i] = (uint8_t)(i * 7u + (i >> 10) * 3u + u * 101u + 1u);
+        r->store.big[u]  = g_big[u];
+        r->store.size[u] = BIG_BYTES;
+    }
+}
+
+/* One command to its end, block at 100, ND memory from 2000.
+ * @return its error code (status word 1 bits 9-14, octal in the manual) */
+static unsigned command(rig *r, unsigned func, unsigned unit, unsigned fmt, unsigned sector,
+                        unsigned words)
+{
+    put_command_block(r, 100, (uint16_t)func, (uint8_t)unit, 0, (uint16_t)sector, 2000, words);
+    r->bus.ram[100] = (uint16_t)(func | (unit << 6) | (fmt << 8));  /* func with copy's unit, bits 14-15 */
+    program_go(r, 100, CW_INT_ENABLE);
+    rig_run(r);
+    CHECK((rreg(r, R_STATUS1) & 014u) == 010u, "the command ends with ready");
+    return (r->bus.ram[106] >> 9) & 077u;
+}
+
+/* One test to its end; its answer. */
+static uint16_t run_a_test(rig *r, unsigned number, uint32_t pointer)
+{
+    wreg(r, R_PTR_HI, (uint16_t)(pointer >> 16));
+    wreg(r, R_PTR_LO, (uint16_t)pointer);
+    wreg(r, R_CONTROL, (uint16_t)((number << 9) | CW_EXECUTE | CW_TEST));
+    CHECK((rreg(r, R_STATUS1) & 014u) == 004u, "a test begins busy");
+    rig_run(r);
+    return rreg(r, R_READDATA);
+}
+
+static uint16_t big_word(unsigned u, unsigned byte)
+{
+    return (uint16_t)((g_big[u][byte] << 8) | g_big[u][byte + 1u]);
+}
+
+static void test_errors_of_commands(void)
+{
+    static rig r;
+
+    printf("test_errors_of_commands\n");
+    rig_init(&r, 0);
+    CHECK_EQ(command(&r, 070, 0, 0, 0, 32), 043, "identify is not in the ROM: illegal command");
+    CHECK_EQ(r.bus.ram[111], 32, "nothing moved: all words remain");
+    CHECK_EQ(rreg(&r, R_READDATA), r.bus.ram[106], "+0 holds status word 1");
+    CHECK_EQ(command(&r, 017, 0, 0, 0, 32), 043, "a code that is nothing");
+    CHECK_EQ(command(&r, 0, 0, 3, 0, 32), 013, "1024 bytes in single density");
+    CHECK_EQ(command(&r, 0, 0, 012, 0, 32), 013, "128 bytes in double density");
+    CHECK_EQ(command(&r, 0, 0, 0, 77 * 8, 32), 030, "track 77");
+    CHECK_EQ(command(&r, 0, 0, 1, 77 * 15, 32), 030, "track 77 with 15 sectors on a track");
+    program_go(&r, 100, (uint16_t)(CW_INT_ENABLE | (1u << 12)));
+    rig_run(&r);
+    CHECK((r.bus.ram[106] >> 9) != 030u, "control word bit 12: 153 tracks");
+
+    /* The bus does not answer: at the block, in the data, at the status. */
+    rig_init(&r, 0);
+    r.bus.bad_from = 100; r.bus.bad_to = 111;
+    program_go(&r, 100, CW_INT_ENABLE);
+    rig_run(&r);
+    CHECK_EQ(rreg(&r, R_READDATA) >> 9, 041, "no command block: the status goes nowhere either");
+    CHECK_EQ(rreg(&r, R_STATUS1) & 0234u, 0230, "ready, error, hard error");
+    CHECK_EQ(r.dev->interrupt_bits, 1u << 11, "and interrupt");
+    rig_init(&r, 0);
+    r.bus.bad_from = 100; r.bus.bad_to = 100;
+    program_go(&r, 100, CW_INT_ENABLE);
+    rig_run(&r);
+    CHECK_EQ((r.bus.ram[106] >> 9) & 077u, 040, "bus error in the command fetch");
+    rig_init(&r, 0);
+    r.bus.bad_from = 2000; r.bus.bad_to = 2000;
+    CHECK_EQ(command(&r, 0, 0, 0, 0, 32), 042, "bus error in the data");
+    CHECK_EQ(r.bus.ram[106] & 0200u, 0, "no hard error: the status block was written");
+}
+
+static void test_extended_status(void)
+{
+    static rig r;
+
+    printf("test_extended_status\n");
+    rig_init(&r, 0);
+    CHECK_EQ(command(&r, 017, 1, 0, 0, 5), 043, "a command that fails");
+    memset(&r.bus.ram[2000], 0xEE, 40u * 2u);
+    CHECK_EQ(command(&r, 036, 0, 0, 0, 0), 0, "read extended status");
+    CHECK_EQ(r.bus.ram[2000], 0x0C28, "3112");
+    CHECK_EQ(r.bus.ram[2001], 6, "program version G");
+    CHECK_EQ(r.bus.ram[2012] >> 9, 043, "the status of the command before");
+    CHECK_EQ(r.bus.ram[2022], 0, "23 words");
+    CHECK_EQ(r.bus.ram[2023], 0xEEEE, "and no more");
+    memset(&r.bus.ram[2000], 0xEE, 40u * 2u);
+    CHECK_EQ(command(&r, 036, 0, 0, 0, 2), 0, "two words of it");
+    CHECK(r.bus.ram[2001] == 6u && r.bus.ram[2002] == 0xEEEEu, "two words of it");
+}
+
+static void test_formats(void)
+{
+    static rig r;
+    unsigned   i, bad;
+
+    printf("test_formats\n");
+    rig_big(&r);
+    CHECK_EQ(command(&r, 0, 0, 0, 0, 32), 012, "asked for 512 bytes, 1024 there");
+    CHECK_EQ(r.bus.ram[107] & 017u, 017, "status 2 says what is there");
+    CHECK_EQ(command(&r, 0, 1, BIG_FMT, 9, 1024), 0, "read sector 9");
+    for (i = 0, bad = 0; i < 1024u; i++)
+        bad += r.bus.ram[2000u + i] != big_word(1, 9u * 1024u + 2u * i);
+    CHECK_EQ(bad, 0, "the right sectors");
+    /* One side only: sector 6 for 4 sectors goes from track 0 to track 1, side 0. */
+    CHECK_EQ(command(&r, 0, 1, 013, 6, 2048), 0, "read one side");
+    for (i = 0, bad = 0; i < 2048u; i++)
+        bad += r.bus.ram[2000u + i] !=
+               big_word(1, (i < 1024u ? 6u : 14u) * 1024u + 2u * i);
+    CHECK_EQ(bad, 0, "the other side is skipped");
+    /* Over the end: the last sector comes, then track out of range. */
+    CHECK_EQ(command(&r, 0, 1, BIG_FMT, 1231, 1024), 030, "past the last track");
+    CHECK_EQ(r.bus.ram[2511], big_word(1, 1231u * 1024u + 1022u), "the last sector came");
+    CHECK_EQ(r.bus.ram[111], 512, "512 words remain");
+    CHECK_EQ(r.bus.ram[109], 2512, "last address");
+
+    /* One track in another format: 15 sectors of 512, track 5 side 1. */
+    CHECK_EQ(command(&r, 055, 1, 014, 11 * 15 + 3, 0), 0, "format one track");
+    CHECK(g_big[1][11 * 8192] == 0x40u && g_big[1][11 * 8192 + 7679] == 0x40u &&
+          g_big[1][11 * 8192 + 7680] != 0x40u, "in its place in the image");
+    for (i = 0; i < 256u; i++)
+        r.bus.ram[2000u + i] = wpat(i);
+    CHECK_EQ(command(&r, 1, 1, 014, 11 * 15 + 14, 256), 0, "write its last sector");
+    CHECK_EQ(g_big[1][11 * 8192 + 14 * 512], wpat(0) >> 8, "there");
+    CHECK_EQ(command(&r, 0, 1, 014, 11 * 15 + 14, 512), 012, "the next track is as before");
+    CHECK_EQ(r.bus.ram[107] & 017u, 017, "and status 2 says so");
+    CHECK_EQ(r.bus.ram[111], 256, "after one sector");
+    CHECK_EQ(command(&r, 0, 1, BIG_FMT, 87, 1024), 012, "a read in the old format stops at it");
+    CHECK_EQ(r.bus.ram[107] & 017u, 014, "and status 2 says why");
+    CHECK_EQ(command(&r, 042, 1, 014, 11 * 15, 0), 0, "read format of that track");
+    CHECK_EQ(r.bus.ram[107] & 017u, 014, "read format of that track");
+    CHECK_EQ(command(&r, 054 | (1u << 14), 0, 0, 0, 0), 012, "copy to it stops there");
+    nd_floppy_dma_new_diskette(&r.flp, 1);
+    CHECK_EQ(command(&r, 0, 1, BIG_FMT, 87, 1024), 0, "another diskette has none of it");
+
+    r.store.size[0] = 315392;
+    CHECK_EQ(command(&r, 055, 0, 010, 0, 0), 011, "7680 bytes do not fit on a track of 4096");
+    CHECK_EQ(command(&r, 0, 0, 4, 0, 32), 014, "two sides asked of a single-sided diskette");
+}
+
+static void test_deleted_and_bad(void)
+{
+    static rig r;
+    unsigned   i, bad;
+
+    printf("test_deleted_and_bad\n");
+    rig_big(&r);
+    for (i = 0; i < 1024u; i++)
+        r.bus.ram[2000u + i] = wpat(i);
+    CHECK_EQ(command(&r, 044, 0, BIG_FMT, 20, 1024), 0, "write deleted, sectors 20 and 21");
+    CHECK_EQ(g_big[0][20 * 1024 + 2], wpat(1) >> 8, "the data is written");
+    memset(&r.bus.ram[2000], 0, 4096);
+    CHECK_EQ(command(&r, 0, 0, BIG_FMT, 19, 1024), 017, "a plain read ends with 017");
+    CHECK_EQ(r.bus.ram[106] & 040u, 040, "and bit 5");
+    CHECK_EQ(rreg(&r, R_STATUS1), 0140032, "which the register does not have");
+    CHECK_EQ(r.bus.ram[2512], wpat(0), "the data came");
+    CHECK_EQ(command(&r, 043, 0, BIG_FMT, 20, 512), 0, "read deleted: no error");
+    CHECK_EQ(r.bus.ram[106] & 060u, 040, "but bit 5, and not the error bit");
+    CHECK_EQ(command(&r, 043, 0, BIG_FMT, 22, 512), 0, "read deleted of a normal one");
+    CHECK_EQ(r.bus.ram[106] & 040u, 0, "no bit 5");
+    memset(&r.bus.ram[2000], 0xEE, 4096);
+    CHECK_EQ(command(&r, 2, 0, BIG_FMT, 20, 512), 0, "find EOF");
+    CHECK_EQ(r.bus.ram[106] & 040u, 040, "found");
+    CHECK_EQ(r.bus.ram[2000], 0xEEEE, "nothing to ND memory");
+    CHECK_EQ(command(&r, 5, 0, BIG_FMT, 30, 512), 0, "write EOF");
+    CHECK_EQ(g_big[0][30 * 1024 + 5], (uint8_t)((30 * 1024 + 5) * 7 + 30 * 3 + 1),
+             "leaves the data");
+    CHECK_EQ(command(&r, 0, 0, BIG_FMT, 30, 512), 017, "and marks the sector");
+    CHECK_EQ(command(&r, 0, 1, BIG_FMT, 30, 512), 0, "on this unit only");
+    CHECK_EQ(command(&r, 1, 0, BIG_FMT, 30, 512), 0, "a plain write");
+    CHECK_EQ(command(&r, 0, 0, BIG_FMT, 30, 512), 0, "takes the mark away");
+
+    /* Tests 16, 17, 18 destroy: track 3 (sectors 48-55 are its side 0). */
+    CHECK_EQ(run_a_test(&r, 16, (1ul << 16) | (3u << 8) | 2u), 0, "test 16, sector 2");
+    memset(&r.bus.ram[2000], 0, 4096);
+    CHECK_EQ(command(&r, 0, 0, BIG_FMT, 48, 1536), 5, "CRC error");
+    CHECK_EQ(r.bus.ram[106] & 0100u, 0100, "after retries");
+    CHECK_EQ(rreg(&r, R_STATUS1), 0140032, "bit 6 of the register is the streamer's, not the retries'");
+    for (i = 0, bad = 0; i < 1536u; i++)
+        bad += r.bus.ram[2000u + i] != big_word(0, 48u * 1024u + 2u * i);
+    CHECK_EQ(bad, 0, "all of the data came");
+    CHECK_EQ(command(&r, 056, 0, BIG_FMT, 48, 1536), 5, "check floppy finds it");
+    CHECK_EQ(r.bus.ram[109], (3u << 8) | 3u, "and gives the sector after it");
+    CHECK_EQ(command(&r, 1, 0, BIG_FMT, 49, 512), 0, "written again");
+    CHECK_EQ(command(&r, 056, 0, BIG_FMT, 48, 1536), 0, "it is good");
+    (void)run_a_test(&r, 18, (1ul << 16) | (3u << 8));
+    CHECK_EQ(command(&r, 0, 0, BIG_FMT, 48, 512), 6, "sector not found");
+    CHECK_EQ(command(&r, 1, 0, BIG_FMT, 48, 512), 6, "nor written");
+    CHECK_EQ(command(&r, 0, 0, BIG_FMT, 47, 1024), 6, "the one before comes first");
+    CHECK_EQ(r.bus.ram[111], 512, "one sector remains");
+    (void)run_a_test(&r, 17, (2ul << 16) | (3u << 8));
+    CHECK_EQ(command(&r, 0, 1, BIG_FMT, 50, 512), 7, "track not found");
+    CHECK_EQ(command(&r, 0, 1, BIG_FMT, 56, 512), 0, "side 1 is there");
+    CHECK_EQ(command(&r, 055, 1, BIG_FMT, 48, 0), 0, "format track");
+    CHECK_EQ(command(&r, 0, 1, BIG_FMT, 50, 512), 0, "found again");
+}
+
+static void test_format_and_copy(void)
+{
+    static rig r;
+    unsigned   i, bad;
+
+    printf("test_format_and_copy\n");
+    rig_big(&r);
+    CHECK_EQ(command(&r, 055, 0, BIG_FMT, 18, 0), 0, "format track 1 side 0");
+    for (i = 0, bad = 0; i < BIG_BYTES; i++)
+    {
+        const bool in = i >= 16u * 1024u && i < 24u * 1024u;
+
+        bad += g_big[0][i] != (in ? 0x40u : (uint8_t)(i * 7u + (i >> 10) * 3u + 1u));
+    }
+    CHECK_EQ(bad, 0, "that track, and no other, is 40H");
+    CHECK_EQ(command(&r, 041, 0, 0, 0, 0), 011, "an image keeps its layout");
+    CHECK_EQ(g_big[0][0], 1, "nothing written");
+    r.store.read_only[0] = true;
+    CHECK_EQ(command(&r, 041, 0, BIG_FMT, 0, 0), 016, "write protected");
+    CHECK_EQ(command(&r, 5, 0, BIG_FMT, 0, 512), 016, "write EOF too");
+    r.store.read_only[0] = false;
+
+    CHECK_EQ(command(&r, 044, 0, BIG_FMT, 100, 512), 0, "a deleted record");
+    CHECK_EQ(command(&r, 054 | (1u << 14), 0, 0, 0, 0), 0, "copy unit 0 to unit 1");
+    CHECK(memcmp(g_big[0], g_big[1], BIG_BYTES) == 0, "every byte");
+    CHECK_EQ(command(&r, 0, 1, BIG_FMT, 100, 512), 017, "the deleted record too");
+    CHECK_EQ(command(&r, 0, 1, BIG_FMT, 101, 512), 0, "but not the next");
+
+    CHECK_EQ(command(&r, 041, 0, BIG_FMT, 0, 0), 0, "format floppy");
+    for (i = 0, bad = 0; i < BIG_BYTES; i++)
+        bad += g_big[0][i] != 0x40u;
+    CHECK_EQ(bad, 0, "all of it");
+    CHECK_EQ(command(&r, 0, 0, BIG_FMT, 100, 512), 0, "no deleted record left");
+    r.store.size[1] = 315392;
+    CHECK_EQ(command(&r, 054 | (1u << 14), 0, 0, 0, 0), 012, "copy to another format");
+    r.store.attached[1] = false;
+    CHECK_EQ(command(&r, 054 | (1u << 14), 0, 0, 0, 0), 020, "copy to an empty drive");
+    r.store.size[0] = 315392;
+    CHECK_EQ(command(&r, 041, 0, 0, 0, 0), 0, "format in single density");
+    CHECK(g_big[0][315391] == 0xE5u && g_big[0][315392] == 0x40u, "E5H, to its end");
+}
+
+static void test_test_mode(void)
+{
+    static rig r;
+    uint32_t   i;
+    unsigned   bad;
+
+    printf("test_test_mode\n");
+    rig_big(&r);
+    CHECK_EQ(rreg(&r, R_READDATA), 0x0008, "after the start: 0008H");
+    CHECK_EQ(run_a_test(&r, 2, 0x55A1B2), 0xA1B2, "2: POM and POL");
+    CHECK_EQ(r.dev->interrupt_bits, 0, "no interrupt without the enable");
+    CHECK_EQ(run_a_test(&r, 3, 0x55A1B2), 0x55, "3: POH");
+    (void)run_a_test(&r, 4, 0x773000);
+    CHECK_EQ(run_a_test(&r, 5, 0x3000), 0x77, "4 and 5: a byte of the RAM");
+    CHECK_EQ(run_a_test(&r, 5, 0x60), 0xED, "5: the ROM");
+    CHECK_EQ(run_a_test(&r, 5, 0x2201), g_big[0][1], "5: the boot block is at 2200H");
+    CHECK_EQ(run_a_test(&r, 5, 0x6000), 0xFF, "5: no memory there");
+    CHECK_EQ(run_a_test(&r, 6, 0), 0x6000, "6: the first address above the RAM");
+    (void)run_a_test(&r, 22, 0x4321);
+    CHECK_EQ(run_a_test(&r, 23, 0), 0x4321, "22 and 23: the stack pointer");
+    CHECK_EQ(run_a_test(&r, 24, 0x2A0013), 0x2A00, "24: seek to 42");
+    CHECK_EQ(run_a_test(&r, 24, 0x000003), 0x0004, "24: restore, track 0");
+
+    for (i = 0; i < 64u; i++)
+        r.bus.ram[3000u + i] = wpat(i);
+    (void)run_a_test(&r, 10, (3ul << 16) | 3000u);
+    CHECK_EQ(run_a_test(&r, 5, 0x2101), wpat(0) & 0xFF, "10: POH 3 is 2100H");
+    (void)run_a_test(&r, 10, (4ul << 16) | 3000u);
+    CHECK_EQ(run_a_test(&r, 5, 0x2280), wpat(0) >> 8, "10: POH 4 is 2280H");
+    (void)run_a_test(&r, 9, (3ul << 16) | 3100u);
+    CHECK(memcmp(&r.bus.ram[3000], &r.bus.ram[3100], 128) == 0 && r.bus.ram[3164] == 0,
+          "9: and back, 64 words");
+    (void)run_a_test(&r, 10, (5ul << 16) | 3000u);      /* 2200H */
+    CHECK_EQ(run_a_test(&r, 11, 0x2200), 0, "11: two equal blocks");
+    (void)run_a_test(&r, 4, 0x002285ul | ((uint32_t)(uint8_t)~(wpat(2) & 0xFFu) << 16));
+    CHECK_EQ(run_a_test(&r, 11, 0x2200), 122, "11: differ in byte 5");
+
+    /* 13 and 14: more than one block of DMA. */
+    for (i = 0; i < 1500u; i++)
+        r.bus.ram[3000u + i] = wpat(i + 9u);
+    r.bus.ram[50] = 3000; r.bus.ram[51] = 0x3000; r.bus.ram[52] = 3000;
+    (void)run_a_test(&r, 13, 50);
+    r.bus.ram[50] = 5000; r.bus.ram[52] = 3001;
+    CHECK_EQ(run_a_test(&r, 14, 50), 0, "14: answers 0");
+    for (i = 0, bad = 0; i < 1500u; i++)
+        bad += r.bus.ram[5000u + i] != wpat(i + 9u);
+    CHECK_EQ(bad, 0, "13 and 14: 1500 words there and back");
+    CHECK_EQ(r.bus.ram[6500], 0, "half a word is not moved");
+
+    /* 1: stopped, until the watchdog, or until the next command. */
+    wreg(&r, R_CONTROL, (1u << 9) | CW_EXECUTE | CW_TEST | CW_INT_ENABLE);
+    for (i = 0; i < FLOPPY_WATCHDOG_TICKS - 5u; i++)
+        r.dev->vt->tick(r.dev);
+    CHECK((rreg(&r, R_STATUS1) & 034u) == 004u && !nd_floppy_dma_has_work(&r.flp),
+          "1: busy, and nothing to do");
+    for (i = 0; i < 10u; i++)
+        r.dev->vt->tick(r.dev);
+    CHECK_EQ(rreg(&r, R_READDATA) >> 9, 026, "1: timeout");
+    CHECK((rreg(&r, R_STATUS1) & 034u) == 030u && r.dev->interrupt_bits == (1u << 11),
+          "1: ready, error, interrupt");
+    (void)run_a_test(&r, 1, 0);
+    CHECK_EQ(run_a_test(&r, 2, 0x1234), 0x1234, "a test takes the card out of test 1");
+    CHECK_EQ(run_a_test(&r, 15, 0x6000) >> 9, 025, "15: program in memory that is not there");
+    CHECK_EQ(run_a_test(&r, 2, 0x4321), 0x4321, "and the next one is well");
+    wreg(&r, R_CONTROL, CW_DEV_CLEAR);
+    CHECK_EQ(rreg(&r, R_READDATA), 0x0008, "device clear: 0008H");
+    CHECK_EQ(run_a_test(&r, 23, 0), 0, "device clear: the program starts again");
+    CHECK_EQ(run_a_test(&r, 5, 0x3000), wpat(9) >> 8, "device clear leaves the RAM");
+}
+
+/* Master clear and device clear at every place in a test and in a copy. */
+static void clear_dev_in(void)
+{
+    if (g_brk_seen++ != g_brk_at)
+        return;
+    wreg(g_brk, R_CONTROL, CW_DEV_CLEAR);
+    memcpy(g_clr_ram, g_brk->bus.ram, sizeof g_clr_ram);
+    g_clr_flight = g_brk->bus.pending ? g_brk->bus.addr : 0xFFFFFFFFu;
+}
+
+static void test_clear_in_tests(void)
+{
+    static rig r;
+    unsigned   i, w, late, places = 0;
+    char       msg[64];
+
+    printf("test_clear_in_tests\n");
+    for (i = 0; i < 4u; i++)
+        for (g_brk_at = 0; ; g_brk_at++)
+        {
+            rig_init(&r, 0);
+            r.bus.ram[50] = 3000; r.bus.ram[51] = 0x2200; r.bus.ram[52] = 100;
+            wreg(&r, R_PTR_HI, 0);
+            wreg(&r, R_PTR_LO, 50);
+            g_brk = &r; g_brk_seen = 0; g_clr_then = 0;
+            wreg(&r, R_CONTROL, (uint16_t)(((13u + (i & 1u)) << 9) | CW_EXECUTE | CW_TEST));
+            g_bus_hook = (i < 2u) ? clear_in : clear_dev_in;
+            rig_run(&r);
+            g_bus_hook = NULL;
+            if (g_brk_seen <= g_brk_at)
+                break;
+            places++;
+            for (w = 0, late = 0; w < RAM_WORDS; w++)
+                late += w != g_clr_flight && r.bus.ram[w] != g_clr_ram[w];
+            snprintf(msg, sizeof msg, "test %u cleared at place %u", 13u + (i & 1u), g_brk_at);
+            CHECK(late == 0u && nd_floppy_dma_idle(&r.flp) && !r.flp.aborted, msg);
+            CHECK_EQ(rreg(&r, R_READDATA), 0x0008, msg);
+            CHECK_EQ(rreg(&r, R_STATUS1) & 034u, (i < 2u) ? (g_clr_reg[0] & 034u) : 010u, msg);
+            CHECK_EQ(run_a_test(&r, 2, 0x1234), 0x1234, msg);
+        }
+    printf("  %u places\n", places);
+    CHECK(places > 40u, "there were places to clear at");
+}
+
 /* Every test, or with an argument one part of them: "clear" the master clear at
  * every place (seconds), "rest" all others. CTest runs the parts side by side. */
 int main(int argc, char **argv)
@@ -1244,7 +1616,14 @@ int main(int argc, char **argv)
         test_write_data();
         test_write_protected();
         test_drive_not_attached();
-        test_stub_command_completes();
+        test_illegal_command_completes();
+        test_errors_of_commands();
+        test_extended_status();
+        test_formats();
+        test_deleted_and_bad();
+        test_format_and_copy();
+        test_test_mode();
+        test_clear_in_tests();
         test_read_format();
         test_no_interrupt_when_disabled();
         test_device_clear();

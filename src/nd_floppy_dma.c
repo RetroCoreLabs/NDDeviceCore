@@ -20,9 +20,9 @@
 **     -> ready-for-transfer + interrupt, phase IDLE                      **
 ** WRITE_DATA mirrors it: DMA_FROM_MEM then STORAGE_WRITE per block.       **
 **                                                                        **
-** AUTHORITY. Ported from the C# oracle NDBusFloppyDMA.cs; where it and    **
-** the nd100x C reference diverge the C# wins. Divergences are marked      **
-** "DIVERGENCE:" at the point of code.                                    **
+** AUTHORITY. The card's own program, Z80 ROM 34300G: addresses such as    **
+** 0AF9H in the comments are places in it. Then ND-11.021.1, then nd100x   **
+** and the C# RetroCore, from which this was first ported.                **
 **                                                                        **
 ** Ronny Hansen                                                           **
 ***************************************************************************/
@@ -30,10 +30,28 @@
 #include "nd_floppy_dma.h"
 #include "nd_trace.h"
 
+/* The shared code has no string.h (tools/check-layering.sh). */
+static void copy_bytes(void *to, const void *from, uint32_t n)
+{
+    uint8_t       *t = (uint8_t *)to;
+    const uint8_t *s = (const uint8_t *)from;
+
+    while (n-- > 0u)
+        *t++ = *s++;
+}
+
+static void fill_bytes(void *to, uint8_t value, uint32_t n)
+{
+    uint8_t *t = (uint8_t *)to;
+
+    while (n-- > 0u)
+        *t++ = value;
+}
+
 /* IOX register offsets from the base address (mirrors FloppyDMARegisters). */
 enum
 {
-    REG_READ_DATA     = 0, /* R  read data (constant 0x1 - documented TODO) */
+    REG_READ_DATA     = 0, /* R  data out (DHI, DLO)                       */
     REG_NOT_USED1     = 1,
     REG_READ_STATUS1  = 2, /* R  hardware status word                       */
     REG_LOAD_CONTROL  = 3, /* W  control word                               */
@@ -126,13 +144,12 @@ static uint16_t read_format_bits(uint64_t disk_size)
 
 /* --- status word assembly ---------------------------------------------- */
 
-/* Inclusive-OR of error bits (RSR1 bit 4): set whenever ANY error indication
- * is present - the firmware @06bc sets bit 4 if the numeric code is non-zero,
- * OR if hard/deleted/retry is set. */
+/* "OR of errors", bit 4: there is an error code, or the status block could not be
+ * written (06B7H-06C3H, 0706H). A retry that went well, or a deleted record that
+ * was asked for, is no error. */
 static bool inclusive_or_bits(const nd_floppy_dma *f)
 {
-    return f->hard_error || f->deleted_record || f->retry_on_controller ||
-           (f->error_code != 0u);
+    return f->hard_error || f->error_code != 0u;
 }
 
 /* The low RSR1 flag bits shared by both status words (bits 1-7). */
@@ -156,6 +173,12 @@ static uint16_t status_flags(const nd_floppy_dma *f)
 static uint16_t hardware_status_word(const nd_floppy_dma *f)
 {
     uint16_t s = status_flags(f);
+
+    /* Of the errors it has only "error" and "hard error" (port 57H, 0723H-073CH).
+     * Bit 5 is not used, and bit 6 says that the streamer runs (ND-11.021.1 sec
+     * 3.7): with "retry" there, ND's FLOPPY-STREAMER takes a CRC error for an
+     * illegal completion. */
+    s &= (uint16_t)~((1u << ST_DELETED_RECORD) | (1u << ST_RETRY_ON_CTRL));
     s |= (uint16_t)(1u << ST_STREAMER_IF);  /* always 1 on a 3106/3112 */
     s |= (uint16_t)(1u << ST_DUAL_DENSITY); /* always 1 on the DMA card */
     return s;
@@ -184,15 +207,13 @@ static bool may_show(const nd_floppy_dma *f)
 }
 
 /* The disc side reports an error of its command, if it may. */
-static void command_error(nd_floppy_dma *f, uint8_t code, bool hard)
+static void command_error(nd_floppy_dma *f, uint8_t code)
 {
     const uint32_t was = FLP_LOCK(f);
 
     if (may_show(f))
     {
         f->error_code = code;
-        if (hard)
-            f->hard_error = true;
     }
     FLP_UNLOCK(f, was);
 }
@@ -234,78 +255,533 @@ static bool ended_by_clear(nd_floppy_dma *f)
     return end;
 }
 
-/* The chunk (in words) transferred this block: one ND page at a time. */
-static uint32_t chunk_words(const nd_floppy_dma *f)
-{
-    return (f->words_left < ND_DMA_MAX_WORDS) ? f->words_left : ND_DMA_MAX_WORDS;
-}
-
 /* --- forward decls of the phase submitters ----------------------------- */
 static void floppy_dma_complete(void *requester, nd_dma_request *req);
 static void floppy_storage_complete(void *requester, nd_storage_request *req);
 static void begin_writeback(nd_floppy_dma *f);
+static void run_test(nd_floppy_dma *f);
+static void test_field(nd_floppy_dma *f);
+static void test_moved(nd_floppy_dma *f, bool error);
 static void boot_fail(nd_floppy_dma *f, uint32_t reason);
 static void boot_present_word(nd_floppy_dma *f);
 
-/* Submit a STORAGE_READ of the next block (READ_DATA: floppy -> block_buf). */
-static void start_read_chunk(nd_floppy_dma *f)
-{
-    uint32_t n = chunk_words(f);
+/* --- where a sector is --------------------------------------------------- */
 
-    f->sreq.op          = ND_STORAGE_READ_BLOCK;
-    f->sreq.unit        = f->unit;
-    f->sreq.position    = f->position;
+/* Sectors on a track: the table at 0B1BH (26, 15, 8), looked up at 0A8DH-0AABH. */
+static uint32_t sectors_per_track(uint32_t bps, bool double_density)
+{
+    if (double_density)
+        bps /= 2u;
+    return (bps <= 128u) ? 26u : (bps == 256u) ? 15u : 8u;
+}
+
+/* Logical sector -> track, side and sector (from 1), as 0B4BH. */
+static void place_of(const nd_floppy_dma *f, uint32_t logical, nd_floppy_mark *at)
+{
+    const uint32_t q = logical / f->spt;
+
+    at->sector = (uint8_t)(logical % f->spt + 1u);
+    at->side   = (uint8_t)((f->sides == 2u) ? (q & 1u) : 0u);
+    at->track  = (uint8_t)((f->sides == 2u) ? (q >> 1) : q);
+}
+
+/* The track's number in the image, which has both sides of a track after each other. */
+static uint32_t track_number(const nd_floppy_dma *f, const nd_floppy_mark *at)
+{
+    return (uint32_t)at->track * f->media_sides + at->side;
+}
+
+/* Where the block that begins at f->sector is in the image. A command for one side
+ * of a two-sided diskette skips the other, and a track formatted by itself has its
+ * sectors from the start of its place. */
+static uint64_t position_of(const nd_floppy_dma *f)
+{
+    nd_floppy_mark at;
+
+    place_of(f, f->sector, &at);
+    return (uint64_t)track_number(f, &at) * f->track_bytes + (at.sector - 1u) * f->bps;
+}
+
+/* Does one track end where the next one of the command begins? */
+static bool tracks_follow(const nd_floppy_dma *f)
+{
+    return f->media_sides == f->sides && f->track_bytes == f->spt * f->bps;
+}
+
+/* Sector size (bits 0-1) and density (bit 3) of the track with this sector. */
+static uint8_t format_of_track(const nd_floppy_dma *f, uint8_t unit, uint32_t logical)
+{
+    nd_floppy_mark at;
+    uint32_t       n;
+
+    place_of(f, logical, &at);
+    n = track_number(f, &at);
+    return (n < FLOPPY_TRACKS && f->track_format[unit & 3u][n] != 0u)
+               ? (uint8_t)(f->track_format[unit & 3u][n] & 013u) : f->media_format;
+}
+
+/* The format the diskette in this drive has, known by the size of its image.
+ * @return false when the size is that of neither format ND used. */
+static bool media_format(uint64_t size, uint16_t *format)
+{
+    *format = read_format_bits(size);
+    return size == 315392u || size >= 1261568u;
+}
+
+/* --- marks: bad and deleted sectors -------------------------------------- */
+
+static bool mark_is(const nd_floppy_dma *f, uint8_t unit, uint32_t logical, uint8_t error)
+{
+    nd_floppy_mark at;
+    uint32_t       i;
+
+    place_of(f, logical, &at);
+    for (i = 0; i < FLOPPY_MAX_MARKS; i++)
+    {
+        const nd_floppy_mark *m = &f->marks[i];
+
+        if (m->error == error && m->unit == unit && m->track == at.track &&
+            m->side == at.side && (m->sector == 0u || m->sector == at.sector))
+            return true;
+    }
+    return false;
+}
+
+static void mark_set(nd_floppy_dma *f, uint8_t error, uint8_t unit, uint8_t track,
+                     uint8_t side, uint8_t sector)
+{
+    uint32_t i, free_one = FLOPPY_MAX_MARKS;
+
+    for (i = 0; i < FLOPPY_MAX_MARKS; i++)
+    {
+        const nd_floppy_mark *m = &f->marks[i];
+
+        if (m->error == error && m->unit == unit && m->track == track &&
+            m->side == side && m->sector == sector)
+            return;
+        if (m->error == 0u && free_one == FLOPPY_MAX_MARKS)
+            free_one = i;
+    }
+    if (free_one == FLOPPY_MAX_MARKS)
+    {
+        FTRACE(f, ND_TRACE_FLP_MARK_FULL, error, unit, ((uint32_t)track << 8) | sector);
+        return;
+    }
+    f->marks[free_one].error  = error;
+    f->marks[free_one].unit   = unit;
+    f->marks[free_one].track  = track;
+    f->marks[free_one].side   = side;
+    f->marks[free_one].sector = sector;
+}
+
+/* These sectors were written: a new CRC, and deleted or not. A sector whose
+ * address field is gone cannot be written, so those marks stay (a format takes
+ * them, see start_format). */
+static void marks_written(nd_floppy_dma *f, uint8_t unit, bool deleted)
+{
+    uint32_t n, i;
+
+    for (n = 0; n < f->chunk_sectors; n++)
+    {
+        nd_floppy_mark at;
+
+        place_of(f, f->sector + n, &at);
+        for (i = 0; i < FLOPPY_MAX_MARKS; i++)
+        {
+            nd_floppy_mark *m = &f->marks[i];
+
+            if ((m->error == FLOPPY_ERR_CRC || m->error == FLOPPY_ERR_DELETED_RECORD) &&
+                m->unit == unit && m->track == at.track && m->side == at.side &&
+                m->sector == at.sector)
+                m->error = 0;
+        }
+        if (deleted)
+            mark_set(f, FLOPPY_ERR_DELETED_RECORD, unit, at.track, at.side, at.sector);
+    }
+}
+
+/* --- a command, block by block ------------------------------------------- */
+
+/* Commands that read the diskette (copy and "write EOF" write it again). */
+static bool reads_floppy(const nd_floppy_dma *f)
+{
+    return f->command == FLOPPY_FUNC_READ_DATA || f->command == FLOPPY_FUNC_READ_DELETED ||
+           f->command == FLOPPY_FUNC_FIND_EOF  || f->command == FLOPPY_FUNC_WRITE_EOF ||
+           f->command == FLOPPY_FUNC_CHECK_FLOPPY || f->command == FLOPPY_FUNC_COPY_FLOPPY;
+}
+
+/* The sectors have all been read or written. A bad sector does not stop a read:
+ * it is tried again five times (status bit 6), its data goes to memory, and the
+ * error comes at the end (0ED9H-0EFEH, 0BBEH-0BC8H). A deleted record sets bit 5,
+ * and is an error for a command that did not ask for one (0EC1H-0ED2H). */
+static void end_of_sectors(nd_floppy_dma *f)
+{
+    if (f->crc_seen)
+        command_error(f, FLOPPY_ERR_CRC);
+    else if (f->deleted_seen && f->command == FLOPPY_FUNC_READ_DATA)
+        command_error(f, FLOPPY_ERR_DELETED_RECORD);
+    begin_writeback(f);
+}
+
+/* A bad or a deleted sector was read: the bits of the status word. */
+static void sector_flags(nd_floppy_dma *f, bool retried, bool deleted)
+{
+    const uint32_t was = FLP_LOCK(f);
+
+    if (may_show(f))
+    {
+        f->retry_on_controller = f->retry_on_controller || retried;
+        f->deleted_record      = f->deleted_record || deleted;
+    }
+    FLP_UNLOCK(f, was);
+}
+
+/* Decide the next block: whole sectors, as many as go into block_buf, not past
+ * the last track nor past a sector that cannot be found.
+ * @return false when there is none: the error has been reported. */
+static bool next_chunk(nd_floppy_dma *f)
+{
+    const uint32_t wps  = f->bps / 2u;
+    uint32_t       n    = (f->words_left < ND_DMA_MAX_WORDS) ? f->words_left : ND_DMA_MAX_WORDS;
+    uint32_t       want = (n + wps - 1u) / wps;
+    uint32_t       i;
+
+    if (f->sector >= f->end_sector)
+    {
+        command_error(f, FLOPPY_ERR_TRACK_RANGE);       /* 0E50H-0E5BH */
+        return false;
+    }
+    if (want > f->end_sector - f->sector)
+        want = f->end_sector - f->sector;
+    if (!tracks_follow(f) && want > f->spt - f->sector % f->spt)
+        want = f->spt - f->sector % f->spt;
+
+    for (i = 0; i < want; i++)
+    {
+        const uint32_t at   = f->sector + i;
+        const uint8_t  has  = format_of_track(f, f->unit, at);
+        uint8_t        stop = FLOPPY_ERR_OK;
+
+        /* Another sector size or density than the track's: no sector is found, the
+         * card looks what is there and says so in status word 2 (0E9CH-0EA2H, 1E97H). */
+        if (has != f->format ||
+            (f->command == FLOPPY_FUNC_COPY_FLOPPY &&
+             format_of_track(f, f->to_unit, at) != f->format))
+            stop = FLOPPY_ERR_FORMAT_MISMATCH;
+        else if (mark_is(f, f->unit, at, FLOPPY_ERR_TRACK_NOT_FOUND))
+            stop = FLOPPY_ERR_TRACK_NOT_FOUND;
+        else if (mark_is(f, f->unit, at, FLOPPY_ERR_SECTOR_NOT_FOUND))
+            stop = FLOPPY_ERR_SECTOR_NOT_FOUND;
+        else if (f->command == FLOPPY_FUNC_CHECK_FLOPPY && mark_is(f, f->unit, at, FLOPPY_ERR_CRC))
+            stop = FLOPPY_ERR_CRC;
+        if (stop != FLOPPY_ERR_OK && i > 0u)
+            break;                                      /* first the good ones */
+        if (stop != FLOPPY_ERR_OK)
+        {
+            if (stop == FLOPPY_ERR_CRC)
+            {
+                /* 1455H: the address of the sector AFTER the bad one. */
+                nd_floppy_mark bad;
+
+                place_of(f, at, &bad);
+                f->last_addr = (f->last_addr & 0xFF0000u) | ((uint32_t)bad.side << 15) |
+                               ((uint32_t)bad.track << 8) | (bad.sector + 1u);
+                sector_flags(f, true, false);
+            }
+            if (stop == FLOPPY_ERR_FORMAT_MISMATCH)
+                f->status2 |= (uint32_t)((has != f->format) ? has
+                                                            : format_of_track(f, f->to_unit, at)) |
+                              ((f->media_sides == 2u) ? 4u : 0u);
+            command_error(f, stop);
+            return false;
+        }
+        if (reads_floppy(f) && mark_is(f, f->unit, at, FLOPPY_ERR_CRC))
+        {
+            f->crc_seen = true;
+            sector_flags(f, true, false);
+        }
+        if (reads_floppy(f) && mark_is(f, f->unit, at, FLOPPY_ERR_DELETED_RECORD) &&
+            f->command != FLOPPY_FUNC_COPY_FLOPPY)
+        {
+            f->deleted_seen = true;
+            sector_flags(f, false, true);
+        }
+    }
+    f->chunk_sectors = i;
+    f->chunk         = (n < i * wps) ? n : i * wps;
+    return true;
+}
+
+/* block_buf <-> the diskette, the block next_chunk() decided. */
+static void submit_sectors(nd_floppy_dma *f, nd_storage_op op, uint8_t unit)
+{
+    f->sreq.op          = op;
+    f->sreq.unit        = unit;
+    f->sreq.position    = position_of(f);
     f->sreq.buffer      = (uint8_t *)f->block_buf;
-    f->sreq.byte_count  = n * 2u;
+    f->sreq.byte_count  = f->chunk * 2u;
     f->sreq.requester   = f;
     f->sreq.on_complete = floppy_storage_complete;
 
     /* The actual media/FAT read: position + bytes. This is the line that tells
      * you the core really reached storage (and how far) - a boot that never
      * emits STORAGE-submit is stuck BEFORE the read. */
-    FTRACE(f, ND_TRACE_STORAGE_SUBMIT, (uint32_t)f->position, n * 2u,
-           (uint32_t)ND_STORAGE_READ_BLOCK);
+    FTRACE(f, ND_TRACE_STORAGE_SUBMIT, (uint32_t)f->sreq.position, f->sreq.byte_count,
+           (uint32_t)op);
 
-    f->phase = FLOPPY_PHASE_STORAGE_READ;
+    f->phase = (op == ND_STORAGE_READ_BLOCK) ? FLOPPY_PHASE_STORAGE_READ
+                                             : FLOPPY_PHASE_STORAGE_WRITE;
     nd_storage_submit(f->store, &f->sreq);
 }
 
-/* Submit a DMA_FROM_MEM of the next block (WRITE_DATA: ND memory -> block_buf). */
-static void start_write_chunk(nd_floppy_dma *f)
+/* block_buf <-> ND memory, the same block. */
+static void submit_words(nd_floppy_dma *f, nd_dma_dir dir)
 {
-    uint32_t n = chunk_words(f);
-
-    f->dreq.dir         = ND_DMA_FROM_MEMORY;
+    f->dreq.dir         = dir;
     f->dreq.mem_addr    = f->mem_addr;
     f->dreq.buffer      = f->block_buf;
-    f->dreq.word_count  = n;
+    f->dreq.word_count  = f->chunk;
     f->dreq.requester   = f;
     f->dreq.on_complete = floppy_dma_complete;
 
-    f->phase = FLOPPY_PHASE_DMA_FROM_MEM;
-    submit_dma(f, NULL, nd_dma_media_store);
+    if (dir == ND_DMA_TO_MEMORY)
+    {
+        f->phase = FLOPPY_PHASE_DMA_TO_MEM;
+        submit_dma(f, nd_dma_media_fetch, NULL);
+    }
+    else
+    {
+        f->phase = FLOPPY_PHASE_DMA_FROM_MEM;
+        submit_dma(f, NULL, nd_dma_media_store);
+    }
+}
+
+/* The next block of the command, or its end. */
+static void next_block(nd_floppy_dma *f)
+{
+    if (f->words_left == 0u)
+        end_of_sectors(f);
+    else if (!next_chunk(f))
+        begin_writeback(f);
+    else if (reads_floppy(f))
+        submit_sectors(f, ND_STORAGE_READ_BLOCK, f->unit);
+    else if (f->command == FLOPPY_FUNC_FORMAT_FLOPPY || f->command == FLOPPY_FUNC_FORMAT_TRACK)
+        submit_sectors(f, ND_STORAGE_WRITE_BLOCK, f->unit);
+    else
+        submit_words(f, ND_DMA_FROM_MEMORY);
+}
+
+/* The block is done. */
+static void block_done(nd_floppy_dma *f)
+{
+    f->words_left -= f->chunk;
+    f->sector     += f->chunk_sectors;
+    next_block(f);
+}
+
+/* ND memory has been read or written: what the status block will say. */
+static void words_moved(nd_floppy_dma *f)
+{
+    f->mem_addr  += f->chunk;
+    f->last_addr  = f->mem_addr;
+    f->remaining  = f->words_left - f->chunk;
+}
+
+/* The block is on the diskette. */
+static void block_written(nd_floppy_dma *f)
+{
+    if (f->command == FLOPPY_FUNC_COPY_FLOPPY)
+    {
+        uint32_t i;
+
+        marks_written(f, f->to_unit, false);
+        for (i = 0; i < f->chunk_sectors; i++)          /* 0F01H: deleted ones too */
+            if (mark_is(f, f->unit, f->sector + i, FLOPPY_ERR_DELETED_RECORD))
+            {
+                nd_floppy_mark at;
+
+                place_of(f, f->sector + i, &at);
+                mark_set(f, FLOPPY_ERR_DELETED_RECORD, f->to_unit, at.track, at.side, at.sector);
+            }
+    }
+    else
+    {
+        marks_written(f, f->unit, f->command == FLOPPY_FUNC_WRITE_DELETED ||
+                                  f->command == FLOPPY_FUNC_WRITE_EOF);
+    }
+    block_done(f);
+}
+
+/* Is there a diskette in this drive, may it be written, how large is it? */
+static bool drive_ready(nd_floppy_dma *f, uint8_t unit, uint64_t *size, bool *read_only)
+{
+    bool attached = false;
+
+    *size      = 0;
+    *read_only = false;
+    if (f->store->dev == NULL || f->store->dev->info == NULL)
+        return true;                    /* no info() available - assume media present */
+    return f->store->dev->info(f->store->dev->ctx, unit, size, read_only, &attached) && attached;
+}
+
+/* The command's format field (bits 8-11) gives sector size, sides and density. */
+static void use_format(nd_floppy_dma *f, uint16_t format)
+{
+    f->bps    = bytes_per_sector(format);
+    f->sides  = (uint8_t)(bit_set(format, 2) ? 2u : 1u);
+    f->format = (uint8_t)(format & 013u);
+    f->spt    = sectors_per_track(f->bps, bit_set(format, 3));
+}
+
+/* The diskette's own. One that is not known (media_format) is taken to be as the
+ * command says. */
+static void use_media(nd_floppy_dma *f, uint16_t format)
+{
+    const uint32_t bps = bytes_per_sector(format);
+
+    f->media_sides  = (uint8_t)(bit_set(format, 2) ? 2u : 1u);
+    f->media_format = (uint8_t)(format & 013u);
+    f->track_bytes  = sectors_per_track(bps, bit_set(format, 3)) * bps;
+}
+
+/* Diskettes changed since the last command. */
+static void forget_old_diskettes(nd_floppy_dma *f)
+{
+    const uint32_t was   = FLP_LOCK(f);
+    const uint8_t  units = f->new_diskettes;
+    uint32_t       i;
+
+    f->new_diskettes = 0;
+    FLP_UNLOCK(f, was);
+    if (units == 0u)
+        return;
+    for (i = 0; i < FLOPPY_MAX_MARKS; i++)
+        if ((units & (1u << (f->marks[i].unit & 3u))) != 0u)
+            f->marks[i].error = 0;
+    for (i = 0; i < 4u; i++)
+        if ((units & (1u << i)) != 0u)
+            fill_bytes(f->track_format[i], 0, FLOPPY_TRACKS);
+}
+
+/* Format floppy, format track: every sector gets the ROM's filling, E5H in single
+ * density and 40H in double (12B4H, 12E9H), and bad and deleted sectors are gone.
+ * One track may get another layout, if it fits in the track's place in the image
+ * (track_format). A whole diskette may not: an image is known by its size, so it
+ * would be another diskette after a power-off. That ends as a diskette that cannot
+ * be formatted. */
+static void start_format(nd_floppy_dma *f, uint16_t format, bool known, uint16_t media)
+{
+    const bool     whole = f->command == FLOPPY_FUNC_FORMAT_FLOPPY;
+    nd_floppy_mark at;
+    uint32_t       i;
+
+    if (known && (whole ? format != media : f->spt * f->bps > f->track_bytes))
+    {
+        command_error(f, FLOPPY_ERR_CANNOT_FORMAT);
+        begin_writeback(f);
+        return;
+    }
+    place_of(f, f->sector, &at);
+    for (i = 0; i < FLOPPY_MAX_MARKS; i++)
+        if (f->marks[i].unit == f->unit &&
+            (whole || (f->marks[i].track == at.track && f->marks[i].side == at.side)))
+            f->marks[i].error = 0;
+
+    if (whole)
+        fill_bytes(f->track_format[f->unit], 0, FLOPPY_TRACKS);
+    else if (known && track_number(f, &at) < FLOPPY_TRACKS)
+        f->track_format[f->unit][track_number(f, &at)] =
+            (f->format == f->media_format) ? 0u : (uint8_t)(0x80u | f->format);
+
+    if (whole)
+    {
+        f->sector     = 0;
+        f->words_left = f->end_sector * (f->bps / 2u);
+    }
+    else
+    {
+        f->sector    -= f->sector % f->spt;
+        f->words_left = f->spt * (f->bps / 2u);
+    }
+    fill_bytes(f->block_buf, bit_set(format, 3) ? 0x40 : 0xE5, sizeof(f->block_buf));
+    next_block(f);
+}
+
+/* Copy floppy (1468H): all of it, in the format the first diskette has (0A41H). */
+static void start_copy(nd_floppy_dma *f, uint16_t command_word)
+{
+    uint64_t size;
+    uint16_t from = 0, to = 0;
+    bool     read_only;
+    uint8_t  error = FLOPPY_ERR_OK;
+
+    f->to_unit = (uint8_t)(command_word >> 14);
+    if (!drive_ready(f, f->unit, &size, &read_only))
+        error = FLOPPY_ERR_DRIVE_NOT_READY;
+    else if (!media_format(size, &from))
+        error = FLOPPY_ERR_NO_FORMAT;
+    else if (!drive_ready(f, f->to_unit, &size, &read_only))
+        error = FLOPPY_ERR_DRIVE_NOT_READY;
+    else if (read_only)
+        error = FLOPPY_ERR_WRITE_PROTECTED;
+    else if (!media_format(size, &to) || to != from)
+    {
+        error = FLOPPY_ERR_FORMAT_MISMATCH;
+        f->status2 |= to;
+    }
+    if (error != FLOPPY_ERR_OK)
+    {
+        command_error(f, error);
+        begin_writeback(f);
+        return;
+    }
+    use_format(f, from);
+    use_media(f, from);
+    f->sector     = 0;
+    f->end_sector = 77u * f->sides * f->spt;
+    f->words_left = f->end_sector * (f->bps / 2u);
+    f->status2    = (uint32_t)f->to_unit << 8;
+    next_block(f);
+}
+
+/* Read extended status (03F8H-0471H): 23 words, or fewer if fewer were asked for.
+ * The Z80's registers and the streamer's status bytes are 0: there is no Z80 and
+ * no streamer here. */
+static void start_extended_status(nd_floppy_dma *f)
+{
+    fill_bytes(f->block_buf, 0, 23u * sizeof(f->block_buf[0]));
+    f->block_buf[0] = 0x0C28u;                          /* 3112: port 77H bit 7 set */
+    f->block_buf[1] = 0x0006u;                          /* program version 6 = "G"  */
+    f->block_buf[2] = FLOPPY_Z80_BUFFER;
+    f->block_buf[3] = FLOPPY_Z80_RAM_SIZE;
+    copy_bytes(&f->block_buf[12], f->last_status, sizeof(f->last_status));
+
+    f->dreq.dir         = ND_DMA_TO_MEMORY;
+    f->dreq.mem_addr    = f->mem_addr;
+    f->dreq.buffer      = f->block_buf;
+    f->dreq.word_count  = (f->words_left == 0u || f->words_left > 23u) ? 23u : f->words_left;
+    f->dreq.requester   = f;
+    f->dreq.on_complete = floppy_dma_complete;
+    f->phase = FLOPPY_PHASE_EXT_STATUS;
+    submit_dma(f, NULL, NULL);
 }
 
 /* Parse the fetched 12-word command block and launch the command. */
 static void parse_command_block(nd_floppy_dma *f)
 {
-    /* w0 command word: func bits 0-5, drive bits 6-7, format bits 8-9,
-     * doubleSided bit 10, doubleDensity bit 11 (last two unused by us). */
-    uint16_t command_word = f->cb[0];
-    uint16_t disk_address = f->cb[1];                 /* w1 LBA (sector)     */
-    uint32_t mem_hi       = (uint32_t)(f->cb[2] & 0xFFu); /* w2 bits 23-16   */
-    uint32_t mem_lo       = f->cb[3];                 /* w3 bits 15-0        */
-    uint16_t options_hi   = f->cb[4];                 /* w4 WC/SC + wc hi    */
-    uint16_t count_lo     = f->cb[5];                 /* w5 word/sector cnt  */
+    /* w0 command word: func bits 0-5, drive bits 6-7, format bits 8-11 (sector
+     * size 8-9, double sided 10, double density 11), copy's drive 14-15. */
+    const uint16_t command_word = f->cb[0];
+    const uint16_t format       = (uint16_t)((command_word >> 8) & 0xFu);
+    const uint32_t mem_hi       = (uint32_t)(f->cb[2] & 0xFFu); /* w2 bits 23-16 */
+    const uint32_t count        = f->cb[5] | ((uint32_t)(f->cb[4] & 0xFFu) << 16);
+    uint8_t        error        = FLOPPY_ERR_OK;
+    uint64_t       size;
+    uint16_t       media;
+    bool           read_only, known;
+    uint32_t       was;
 
-    bool is_word_count = bit_set(options_hi, 15);
-    uint32_t count_hi  = (uint32_t)(options_hi & 0xFFu);
-    uint32_t word_count = (uint32_t)count_lo | (count_hi << 16);
-
-    uint32_t format = (uint32_t)((command_word >> 8) & 0x3u);
-    uint32_t bps    = bytes_per_sector(format);
-    uint32_t was;
-
+    forget_old_diskettes(f);
     f->command       = (nd_floppy_function)(command_word & 0x3Fu);
     f->unit          = (uint8_t)((command_word >> 6) & 0x3u);
     was = FLP_LOCK(f);
@@ -313,14 +789,17 @@ static void parse_command_block(nd_floppy_dma *f)
         f->selected_drive = (int32_t)f->unit;
     FLP_UNLOCK(f, was);
 
-    f->mem_addr   = mem_lo | (mem_hi << 16);
-    f->position   = (uint64_t)disk_address * bps;
+    use_format(f, format);
+    f->mem_addr     = f->cb[3] | (mem_hi << 16);
+    f->sector       = f->cb[1];
+    f->end_sector   = (bit_set(f->control, 12) ? 153u : 77u) * f->sides * f->spt; /* 0B75H */
+    f->crc_seen     = false;
+    f->deleted_seen = false;
 
-    /* Word count vs sector count: in sector mode multiply by words/sector. */
-    f->words_left = word_count;
-    if (!is_word_count)
-        f->words_left = word_count * (bps >> 1);
-    f->words_done = 0;
+    /* Word count (options bit 15) or sector count. */
+    f->words_left = bit_set(f->cb[4], 15) ? count : count * (f->bps >> 1);
+    f->last_addr  = f->mem_addr;
+    f->remaining  = f->words_left;
 
     /* Trace the DECODED command so a gate/log can see EXACTLY what the CPU
      * asked for. Until now only FLP-GO (the command-block address) was logged,
@@ -330,82 +809,96 @@ static void parse_command_block(nd_floppy_dma *f)
      *                b=disk address (LBA / sector), c=words to move.
      *   FLP-PHASE  : a=target ND memory word address, b=media byte position
      *                (LBA*bps), c=bytes/sector. */
-    FTRACE(f, ND_TRACE_FLP_COMMAND, command_word, disk_address, f->words_left);
-    FTRACE(f, ND_TRACE_FLP_PHASE, f->mem_addr, (uint32_t)f->position, bps);
+    FTRACE(f, ND_TRACE_FLP_COMMAND, command_word, f->sector, f->words_left);
+    FTRACE(f, ND_TRACE_FLP_PHASE, f->mem_addr, f->sector * f->bps, f->bps);
 
     f->status2 = (uint32_t)((uint32_t)f->unit << 8); /* selected unit bits 8-9 */
 
-    /* The previous command's errors were cleared by the GO (execute_floppy_go). */
+    /* The previous command's errors were cleared by the GO (command_begins). */
 
-    /* --- drive attached check (oracle IsDeviceAttached) ---------------- */
-    bool attached  = true;
-    bool read_only = false;
-    uint64_t disk_size = 0;   /* image size in bytes - READ_FORMAT geometry source */
-    if (f->store != NULL && f->store->dev != NULL && f->store->dev->info != NULL)
+    if (f->command == FLOPPY_FUNC_EXTENDED_STATUS)
     {
-        bool a = false, ro = false;
-        if (!f->store->dev->info(f->store->dev->ctx, f->unit, &disk_size, &ro, &a))
-            attached = false;   /* unknown unit == not attached */
-        else
+        start_extended_status(f);
+        return;
+    }
+    if (f->command == FLOPPY_FUNC_COPY_FLOPPY)
+    {
+        start_copy(f, command_word);
+        return;
+    }
+
+    /* In the order of the ROM: the format field (0A8DH), the start track (0AD9H),
+     * the command table (0ADCH), and then the drive. */
+    if ((format & 013u) == 3u || (format & 013u) == 012u)
+        error = FLOPPY_ERR_ILLEGAL_FORMAT;
+    else if (f->sector >= f->end_sector)
+        error = FLOPPY_ERR_TRACK_RANGE;
+    else
+        switch (f->command)
         {
-            attached  = a;
-            read_only = ro;
+        case FLOPPY_FUNC_READ_DATA:
+        case FLOPPY_FUNC_WRITE_DATA:
+        case FLOPPY_FUNC_FIND_EOF:
+        case FLOPPY_FUNC_WRITE_EOF:
+        case FLOPPY_FUNC_FORMAT_FLOPPY:
+        case FLOPPY_FUNC_READ_FORMAT:
+        case FLOPPY_FUNC_READ_DELETED:
+        case FLOPPY_FUNC_WRITE_DELETED:
+        case FLOPPY_FUNC_FORMAT_TRACK:
+        case FLOPPY_FUNC_CHECK_FLOPPY:
+            break;
+        case FLOPPY_FUNC_IDENTIFY:
+        case FLOPPY_FUNC_EXTENDED_STATUS:
+        case FLOPPY_FUNC_COPY_FLOPPY:
+        default:
+            error = FLOPPY_ERR_ILLEGAL_COMMAND;
+            break;
         }
-    }
-
-    if (!attached)
+    if (error == FLOPPY_ERR_OK && !drive_ready(f, f->unit, &size, &read_only))
+        error = FLOPPY_ERR_DRIVE_NOT_READY;
+    if (error != FLOPPY_ERR_OK)
     {
-        /* Not attached -> error 20 oct, ready + interrupt, no data movement. */
-        command_error(f, FLOPPY_ERR_DRIVE_NOT_READY, false);
+        command_error(f, error);
         begin_writeback(f);
         return;
     }
+    known = media_format(size, &media);
+    use_media(f, known ? media : format);
 
-    /* --- write-protect check for any write-type command ----------------- */
-    bool is_write_command =
-        f->command == FLOPPY_FUNC_WRITE_DATA    ||
-        f->command == FLOPPY_FUNC_WRITE_EOF     ||
-        f->command == FLOPPY_FUNC_WRITE_DELETED ||
-        f->command == FLOPPY_FUNC_FORMAT_FLOPPY ||
-        f->command == FLOPPY_FUNC_FORMAT_TRACK;
-    if (is_write_command && read_only)
-    {
-        /* Write to a write-protected diskette -> error 16 oct, no data. */
-        command_error(f, FLOPPY_ERR_WRITE_PROTECTED, false);
-        begin_writeback(f);
-        return;
-    }
-
-    /* --- dispatch: only READ_DATA / WRITE_DATA move real data ----------- */
-    if (f->command == FLOPPY_FUNC_READ_DATA && f->words_left > 0)
-    {
-        start_read_chunk(f);
-    }
-    else if (f->command == FLOPPY_FUNC_WRITE_DATA && f->words_left > 0)
-    {
-        start_write_chunk(f);
-    }
-    else if (f->command == FLOPPY_FUNC_READ_FORMAT)
+    if (f->command == FLOPPY_FUNC_READ_FORMAT)
     {
         /* READ_FORMAT: report the diskette geometry in STATUS WORD 2 (bits 0-3)
          * so the guest can learn the device limits. begin_writeback already
-         * DMAs f->status2 out as cb[7]. Derived from the image size, matching
-         * the C# oracle NDBusFloppyDMA.cs (authority) + nd100x. See
-         * read_format_bits() for the encoding and the "OUTSIDE DEVICE LIMITS"
-         * failure this fixes. status2 already holds the unit in bits 8-9. */
-        f->status2 |= read_format_bits(disk_size);
+         * DMAs f->status2 out as cb[7]. See read_format_bits() for the encoding
+         * and the "OUTSIDE DEVICE LIMITS" failure this fixes. It looks at the
+         * track of the command (0F4FH). */
+        if (known)
+            media = (uint16_t)((media & 4u) | format_of_track(f, f->unit, f->sector));
+        f->status2 |= media;
         begin_writeback(f);
+        return;
     }
-    else
+
+    if (read_only && (!reads_floppy(f) || f->command == FLOPPY_FUNC_WRITE_EOF))
     {
-        /* Every other function code (FindEOF, Format, Identify, ...) and any
-         * zero-length transfer: acknowledge with NO data movement, exactly like
-         * both references' stubbed commands. Never silently drop one - that
-         * would hang the guest awaiting an interrupt.
-         *
-         * TODO: autoload/streamer/test are not modelled here. Left as stubs. */
+        command_error(f, FLOPPY_ERR_WRITE_PROTECTED);
         begin_writeback(f);
+        return;
     }
+    if (f->command == FLOPPY_FUNC_FORMAT_FLOPPY || f->command == FLOPPY_FUNC_FORMAT_TRACK)
+    {
+        start_format(f, format, known, media);
+        return;
+    }
+
+    /* One side of a two-sided diskette may be asked for, not the other way. */
+    if (f->sides > f->media_sides)
+    {
+        command_error(f, FLOPPY_ERR_SINGLE_SIDED);
+        begin_writeback(f);
+        return;
+    }
+    next_block(f);
 }
 
 /* Build and DMA-write the 6-word status block (CB+6 .. CB+11). */
@@ -432,10 +925,14 @@ static void begin_writeback(nd_floppy_dma *f)
     FLP_UNLOCK(f, was);
 
     f->cb[7]  = (uint16_t)f->status2;                            /* FSTA2     */
-    f->cb[8]  = (uint16_t)((f->mem_addr >> 16) & 0xFFu);         /* LASMH     */
-    f->cb[9]  = (uint16_t)(f->mem_addr & 0xFFFFu);               /* LASML     */
-    f->cb[10] = (uint16_t)((f->words_done >> 16) & 0xFFu);       /* MREMW     */
-    f->cb[11] = (uint16_t)(f->words_done & 0xFFFFu);             /* LREMW     */
+    /* 085EH puts the command's own address and count here, 0665H what they have
+     * become when ND memory has been read or written. The upper byte of +10 stays
+     * the command's options. */
+    f->cb[8]  = (uint16_t)((f->last_addr >> 16) & 0xFFu);        /* LASMH     */
+    f->cb[9]  = (uint16_t)(f->last_addr & 0xFFFFu);              /* LASML     */
+    f->cb[10] = (uint16_t)((f->cb[4] & 0xFF00u) | ((f->remaining >> 16) & 0xFFu)); /* MREMW */
+    f->cb[11] = (uint16_t)(f->remaining & 0xFFFFu);              /* LREMW     */
+    copy_bytes(f->last_status, &f->cb[6], sizeof(f->last_status));
 
     f->dreq.dir         = ND_DMA_TO_MEMORY;
     f->dreq.mem_addr    = f->cb_addr + 6u;
@@ -457,11 +954,22 @@ static void floppy_dma_complete(void *requester, nd_dma_request *req)
     if (ended_by_clear(f))
         return;
 
-    /* A bus error on any DMA phase is a hard error: abort into the status
-     * write-back so the guest sees the failure (rather than hanging). */
-    if (req->error && f->phase != FLOPPY_PHASE_WRITEBACK)
+    /* An error on the bus ends the command; the status block then tells the guest
+     * (rather than hanging). A test ends as if nothing had been (1D52H, 1D94H). */
+    if (req->error && f->phase == FLOPPY_PHASE_FETCH_CB)
     {
-        command_error(f, FLOPPY_ERR_CRC, true);
+        /* Nothing in the block can be trusted, and the block cannot be written
+         * at an address that does not answer: only the registers can tell. */
+        fill_bytes(f->cb, 0, sizeof(f->cb));
+        f->last_addr = f->remaining = f->status2 = 0;
+        command_error(f, FLOPPY_ERR_BUS_COMMAND);
+        begin_writeback(f);
+        return;
+    }
+    if (req->error && (f->phase == FLOPPY_PHASE_DMA_TO_MEM || f->phase == FLOPPY_PHASE_DMA_FROM_MEM ||
+                       f->phase == FLOPPY_PHASE_EXT_STATUS))
+    {
+        command_error(f, FLOPPY_ERR_BUS_DATA);
         begin_writeback(f);
         return;
     }
@@ -474,37 +982,30 @@ static void floppy_dma_complete(void *requester, nd_dma_request *req)
         break;
 
     case FLOPPY_PHASE_DMA_TO_MEM:
-    {
-        /* One READ_DATA block reached ND memory. Advance and loop or finish. */
-        uint32_t n = chunk_words(f);
-        f->mem_addr  += n;
-        f->position  += (uint64_t)n * 2u;
-        f->words_left -= n;
-        f->words_done += n;
-
-        if (f->words_left > 0)
-            start_read_chunk(f);      /* next block: floppy -> block_buf */
-        else
-            begin_writeback(f);
+        words_moved(f);
+        block_done(f);
         break;
-    }
 
     case FLOPPY_PHASE_DMA_FROM_MEM:
-        /* One WRITE_DATA block came from ND memory into block_buf, as media
-         * bytes (nd_dma_media_store). Hand it to storage. */
-        {
-            uint32_t n = chunk_words(f);
-            f->sreq.op          = ND_STORAGE_WRITE_BLOCK;
-            f->sreq.unit        = f->unit;
-            f->sreq.position    = f->position;
-            f->sreq.buffer      = (uint8_t *)f->block_buf;
-            f->sreq.byte_count  = n * 2u;
-            f->sreq.requester   = f;
-            f->sreq.on_complete = floppy_storage_complete;
+        /* The block came from ND memory into block_buf, as media bytes
+         * (nd_dma_media_store). */
+        words_moved(f);
+        submit_sectors(f, ND_STORAGE_WRITE_BLOCK, f->unit);
+        break;
 
-            f->phase = FLOPPY_PHASE_STORAGE_WRITE;
-            nd_storage_submit(f->store, &f->sreq);
-        }
+    case FLOPPY_PHASE_EXT_STATUS:
+        begin_writeback(f);
+        break;
+
+    case FLOPPY_PHASE_TEST_FIELD:
+        if (req->error)
+            fill_bytes(f->cb, 0xFF, sizeof(f->cb));     /* what a bus nobody drives gives */
+        test_field(f);
+        break;
+
+    case FLOPPY_PHASE_TEST_TO_MEM:
+    case FLOPPY_PHASE_TEST_FROM_MEM:
+        test_moved(f, req->error);
         break;
 
     case FLOPPY_PHASE_WRITEBACK:
@@ -513,6 +1014,12 @@ static void floppy_dma_complete(void *requester, nd_dma_request *req)
         f->phase = FLOPPY_PHASE_IDLE;
         if (may_show(f))                /* else ready would mean a boot word */
         {
+            if (req->error)             /* 0703H-070AH: no way to tell but here */
+            {
+                f->hard_error = true;
+                f->error_code = FLOPPY_ERR_BUS_STATUS;
+            }
+            f->data_out           = status_word1(f);        /* 0719H-0721H */
             f->device_active      = false;
             f->ready_for_transfer = true;
             update_interrupt(f);
@@ -529,6 +1036,7 @@ static void floppy_dma_complete(void *requester, nd_dma_request *req)
 static void floppy_storage_complete(void *requester, nd_storage_request *req)
 {
     nd_floppy_dma *f = (nd_floppy_dma *)requester;
+    uint32_t was_locked;
 
     /* Result of the media/FAT access: how many bytes actually came back, and
      * whether it errored. Pairs with the STORAGE-submit above. */
@@ -544,24 +1052,20 @@ static void floppy_storage_complete(void *requester, nd_storage_request *req)
         if (req->error)
         {
             /* Media read fault -> CRC error (oracle: block==null => CRC). */
-            command_error(f, FLOPPY_ERR_CRC, false);
+            command_error(f, FLOPPY_ERR_CRC);
             begin_writeback(f);
             break;
         }
-        /* Raw media bytes are in block_buf; DMA them into ND memory, each word
-         * turned to host order on its way (nd_dma_media_fetch). */
-        {
-            uint32_t n = chunk_words(f);
-            f->dreq.dir         = ND_DMA_TO_MEMORY;
-            f->dreq.mem_addr    = f->mem_addr;
-            f->dreq.buffer      = f->block_buf;
-            f->dreq.word_count  = n;
-            f->dreq.requester   = f;
-            f->dreq.on_complete = floppy_dma_complete;
-
-            f->phase = FLOPPY_PHASE_DMA_TO_MEM;
-            submit_dma(f, nd_dma_media_fetch, NULL);
-        }
+        /* Raw media bytes are in block_buf. To ND memory, each word turned to host
+         * order on its way (nd_dma_media_fetch); back to a diskette; or nowhere. */
+        if (f->command == FLOPPY_FUNC_READ_DATA || f->command == FLOPPY_FUNC_READ_DELETED)
+            submit_words(f, ND_DMA_TO_MEMORY);
+        else if (f->command == FLOPPY_FUNC_COPY_FLOPPY)
+            submit_sectors(f, ND_STORAGE_WRITE_BLOCK, f->to_unit);
+        else if (f->command == FLOPPY_FUNC_WRITE_EOF)
+            submit_sectors(f, ND_STORAGE_WRITE_BLOCK, f->unit);
+        else
+            block_done(f);
         break;
 
     case FLOPPY_PHASE_BOOT_READ:
@@ -607,25 +1111,26 @@ static void floppy_storage_complete(void *requester, nd_storage_request *req)
     case FLOPPY_PHASE_STORAGE_WRITE:
         if (req->error)
         {
-            /* DIVERGENCE: nd100x C reports DRIVE_NOT_READY on a write fault;
-             * the C# oracle reports CRC_ERROR. Follow the C# oracle. */
-            command_error(f, FLOPPY_ERR_CRC, false);
+            const bool format = f->command == FLOPPY_FUNC_FORMAT_FLOPPY ||
+                                f->command == FLOPPY_FUNC_FORMAT_TRACK;
+
+            command_error(f, format ? FLOPPY_ERR_CANNOT_FORMAT : FLOPPY_ERR_CRC);
             begin_writeback(f);
             break;
         }
-        {
-            /* One block written. Advance and loop or finish. */
-            uint32_t n = chunk_words(f);
-            f->mem_addr  += n;
-            f->position  += (uint64_t)n * 2u;
-            f->words_left -= n;
-            f->words_done += n;
+        block_written(f);
+        break;
 
-            if (f->words_left > 0)
-                start_write_chunk(f);  /* next block: ND memory -> block_buf */
-            else
-                begin_writeback(f);
+    case FLOPPY_PHASE_TEST_STAGE:
+        if (!req->error && req->result == (int32_t)FLOPPY_Z80_BOOT_BYTES)
+        {
+            copy_bytes(&f->z80_ram[FLOPPY_Z80_BUFFER - FLOPPY_Z80_RAM_BASE], f->block_buf,
+                   FLOPPY_Z80_BOOT_BYTES);
+            was_locked = FLP_LOCK(f);
+            f->staged = !f->aborted;
+            FLP_UNLOCK(f, was_locked);
         }
+        run_test(f);
         break;
 
     default:
@@ -805,26 +1310,38 @@ static void boot_exit(nd_floppy_dma *f)
         f->boot_stale = true;
 }
 
-/* GO: latch the command-block pointer. tick() starts the FETCH_CB DMA read: the
- * DMA queue belongs to the disc side. */
-static void execute_floppy_go(nd_floppy_dma *f)
+/* A command or a test begins, if the card is free: no results of the one before,
+ * busy, not ready. (The real card's program is interrupted by a control word at
+ * any time; what comes of a command inside a command is not modelled.) */
+static bool command_begins(nd_floppy_dma *f)
 {
-    /* Single-command controller: ignore a new GO while one is in flight. */
-    if (f->go_pending || (f->phase != FLOPPY_PHASE_IDLE && !f->boot_stale && !f->aborted))
-        return;
+    if (f->go_pending || f->test_pending ||
+        (f->phase != FLOPPY_PHASE_IDLE && !f->boot_stale && !f->aborted))
+        return false;
 
-    f->cb_addr = f->pointer_lo | (f->pointer_hi << 16);
-    FTRACE(f, ND_TRACE_FLP_GO, f->cb_addr, 0, 0);
-
-    /* Fresh command: clear prior result flags and go busy / not-ready. */
     f->error_code          = FLOPPY_ERR_OK;
     f->hard_error          = false;
     f->deleted_record      = false;
     f->retry_on_controller = false;
     f->device_active       = true;
     f->ready_for_transfer  = false;
+    f->watchdog            = false;     /* it takes the card out of test 1 */
     update_interrupt(f);
-    f->go_pending          = true;
+    return true;
+}
+
+/* GO: latch the command-block pointer. tick() starts the FETCH_CB DMA read: the
+ * DMA queue belongs to the disc side. */
+static void execute_floppy_go(nd_floppy_dma *f, uint16_t control)
+{
+    if (!command_begins(f))
+        return;
+
+    f->control = control;
+    f->cb_addr = f->pointer_lo | (f->pointer_hi << 16);
+    FTRACE(f, ND_TRACE_FLP_GO, f->cb_addr, 0, 0);
+
+    f->go_pending = true;
 }
 
 /* The command block of the GO that waited. */
@@ -838,6 +1355,348 @@ static void start_fetch(nd_floppy_dma *f)
     f->dreq.on_complete = floppy_dma_complete;
 
     submit_dma(f, NULL, NULL);
+}
+
+/* --- test mode ----------------------------------------------------------- *
+ *
+ * Control word bit 3 with a GO: bits 9-15 are the number of one of 26 tests in
+ * the ROM (1CDCH, table 1CFBH), and the pointer registers hold its parameters:
+ * POL and POM (bits 0-7 and 8-15), POH (bits 16-23). DLO and DHI, which IOX +0
+ * reads, are cleared first and hold the answer afterwards. A test tells of no
+ * error but the two that stop the card's program (test_error_end). ND's boot
+ * diskettes use test 14, and the TPE program FLOPPY-STREAMER nearly all.
+ * As nd100x's execute_test, except where it says so. */
+
+/* The first 128 bytes of ROM 34300G, for the tests that read it: FLOPPY-STREAMER
+ * tells the program's version by 0060H and 0061H. The rest is not held here and
+ * reads 0. */
+static const uint8_t Z80_ROM_HEAD[0x80] = {
+    0xDB, 0x61, 0x3E, 0x01, 0xD3, 0x74, 0x18, 0x33, 0xD7, 0x21, 0x00, 0x00, 0x39, 0xC3, 0xF8, 0x1E,
+    0xE3, 0xD5, 0xC5, 0xF5, 0xDD, 0xE5, 0xE5, 0xC9, 0xE1, 0xDD, 0xE1, 0xF1, 0xC1, 0xD1, 0xE3, 0xC9,
+    0xF3, 0xD5, 0x1E, 0x01, 0x16, 0x03, 0x18, 0x38, 0xF3, 0xD5, 0x1E, 0xC5, 0x16, 0x01, 0x18, 0x30,
+    0xE5, 0x21, 0x10, 0x00, 0xE3, 0xED, 0x4D, 0x9B, 0xC3, 0xAE, 0x1E, 0x3E, 0x02, 0xD3, 0x70, 0x3E,
+    0x08, 0xD3, 0x54, 0xAF, 0x67, 0xD3, 0x55, 0xD3, 0x56, 0x18, 0x3B, 0xF5, 0x78, 0x06, 0x00, 0xCD,
+    0x57, 0x00, 0x3D, 0x20, 0xFA, 0xF1, 0xC9, 0xED, 0x4F, 0xED, 0x4F, 0x00, 0x00, 0x10, 0xF8, 0xC9,
+    0xED, 0x59, 0xED, 0x51, 0xD1, 0xC9, 0xF5, 0xE5, 0x21, 0xAA, 0x20, 0x35, 0xE1, 0x28, 0x03, 0xF1,
+    0xED, 0x45, 0xF1, 0xC3, 0xB0, 0x1E, 0x0C, 0x03, 0xBD, 0x18, 0x0F, 0x0D, 0x88, 0x05, 0x4A, 0x0C,
+};
+
+static uint8_t z80_byte(const nd_floppy_dma *f, uint16_t address)
+{
+    if (address < sizeof(Z80_ROM_HEAD))
+        return Z80_ROM_HEAD[address];
+    if (address < FLOPPY_Z80_RAM_BASE)
+        return 0;
+    if (address < FLOPPY_Z80_RAM_BASE + FLOPPY_Z80_RAM_SIZE)
+        return f->z80_ram[address - FLOPPY_Z80_RAM_BASE];
+    return 0xFFu;       /* no memory: ND-11.021.1 sec 3.10, error 25 (nd100x: 0) */
+}
+
+static void z80_put(nd_floppy_dma *f, uint16_t address, uint8_t value)
+{
+    if (address >= FLOPPY_Z80_RAM_BASE && address < FLOPPY_Z80_RAM_BASE + FLOPPY_Z80_RAM_SIZE)
+        f->z80_ram[address - FLOPPY_Z80_RAM_BASE] = value;
+}
+
+/* Test 1 has kept the card stopped for as long as its watchdog lets it. */
+ND_UNLOCKED_LOOK static bool watchdog_ends(const nd_floppy_dma *f)
+{
+    return nd_hal_now(f->base.hal, f->base.ctx, &f->calls) - f->watchdog_from >=
+           FLOPPY_WATCHDOG_TICKS;
+}
+
+/* The two errors that start the card's program again (1FA7H): 25, it ran into
+ * memory that is not there, and 26, the watchdog. With the bus side kept out. */
+static void test_error_end(nd_floppy_dma *f, uint8_t code)
+{
+    f->error_code         = code;
+    f->device_active      = false;
+    f->ready_for_transfer = true;
+    f->data_out           = status_word1(f);
+    update_interrupt(f);
+}
+
+/* The test is done, this is its answer. */
+static void test_end(nd_floppy_dma *f, uint16_t answer)
+{
+    const uint32_t was = FLP_LOCK(f);
+
+    f->phase = FLOPPY_PHASE_IDLE;
+    if (f->aborted)
+    {
+        f->aborted = false;             /* cleared meanwhile: it shows nowhere */
+    }
+    else if (may_show(f))
+    {
+        f->data_out           = answer;
+        f->device_active      = false;
+        f->ready_for_transfer = true;
+        update_interrupt(f);
+    }
+    FLP_UNLOCK(f, was);
+}
+
+/* Tests 9, 10, 13 and 14: the next words between the card's RAM and ND memory. */
+static void test_move(nd_floppy_dma *f, bool to_memory)
+{
+    uint8_t *bytes = (uint8_t *)f->block_buf;
+    uint32_t i;
+
+    if (f->words_left == 0u)
+    {
+        test_end(f, 0);
+        return;
+    }
+    f->chunk = (f->words_left < ND_DMA_MAX_WORDS) ? f->words_left : ND_DMA_MAX_WORDS;
+    if (to_memory)
+        for (i = 0; i < f->chunk * 2u; i++)
+            bytes[i] = z80_byte(f, (uint16_t)(f->z80_at + i));
+
+    f->dreq.dir         = to_memory ? ND_DMA_TO_MEMORY : ND_DMA_FROM_MEMORY;
+    f->dreq.mem_addr    = f->mem_addr;
+    f->dreq.buffer      = f->block_buf;
+    f->dreq.word_count  = f->chunk;
+    f->dreq.requester   = f;
+    f->dreq.on_complete = floppy_dma_complete;
+    f->phase = to_memory ? FLOPPY_PHASE_TEST_TO_MEM : FLOPPY_PHASE_TEST_FROM_MEM;
+    submit_dma(f, to_memory ? nd_dma_media_fetch : NULL, to_memory ? NULL : nd_dma_media_store);
+}
+
+static void test_moved(nd_floppy_dma *f, bool error)
+{
+    const bool     to_memory = f->phase == FLOPPY_PHASE_TEST_TO_MEM;
+    const uint8_t *bytes     = (const uint8_t *)f->block_buf;
+    uint32_t       i;
+
+    if (!to_memory && !error)
+        for (i = 0; i < f->chunk * 2u; i++)
+            z80_put(f, (uint16_t)(f->z80_at + i), bytes[i]);
+    f->z80_at      = (uint16_t)(f->z80_at + f->chunk * 2u);
+    f->mem_addr   += f->chunk;
+    f->words_left  = error ? 0u : f->words_left - f->chunk;
+    test_move(f, to_memory);
+}
+
+/* Tests 13 and 14 have three words in ND memory (1E1AH): ND-100 address (in the
+ * first 64 K), Z80 address, and the number of bytes; 0 is 64 K. Half words are
+ * not moved (05B5H). */
+static void test_field(nd_floppy_dma *f)
+{
+    f->mem_addr   = f->cb[0];
+    f->z80_at     = f->cb[1];
+    f->words_left = (f->cb[2] == 0u) ? 0x8000u : f->cb[2] / 2u;
+    test_move(f, f->test_number == 14u);
+}
+
+/* Test 24: a command to the floppy controller chip. There is none here; the ones
+ * that move the heads (type I) move the track register, and the status byte is
+ * the chip's for them (WD1797 data sheet: 2 track 0, 6 write protect, 7 not
+ * ready). Others answer status 0. */
+static uint16_t test_fdc(nd_floppy_dma *f, uint8_t command, uint8_t data)
+{
+    uint8_t  status = 0;
+    uint64_t size;
+    bool     read_only;
+
+    if ((command & 0x80u) == 0u)
+    {
+        const bool update = (command & 0x10u) != 0u;
+
+        switch (command >> 5)
+        {
+        case 0:                                         /* restore, seek */
+            f->fdc_track = update ? data : 0u;
+            break;
+        case 2:                                         /* step in */
+            if (update && f->fdc_track < 0xFFu)
+                f->fdc_track++;
+            break;
+        case 3:                                         /* step out */
+            if (update && f->fdc_track > 0u)
+                f->fdc_track--;
+            break;
+        default:                                        /* step: which way is not kept */
+            break;
+        }
+        if (f->fdc_track == 0u)
+            status |= 0x04u;
+        if (!drive_ready(f, f->unit, &size, &read_only))
+            status |= 0x80u;
+        else if (read_only)
+            status |= 0x40u;
+    }
+    return (uint16_t)(((uint32_t)f->fdc_track << 8) | status);
+}
+
+/* Drive number of a drive select byte, one bit for each (0B2CH). */
+static uint8_t selected_unit(uint8_t fdvsel)
+{
+    uint8_t u;
+
+    for (u = 0; u < 4u; u++)
+        if ((fdvsel & (1u << u)) != 0u)
+            return u;
+    return 0;
+}
+
+static void run_test(nd_floppy_dma *f)
+{
+    const uint16_t word = (uint16_t)f->test_pointer;                /* POM, POL */
+    const uint8_t  pol  = (uint8_t)word;
+    const uint8_t  pom  = (uint8_t)(word >> 8);
+    const uint8_t  poh  = (uint8_t)(f->test_pointer >> 16);
+    uint16_t       answer = 0;
+    uint32_t       i, was;
+
+    switch (f->test_number)
+    {
+    case 1:                             /* 1D15H: stop, until the watchdog */
+        was = FLP_LOCK(f);
+        f->phase = FLOPPY_PHASE_IDLE;
+        if (f->aborted)
+            f->aborted = false;
+        else if (may_show(f) && !f->go_pending && !f->test_pending)
+        {
+            f->watchdog      = true;
+            f->watchdog_from = nd_hal_now(f->base.hal, f->base.ctx, &f->calls);
+        }
+        FLP_UNLOCK(f, was);
+        return;
+
+    case 2:                             /* 1D2AH: POM and POL */
+        answer = word;
+        break;
+    case 3:                             /* 1D2EH: POH */
+        answer = poh;
+        break;
+    case 4:                             /* 1D32H: POH into the RAM */
+        z80_put(f, word, poh);
+        break;
+    case 5:                             /* 1D35H: a byte of the memory */
+        answer = z80_byte(f, word);
+        break;
+    case 6:                             /* 1D38H: the first address above the RAM */
+        answer = (uint16_t)(FLOPPY_Z80_RAM_BASE + FLOPPY_Z80_RAM_SIZE);
+        break;
+
+    case 9:                             /* 1D4CH: 128 bytes to ND memory */
+    case 10:                            /* 1D54H: and from it */
+        /* The address is made at 1E78H. For even blocks it is 100H more than
+         * the manual's formula gives. */
+        f->z80_at     = (uint16_t)(FLOPPY_Z80_RAM_BASE + ((uint32_t)(poh >> 1) << 8) +
+                                   ((poh & 1u) ? 0u : 0x80u));
+        f->mem_addr   = word;
+        f->words_left = 64u;
+        test_move(f, f->test_number == 9u);
+        return;
+
+    case 11:                            /* 1D5CH: compare two blocks of 128 bytes */
+        /* What is left of the count when the compare stops it: 127 for a
+         * difference in the first byte (nd100x, inferred from LDIR). */
+        for (i = 0; i < 128u; i++)
+            if (z80_byte(f, (uint16_t)(word + i)) != z80_byte(f, (uint16_t)(word + 128u + i)))
+            {
+                answer = (uint16_t)(127u - i);
+                break;
+            }
+        break;
+
+    case 13:                            /* 1D9AH: load the RAM from ND memory */
+    case 14:                            /* 1DA2H: and back */
+        f->dreq.dir         = ND_DMA_FROM_MEMORY;
+        f->dreq.mem_addr    = f->test_pointer;
+        f->dreq.buffer      = f->cb;
+        f->dreq.word_count  = 3u;
+        f->dreq.requester   = f;
+        f->dreq.on_complete = floppy_dma_complete;
+        f->phase = FLOPPY_PHASE_TEST_FIELD;
+        submit_dma(f, NULL, NULL);
+        return;
+
+    case 15:                            /* 1DAFH: start a program in the RAM */
+        /* There is no Z80 here. One thing is known without: an FFH, which memory
+         * that is not there reads as, is RST 38H = error 25 (0038H). */
+        if (z80_byte(f, word) == 0xFFu)
+        {
+            was = FLP_LOCK(f);
+            f->phase = FLOPPY_PHASE_IDLE;
+            if (f->aborted)
+                f->aborted = false;
+            else if (may_show(f))
+                test_error_end(f, FLOPPY_ERR_OUT_OF_RANGE_MP);
+            FLP_UNLOCK(f, was);
+            return;
+        }
+        break;
+
+    case 16:                            /* 1DB1H: a sector write cut short */
+        mark_set(f, FLOPPY_ERR_CRC, selected_unit(poh), pom, 0, pol);
+        break;
+    case 17:                            /* 1DC0H: a track with nothing on it */
+        mark_set(f, FLOPPY_ERR_TRACK_NOT_FOUND, selected_unit(poh), pom, 0, 0);
+        break;
+    case 18:                            /* 1DCDH: a track write cut short; which */
+        /* sector it hits depends on where the index hole is (nd100x: the first) */
+        mark_set(f, FLOPPY_ERR_SECTOR_NOT_FOUND, selected_unit(poh), pom, 0, 1);
+        break;
+
+    case 22:                            /* 1E07H: set the stack pointer */
+        was = FLP_LOCK(f);
+        if (!f->aborted)
+            f->z80_sp = word;
+        FLP_UNLOCK(f, was);
+        break;
+    case 23:                            /* 1D24H: read it */
+        answer = f->z80_sp;
+        break;
+    case 24:
+        answer = test_fdc(f, pol, poh);
+        break;
+
+    default:
+        /* 0 does nothing (1D94H). 7 and 8 write and read the ports of the Z80, 12
+         * and 20 its display, 19 taps the drive select, 21 and 25 are for its own
+         * RAM test: nothing of that is here. Above 25 the ROM jumps into the
+         * middle of code (1CF0H). */
+        break;
+    }
+    test_end(f, answer);
+}
+
+/* A test begins (disc side). One that touches the RAM wants the boot block in it. */
+static void start_test(nd_floppy_dma *f)
+{
+    const uint8_t  t      = f->test_number;
+    const bool     memory = t == 4u || t == 5u || (t >= 9u && t <= 11u) || (t >= 13u && t <= 15u);
+    const uint32_t was    = FLP_LOCK(f);
+    const bool     staged = f->staged;
+
+    FLP_UNLOCK(f, was);
+    forget_old_diskettes(f);
+    if (!memory || staged)
+    {
+        run_test(f);
+        return;
+    }
+    f->sreq.op          = ND_STORAGE_READ_BLOCK;
+    f->sreq.unit        = 0;
+    f->sreq.position    = 0;
+    f->sreq.buffer      = (uint8_t *)f->block_buf;
+    f->sreq.byte_count  = FLOPPY_Z80_BOOT_BYTES;
+    f->sreq.requester   = f;
+    f->sreq.on_complete = floppy_storage_complete;
+    nd_storage_submit(f->store, &f->sreq);
+}
+
+/* Control word bits 3 and 8. */
+static void execute_test_go(nd_floppy_dma *f, uint8_t number)
+{
+    if (!command_begins(f))
+        return;
+    f->test_number  = (uint8_t)(number & 0x7Fu);
+    f->test_pointer = ((f->pointer_hi & 0xFFu) << 16) | (f->pointer_lo & 0xFFFFu);
+    f->data_out     = 0;                /* 1CE3H-1CE6H */
+    f->test_pending = true;
 }
 
 /* --- device vtable ----------------------------------------------------- */
@@ -881,10 +1740,9 @@ static void floppy_reset(nd_device *dev)
         f->boot_stale = false;
         f->aborted    = false;
         f->cb_addr    = 0;
+        f->control    = 0;
         f->mem_addr   = 0;
-        f->position   = 0;
         f->words_left = 0;
-        f->words_done = 0;
         f->status2    = 0;
     }
 
@@ -897,8 +1755,14 @@ static void floppy_reset(nd_device *dev)
     f->boot_pos    = 0;
     f->boot_served = 0;
 
-    f->go_pending  = false;
-    f->boot_refill = false;
+    f->go_pending   = false;
+    f->boot_refill  = false;
+    f->test_pending = false;
+    f->watchdog     = false;
+    f->staged       = false;
+    f->z80_sp       = 0;
+    f->fdc_track    = 0;
+    f->data_out     = 0x0008u;          /* 003FH-0045H; the RAM is not cleared */
 
     nd_device_clear_interrupt(dev, dev->int_level);
 }
@@ -911,6 +1775,13 @@ static uint16_t floppy_tick(nd_device *dev)
     nd_floppy_dma  *f     = (nd_floppy_dma *)dev;
     nd_floppy_phase begin = FLOPPY_PHASE_IDLE;
     const uint32_t  was   = FLP_LOCK(f);
+
+    f->calls++;
+    if (f->watchdog && watchdog_ends(f))
+    {
+        f->watchdog = false;
+        test_error_end(f, FLOPPY_ERR_TIMEOUT);
+    }
 
     /* Given up by a master clear, and no request left whose completion would say
      * so (a consumer may empty the queues itself): the card is free now. */
@@ -933,6 +1804,11 @@ static uint16_t floppy_tick(nd_device *dev)
             f->boot_refill = false;
             begin = FLOPPY_PHASE_BOOT_READ;
         }
+        else if (f->test_pending)
+        {
+            f->test_pending = false;
+            begin = FLOPPY_PHASE_TEST_STAGE;
+        }
         f->phase = begin;
     }
     FLP_UNLOCK(f, was);
@@ -941,6 +1817,8 @@ static uint16_t floppy_tick(nd_device *dev)
         start_fetch(f);
     else if (begin == FLOPPY_PHASE_BOOT_READ)
         boot_start_read(f);
+    else if (begin == FLOPPY_PHASE_TEST_STAGE)
+        start_test(f);
     return nd_look_16(&dev->interrupt_bits);
 }
 
@@ -949,7 +1827,8 @@ ND_UNLOCKED_LOOK bool nd_floppy_dma_has_work(const nd_floppy_dma *f)
     if (f == NULL)
         return false;
     if (f->phase == FLOPPY_PHASE_IDLE)
-        return f->go_pending || f->boot_refill;
+        return f->go_pending || f->boot_refill || f->test_pending ||
+               (f->watchdog && watchdog_ends(f));
     return (f->aborted || f->boot_stale) && !f->dreq._queued && !f->sreq._queued;
 }
 
@@ -974,9 +1853,9 @@ static uint16_t floppy_read_reg(nd_floppy_dma *f, nd_device *dev, uint32_t addre
             return w;
         }
 
-        /* TODO: real read-data semantics unknown. Both references return a
-         * constant 0x1 (at least lets SINTRAN "enter-directory" work). */
-        return 0x1u;
+        /* Status word 1 after a command, a test's answer after a test. ND's
+         * FLOPPY-STREAMER test program reads it. */
+        return f->data_out;
 
     case REG_READ_STATUS1:
     case REG_READ_STATUS2:
@@ -1019,13 +1898,24 @@ static void floppy_write(nd_device *dev, uint32_t address, uint16_t value)
 
         if (bit_set(value, CTL_DEVICE_CLEAR))
         {
-            /* Weak device clear: deselect the drive and preset ready. It also
-             * ABORTS autoload - the boot byte server is a mode, and device
-             * clear is how the CPU (or a driver taking the card over after a
-             * boot) gets out of it. Same rule as the controller Verilog. */
+            /* Starts the card's program again (003BH): what it was doing is given
+             * up, as by a master clear, but the registers say ready. Its RAM
+             * keeps what is in it. Autoload is a mode, and ends here too. */
             boot_exit(f);
-            f->selected_drive     = -1;
-            f->ready_for_transfer = true;
+            if (f->phase != FLOPPY_PHASE_IDLE && f->phase != FLOPPY_PHASE_BOOT_READ)
+                f->aborted = true;
+            f->go_pending          = false;
+            f->test_pending        = false;
+            f->watchdog            = false;
+            f->error_code          = FLOPPY_ERR_OK;
+            f->hard_error          = false;
+            f->deleted_record      = false;
+            f->retry_on_controller = false;
+            f->z80_sp              = 0;
+            f->data_out            = 0x0008u;
+            f->selected_drive      = -1;
+            f->device_active       = false;
+            f->ready_for_transfer  = true;
         }
 
         /* First interrupt evaluation, from the enable + device-clear state. */
@@ -1040,7 +1930,10 @@ static void floppy_write(nd_device *dev, uint32_t address, uint16_t value)
         {
             if (bit_set(value, CTL_TEST_MODE))
             {
-                /* TODO: test mode not modelled (see 3027 manual p.16). */
+                /* A command in memory it is not: the pointer registers hold the
+                 * test's parameters. */
+                boot_exit(f);
+                execute_test_go(f, (uint8_t)(value >> 9));
             }
             else if (bit_set(value, CTL_ENABLE_STREAMER))
             {
@@ -1050,7 +1943,7 @@ static void floppy_write(nd_device *dev, uint32_t address, uint16_t value)
             {
                 /* An ordinary command takes the card out of boot mode too. */
                 boot_exit(f);
-                execute_floppy_go(f);
+                execute_floppy_go(f, value);
             }
         }
         break;
@@ -1098,6 +1991,17 @@ static const nd_device_vt FLOPPY_VT = {
     floppy_ident
 };
 
+void nd_floppy_dma_new_diskette(nd_floppy_dma *f, uint8_t unit)
+{
+    uint32_t was;
+
+    if (f == NULL || unit > 3u)
+        return;
+    was = FLP_LOCK(f);
+    f->new_diskettes |= (uint8_t)(1u << unit);
+    FLP_UNLOCK(f, was);
+}
+
 bool nd_floppy_dma_init(nd_floppy_dma *f,
                         uint8_t thumbwheel,
                         const nd_bus_hal *hal,
@@ -1142,6 +2046,14 @@ bool nd_floppy_dma_init(nd_floppy_dma *f,
      * memory may hold anything, so say it here: no request is queued yet. */
     f->dreq._queued = false;
     f->sreq._queued = false;
+
+    fill_bytes(f->marks, 0, sizeof(f->marks));
+    fill_bytes(f->track_format, 0, sizeof(f->track_format));
+    f->new_diskettes = 0;
+    fill_bytes(f->z80_ram, 0, sizeof(f->z80_ram));
+    fill_bytes(f->last_status, 0, sizeof(f->last_status));
+    f->calls = 0;
+    f->unit  = 0;
 
     f->phase = FLOPPY_PHASE_IDLE;       /* nothing under way for the reset to give up */
     floppy_reset(&f->base);

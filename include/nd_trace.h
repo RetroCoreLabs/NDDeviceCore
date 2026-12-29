@@ -66,6 +66,7 @@ typedef enum
     ND_TRACE_FLP_GO        = 0x0203, /**< a=command-block address            */
     ND_TRACE_FLP_COMMAND   = 0x0204, /**< a=function, b=unit, c=word count   */
     ND_TRACE_FLP_PHASE     = 0x0205, /**< a=new phase, b=words left          */
+    ND_TRACE_FLP_MARK_FULL = 0x0207, /**< a=mark not kept, b=unit, c=sector    */
     ND_TRACE_FLP_DONE      = 0x0206, /**< a=words moved, b=error code        */
 
     /* autoload (`1560&`) byte server - see
