@@ -130,12 +130,36 @@ static void fk_irq_set(void *ctx, uint16_t level, bool active)
     b->irq_last_active = active;
 }
 
+/* The bus side comes in where the disc side lets it (nd_bus_hal.lock). */
+static int  g_lock_depth;
+static void (*g_bus_hook)(void) = NULL;
+
+static uint32_t fk_lock(void *ctx)
+{
+    (void)ctx;
+    return (uint32_t)g_lock_depth++;
+}
+
+static void fk_unlock(void *ctx, uint32_t was)
+{
+    (void)ctx;
+    g_lock_depth = (int)was;
+    if (was == 0u && g_bus_hook != NULL)
+    {
+        g_lock_depth = 1;
+        g_bus_hook();
+        g_lock_depth = 0;
+    }
+}
+
 static const nd_bus_hal FAKE_HAL = {
     .irq_set   = fk_irq_set,
     .dma_start = fk_dma_start,
     .dma_poll  = fk_dma_poll,
     .dma_busy  = fk_dma_busy,
-    .ticks     = NULL
+    .ticks     = NULL,
+    .lock      = fk_lock,
+    .unlock    = fk_unlock
 };
 
 /* --- Fake floppy image (block backend), from test_storage.c ------------- */
@@ -143,6 +167,7 @@ static const nd_bus_hal FAKE_HAL = {
 #define MEDIA_BYTES 16384
 #define UNITS       2
 #define ST_LATENCY  2
+static int g_st_latency = ST_LATENCY;   /* a test may have a slow disc */
 
 typedef struct
 {
@@ -153,22 +178,24 @@ typedef struct
 
     bool     pending;
     int      latency;
+    nd_storage_request at_start;    /* as LOKI's: the request is copied at start() */
 } fake_store;
 
 static bool fs_start(void *ctx, nd_storage_request *req)
 {
     fake_store *s = (fake_store *)ctx;
-    (void)req;
     if (s->pending)
         return false;
     s->pending = true;
-    s->latency = ST_LATENCY;
+    s->at_start = *req;
+    s->latency = g_st_latency;
     return true;
 }
 
-static bool fs_poll(void *ctx, nd_storage_request *req)
+static bool fs_poll(void *ctx, nd_storage_request *out)
 {
     fake_store *s = (fake_store *)ctx;
+    nd_storage_request *req = &s->at_start;
     if (!s->pending)
         return false;
     if (--s->latency > 0)
@@ -178,8 +205,8 @@ static bool fs_poll(void *ctx, nd_storage_request *req)
 
     if (req->unit >= UNITS || !s->attached[req->unit])
     {
-        req->error  = true;
-        req->result = -1;
+        out->error  = true;
+        out->result = -1;
         return true;
     }
 
@@ -216,6 +243,8 @@ static bool fs_poll(void *ctx, nd_storage_request *req)
         req->result = (int32_t)req->byte_count;
         break;
     }
+    out->error  = req->error;
+    out->result = req->result;
     return true;
 }
 
@@ -298,7 +327,7 @@ static void rig_init(rig *r, uint8_t thumbwheel)
 static void rig_run(rig *r)
 {
     int guard = 0;
-    while ((r->flp.phase != FLOPPY_PHASE_IDLE ||
+    while ((!nd_floppy_dma_idle(&r->flp) ||
             !nd_dma_engine_idle(&r->eng) ||
             !nd_storage_queue_idle(&r->queue)) &&
            guard < 2000000)
@@ -977,6 +1006,111 @@ static void test_trace_seam(void)
     g_checks++;   /* the loop above is one assertion */
 }
 
+/* A status read at every place where the bus side can come in, from the GO to the
+ * end: ready must not show before the status block is in ND memory. */
+static rig     *g_brk;
+static unsigned g_brk_reads, g_brk_bad, g_brk_at, g_brk_seen;
+
+static void read_status_hook(void)
+{
+    const uint16_t st = rreg(g_brk, R_STATUS1);
+
+    g_brk_reads++;
+    if ((st & 010u) != 0u && g_brk->bus.ram[100 + 6] == 0u)
+        g_brk_bad++;
+    if (((st >> 2) & 1u) == ((st >> 3) & 1u))       /* active or ready, never both or none */
+        g_brk_bad++;
+}
+
+/* Autoload: at one place the CPU clears the card and starts autoload again. */
+static void boot_again_hook(void)
+{
+    if (g_brk_seen++ != g_brk_at)
+        return;
+    wreg(g_brk, R_CONTROL, CW_DEV_CLEAR);
+    wreg(g_brk, R_CONTROL, CW_AUTOLOAD);
+}
+
+/* ... or clears it and gives an ordinary command. */
+static void boot_then_go_hook(void)
+{
+    if (g_brk_seen++ != g_brk_at)
+        return;
+    wreg(g_brk, R_CONTROL, CW_DEV_CLEAR);
+    program_go(g_brk, 100, CW_INT_ENABLE);
+}
+
+static void test_bus_side_in_between(void)
+{
+    static rig r;
+    unsigned i, places = 0;
+
+    printf("test_bus_side_in_between\n");
+    rig_init(&r, 0);
+    put_command_block(&r, 100, FLOPPY_FUNC_READ_DATA, 0, 0, 0, 2000, 1500);
+    program_go(&r, 100, CW_INT_ENABLE);
+    g_brk = &r; g_brk_reads = 0; g_brk_bad = 0;
+    g_bus_hook = read_status_hook;
+    rig_run(&r);
+    g_bus_hook = NULL;
+    CHECK(g_brk_reads > 1000u, "status was read all the way");
+    CHECK_EQ(g_brk_bad, 0, "busy until the status block is in memory, then ready");
+
+    for (g_brk_at = 0; ; g_brk_at++)
+    {
+        unsigned wrong = 0;
+
+        rig_init(&r, 0);
+        for (i = 0; i < 2048u; i++)
+            r.store.media[0][i] = (uint8_t)(i * 5u + 1u);
+        wreg(&r, R_CONTROL, CW_AUTOLOAD);
+        g_brk_seen = 0;
+        g_bus_hook = boot_again_hook;
+        rig_run(&r);
+        g_bus_hook = NULL;
+        if (g_brk_seen <= g_brk_at)
+            break;
+        places++;
+        for (i = 0; i < 600u; i++)                  /* over the end of a chunk */
+        {
+            if (!(rreg(&r, R_STATUS1) & 010u) ||
+                rreg(&r, R_READDATA) != (uint16_t)(((uint8_t)(2u * i * 5u + 1u) << 8) |
+                                                   (uint8_t)((2u * i + 1u) * 5u + 1u)))
+                wrong++;
+            wreg(&r, R_CONTROL, CW_AUTOLOAD);
+            rig_run(&r);
+        }
+        CHECK_EQ(wrong, 0, "autoload started again gives the stream from its start");
+    }
+    g_st_latency = 500;     /* the old read is still under way when the command wants its own */
+    for (g_brk_at = 0; ; g_brk_at++)
+    {
+        unsigned wrong = 0;
+
+        rig_init(&r, 0);
+        for (i = 0; i < 2048u; i++)
+            r.store.media[0][i] = (uint8_t)(i * 5u + (i >> 9) + 1u);
+        put_command_block(&r, 100, FLOPPY_FUNC_READ_DATA, 0, 0, 1, 2000, 512);  /* from byte 512 */
+        wreg(&r, R_CONTROL, CW_AUTOLOAD);
+        g_brk_seen = 0;
+        g_bus_hook = boot_then_go_hook;
+        rig_run(&r);
+        g_bus_hook = NULL;
+        if (g_brk_seen <= g_brk_at)
+            break;
+        places++;
+        for (i = 0; i < 512u; i++)
+            if (r.bus.ram[2000u + i] != (uint16_t)(((uint8_t)((512u + 2u * i) * 5u + ((512u + 2u * i) >> 9) + 1u) << 8) |
+                                                   (uint8_t)((512u + 2u * i + 1u) * 5u + ((512u + 2u * i + 1u) >> 9) + 1u)))
+                wrong++;
+        CHECK(wrong == 0u && (rreg(&r, R_STATUS1) & 034u) == 010u &&
+              r.dev->interrupt_bits == (1u << 11), "a command in the middle of autoload runs");
+    }
+    g_st_latency = ST_LATENCY;
+    printf("  %u places\n", places);
+    CHECK(places >= 4u, "there were places to break in");
+}
+
 int main(void)
 {
     printf("=== NDDeviceCore: FLOPPY DMA (3112) ===\n");
@@ -999,6 +1133,7 @@ int main(void)
     test_autoload_no_media();
     test_autoload_device_clear_exits();
     test_trace_seam();
+    test_bus_side_in_between();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");

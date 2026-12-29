@@ -29,6 +29,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>   /* NULL only */
 
 #include "nd_trace.h"
 
@@ -103,7 +104,35 @@ typedef struct nd_bus_hal
      * without either one leaking into the portable code.
      */
     nd_trace_fn trace;
+
+    /**
+     * Keep the bus side out for a few instructions. OPTIONAL - both NULL where
+     * one thread does everything (the sim, most tests).
+     *
+     * On the RP2350 the bus side - a device's read(), write() and ident(), and
+     * the words of a DMA transfer - runs in an interrupt, which may come at any
+     * point of the disc side: tick() and the completion callbacks. The disc side
+     * takes this lock where it changes something a register read shows, or
+     * something a register write changes too. The ND-100 waits for as long as it
+     * is held, so: a fixed handful of stores, never a loop over data, never a
+     * call to the storage. The bus side needs no lock, nothing interrupts it.
+     *
+     * @return what unlock has to be given back (locks may be nested).
+     */
+    uint32_t (*lock)(void *ctx);
+    void     (*unlock)(void *ctx, uint32_t was);
 } nd_bus_hal;
+
+static inline uint32_t nd_hal_lock(const nd_bus_hal *hal, void *ctx)
+{
+    return (hal != NULL && hal->lock != NULL) ? hal->lock(ctx) : 0u;
+}
+
+static inline void nd_hal_unlock(const nd_bus_hal *hal, void *ctx, uint32_t was)
+{
+    if (hal != NULL && hal->unlock != NULL)
+        hal->unlock(ctx, was);
+}
 
 #ifdef __cplusplus
 } /* extern "C" */

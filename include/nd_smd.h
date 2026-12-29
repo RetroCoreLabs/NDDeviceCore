@@ -131,6 +131,9 @@ extern "C" {
  *  ND_SMD_END_DELAY_TICKS. */
 #define ND_SMD_TIMEOUT_TICKS 263750u
 
+/** tick() looks at one unit's pack every this many ticks. */
+#define ND_SMD_PACK_TICKS 64u
+
 /** Largest sectors per track a Write Format table entry holds (nd100x
  *  SMD_MAX_SECTORS_PER_TRACK). Every layout in nd_smd.c has fewer. */
 #define ND_SMD_MAX_SECTORS_PER_TRACK 64u
@@ -237,7 +240,8 @@ typedef enum
     ND_SMD_PHASE_START_DISC,     /**< GO taken: the layout for the image size  */
     ND_SMD_PHASE_START_CHECK,    /**< block address and write protect          */
     ND_SMD_PHASE_START_FIELDS,   /**< address fields, one sector a tick        */
-    ND_SMD_PHASE_START_RUN       /**< the operation itself begins              */
+    ND_SMD_PHASE_START_RUN,      /**< the operation itself begins              */
+    ND_SMD_PHASE_START_FORMAT    /**< M5 accepted: tick() fetches the first fields */
 } nd_smd_phase;
 
 /**
@@ -364,11 +368,37 @@ typedef struct nd_smd
     uint32_t test_index;          /**< test mode: next pattern word number    */
     uint32_t end_delay;           /**< ticks before END_PENDING may end       */
     uint32_t search_ticks;        /**< M6: ticks searched so far              */
+    /** The layout of each unit's pack, looked up by tick() when a pack is
+     *  mounted, so that a seek does not search for it in the register write. */
+    struct
+    {
+        uint64_t image_bytes;
+        uint16_t heads, spt, cylinders;   /**< heads 0: not looked up yet */
+    } pack[ND_SMD_MAX_UNITS];
+    uint32_t pack_ticks;          /**< whose pack tick() looks at next        */
+
     uint64_t geo_image_bytes;     /**< the unit size the geometry is for      */
     uint32_t geo_heads;           /**< heads per cylinder (from unit size)    */
     uint32_t geo_spt;             /**< sectors per track                      */
     uint32_t geo_max_cyl;         /**< maximum cylinder count                 */
     uint32_t geo_bps;             /**< bytes per sector (always 1024)         */
+
+    /* --- bus side -> disc side ------------------------------------------ *
+     * A register write may come in an interrupt, in the middle of the disc
+     * side's work (nd_bus_hal.lock). It never touches a running command or a
+     * queue: it leaves one of these. */
+    bool          go_pending;     /**< a GO waits: 'go' is the command          */
+    volatile bool aborted;        /**< device clear: the command under way ends *
+                                   *   without showing in any register         */
+    struct
+    {
+        nd_smd_op op;
+        uint8_t   unit;
+        bool      read_only;
+        uint64_t  image_bytes;
+        uint32_t  cylinder, head, sector;
+        uint32_t  mem_addr, words;
+    } go;
 
     /* --- taken over at the GO, used by the START steps ----------------- */
     uint64_t start_image_bytes;   /**< the unit's image size at the GO        */
@@ -396,6 +426,12 @@ typedef struct nd_smd
     nd_dma_request     dreq;      /**< at most one DMA request in flight      */
     nd_storage_request sreq;      /**< at most one storage request in flight  */
 } nd_smd;
+
+/** No command under way and none waiting for tick() to begin it. */
+static inline bool nd_smd_idle(const nd_smd *s)
+{
+    return s->phase == ND_SMD_PHASE_IDLE && !s->go_pending;
+}
 
 /**
  * Initialise an SMD controller core. Defaults to the 15MHz card with the

@@ -125,8 +125,9 @@ typedef enum
 /**
  * The device's phase machine. Exactly one nd_dma_request OR nd_storage_request
  * is outstanding at a time; each phase submits the next from the previous
- * one's completion callback. tick() itself does no work beyond returning the
- * interrupt bits - all progress is driven by the engine/storage completions.
+ * one's completion callback. tick() begins a command or an autoload read that a
+ * register write has asked for; all other progress is driven by the
+ * engine/storage completions.
  */
 typedef enum
 {
@@ -203,6 +204,14 @@ typedef struct nd_floppy_dma
     uint64_t boot_pos;            /**< BYTE position of the next chunk       */
     uint32_t boot_served;         /**< total words served (trace/diagnostics)*/
 
+    /* --- bus side -> disc side ------------------------------------------ *
+     * A register write may come in an interrupt, in the middle of the disc
+     * side's work (nd_bus_hal.lock): it never touches a queue or a running
+     * command, it leaves one of these for tick(). */
+    bool     go_pending;          /**< a GO waits, cb_addr is its block      */
+    bool     boot_refill;         /**< autoload waits for its next chunk     */
+    bool     boot_stale;          /**< the chunk being read is not wanted    */
+
     /* --- buffers -------------------------------------------------------- */
     uint16_t cb[12];              /**< command-block fetch + status scratch  */
     uint16_t block_buf[ND_DMA_MAX_WORDS]; /**< the ONE block data buffer    */
@@ -211,6 +220,12 @@ typedef struct nd_floppy_dma
     nd_dma_request     dreq;      /**< at most one DMA request in flight    */
     nd_storage_request sreq;      /**< at most one storage request in flight*/
 } nd_floppy_dma;
+
+/** No command and no autoload read under way or waiting for tick(). */
+static inline bool nd_floppy_dma_idle(const nd_floppy_dma *f)
+{
+    return f->phase == FLOPPY_PHASE_IDLE && !f->go_pending && !f->boot_refill;
+}
 
 /**
  * Initialise a floppy-DMA core.

@@ -650,7 +650,7 @@ static void test_real_controllers_coexist(void)
 
         /* Pump both to completion. */
         guard = 0;
-        while ((smd.phase != ND_SMD_PHASE_IDLE ||
+        while ((!nd_smd_idle(&smd) ||
                 wd.phase  != ND_WD_PHASE_IDLE  ||
                 !nd_dma_engine_idle(&eng) ||
                 !nd_storage_queue_idle(&queue)) && guard < 2000000)

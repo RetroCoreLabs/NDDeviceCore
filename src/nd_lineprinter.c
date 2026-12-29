@@ -95,11 +95,11 @@ static void lp_reset(nd_device *dev)
 {
     nd_lineprinter *lp = (nd_lineprinter *)dev;
 
-    /* Abandon any queued print (a reset drops the in-flight byte). The one
-     * nd_char_request may still be owned by the queue if a PUT was mid-flight;
-     * callers reset only when the seam is idle (the oracle's single-threaded
-     * model), so this simply forgets our side. */
-    lp->req_busy   = false;
+    /* Abandon any queued print (a reset drops the waiting byte). The one
+     * nd_char_request may still be owned by the queue: a device clear from the
+     * CPU comes at any time. Then we stay busy until it is back, or the next
+     * character would be submitted on it, refused and lost. */
+    lp->req_busy   = lp->creq._queued;
     lp->pending_tx = false;
     lp->tx_char    = 0;
 
@@ -123,12 +123,17 @@ static void lp_reset(nd_device *dev)
 static void lp_char_complete(void *requester, nd_char_request *req)
 {
     nd_lineprinter *lp = (nd_lineprinter *)requester;
+    uint32_t was;
 
     (void)req;   /* op is always ND_CHAR_PUT; nothing to read back */
 
+    was = nd_hal_lock(lp->base.hal, lp->base.ctx);
     lp->req_busy = false;
-    lp->ready    = true;
+    if (!lp->pending_tx)        /* a control write made it ready early, and the *
+                                 * CPU has already given the next character     */
+        lp->ready = true;
     lp_update_int(lp);
+    nd_hal_unlock(lp->base.hal, lp->base.ctx, was);
 }
 
 /* Submit one PUT onto the shared seam and mark ourselves busy. */
@@ -155,8 +160,11 @@ static uint16_t lp_tick(nd_device *dev)
 
     if (!lp->req_busy && lp->pending_tx)
     {
-        uint8_t c = lp->tx_char;
+        const uint32_t was = nd_hal_lock(dev->hal, dev->ctx);
+        const uint8_t  c   = lp->tx_char;
+
         lp->pending_tx = false;
+        nd_hal_unlock(dev->hal, dev->ctx, was);
         lp_submit(lp, c);
     }
 

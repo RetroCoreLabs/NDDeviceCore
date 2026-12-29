@@ -174,13 +174,38 @@ static void fk_irq_set(void *ctx, uint16_t level, bool active)
     b->irq_last_active = active;
 }
 
+/* The bus side comes in where the disc side lets it: a test puts register reads
+ * and writes there. Not from inside a register access, nothing interrupts that. */
+static int  g_lock_depth;
+static void (*g_bus_hook)(void) = NULL;
+
+static uint32_t fk_lock(void *ctx)
+{
+    (void)ctx;
+    return (uint32_t)g_lock_depth++;
+}
+
+static void fk_unlock(void *ctx, uint32_t was)
+{
+    (void)ctx;
+    g_lock_depth = (int)was;
+    if (was == 0u && g_bus_hook != NULL)
+    {
+        g_lock_depth = 1;               /* the bus side itself is never let in twice */
+        g_bus_hook();
+        g_lock_depth = 0;
+    }
+}
+
 static const nd_bus_hal FAKE_HAL = {
     .irq_set   = fk_irq_set,
     .dma_start = fk_dma_start,
     .dma_poll  = fk_dma_poll,
     .dma_busy  = fk_dma_busy,
     .ticks     = NULL,
-    .trace     = fk_trace
+    .trace     = fk_trace,
+    .lock      = fk_lock,
+    .unlock    = fk_unlock
 };
 
 /* --- Fake SMD image (block backend), from test_storage.c ---------------- *
@@ -377,7 +402,7 @@ static void rig_tick(rig *r)
 static void rig_run(rig *r)
 {
     int guard = 0;
-    while ((r->smd.phase != ND_SMD_PHASE_IDLE ||
+    while ((!nd_smd_idle(&r->smd) ||
             !nd_dma_engine_idle(&r->eng) ||
             !nd_storage_queue_idle(&r->queue) ||
             rig_drive_seeking(r)) &&
@@ -2438,6 +2463,114 @@ static void test_device_clear_while_starting(void)
     }
 }
 
+/* The CPU breaks in at EVERY place where the disc side lets the bus side in, from
+ * the start of a command to its end: device clear, and at once another command.
+ * That one must run as if the first had never been: its data, its counters, one
+ * interrupt, no error of the other. */
+static rig      *g_brk;
+static unsigned  g_brk_at, g_brk_seen;
+static nd_smd_op g_brk_op;
+
+static void break_in(void)
+{
+    if (g_brk_seen++ != g_brk_at)
+        return;
+    wreg(g_brk, R_CONTROL, CW_DEVCLEAR);
+    smd_program(g_brk, 0, 5000, 0, 0, 2, 512);
+    smd_go(g_brk, 0, g_brk_op, CW_INT_EN);
+}
+
+static void test_break_in_everywhere(void)
+{
+    static const nd_smd_op first[] = { ND_SMD_OP_READ, ND_SMD_OP_WRITE, ND_SMD_OP_READ_PARITY,
+                                       ND_SMD_OP_COMPARE, ND_SMD_OP_WRITE_FORMAT };
+    static rig r;
+    unsigned i, places = 0;
+    printf("test_break_in_everywhere\n");
+
+    for (i = 0; i < sizeof(first) / sizeof(first[0]); i++)
+    {
+        for (g_brk_at = 0; ; g_brk_at++)
+        {
+            uint16_t st;
+            unsigned w, wrong = 0, early, spoilt = 0;
+            char msg[96];
+
+            rig_init(&r, 0);
+            for (w = 0; w < 1024u; w++)     /* sector 2 */
+                r.store.media[0][2u * 1024u + w] = (uint8_t)(w * 7u + 3u);
+            /* The address fields a Write Format fetches: the natural ones of
+             * cylinder 0, head 0. A format that is already on the pack when the
+             * CPU breaks in stays there, and with other fields the next read
+             * would rightly end in an address mismatch. */
+            for (w = 0; w < 18u; w++)
+            {
+                r.bus.ram[100u + 2u * w]      = 0;
+                r.bus.ram[100u + 2u * w + 1u] = (uint16_t)w;
+            }
+            smd_program(&r, 0, 100, 0, 0, 4, first[i] == ND_SMD_OP_WRITE_FORMAT ? 36 : 1536);
+            smd_go(&r, 0, first[i], CW_INT_EN);
+            g_brk      = &r;
+            g_brk_op   = ND_SMD_OP_READ;
+            g_brk_seen = 0;
+            g_bus_hook = break_in;
+            early      = 0;
+            for (w = 0; w < 200000u && (!nd_smd_idle(&r.smd) || !nd_dma_engine_idle(&r.eng) ||
+                                        !nd_storage_queue_idle(&r.queue)); w++)
+            {
+                rig_tick(&r);
+                /* The end of the first command must not show as the end of the
+                 * second. */
+                if (r.dev->interrupt_bits != 0u && !nd_smd_idle(&r.smd))
+                    early++;
+                /* The registers the CPU has loaded meanwhile must not get the
+                 * counters of the command it cleared. */
+                if (r.smd.go_pending && (r.smd.core_address != 5000u || r.smd.word_counter != 512u))
+                    spoilt++;
+            }
+            g_bus_hook = NULL;
+            if (g_brk_seen <= g_brk_at)
+                break;                      /* past the end of the first command */
+            places++;
+
+            st = rreg(&r, R_STATUS);
+            for (w = 0; w < 512u; w++)
+                if (r.bus.ram[5000u + w] != (uint16_t)(((uint8_t)(2u * w * 7u + 3u) << 8) |
+                                                       (uint8_t)((2u * w + 1u) * 7u + 3u)))
+                    wrong++;
+            snprintf(msg, sizeof msg, "M%u broken into at place %u, status %06o",
+                     (unsigned)first[i], g_brk_at, (unsigned)st);
+            CHECK(wrong == 0u && early == 0u && spoilt == 0u && (st & (ST_ACTIVE | ST_READY | ST_INCL_OR | ST_ABNORMAL)) == ST_READY &&
+                  r.smd.core_address == 5512u && r.smd.word_counter == 0u &&
+                  r.dev->interrupt_bits == (1u << 11), msg);
+        }
+    }
+    printf("  %u places\n", places);
+    CHECK(places > 40u, "there were places to break in");
+}
+
+/* The layout is found when a pack is mounted, and the seek uses what was found. */
+static void test_layout_found_beforehand(void)
+{
+    static rig r;
+    printf("test_layout_found_beforehand\n");
+
+    rig_init(&r, 0);
+    CHECK_EQ(r.smd.pack[0].heads, 0, "not looked at yet");
+    rig_ticks(&r, ND_SMD_PACK_TICKS * ND_SMD_MAX_UNITS);
+    CHECK_EQ(r.smd.pack[0].heads, 5, "unit 0: 5 heads");
+    CHECK_EQ(r.smd.pack[3].spt, 18, "unit 3: 18 sectors");
+
+    r.store.size[1] = 0x12000000u;               /* a 288 MB pack on unit 1 */
+    rig_ticks(&r, ND_SMD_PACK_TICKS * ND_SMD_MAX_UNITS);
+    CHECK(r.smd.pack[1].image_bytes == 0x12000000u && r.smd.pack[1].heads != 5u, "another pack is seen");
+
+    r.smd.pack[0].cylinders = 7;                 /* a mark: is this what a seek uses? */
+    smd_program(&r, 0, 0, 3, 0, 0, 0);
+    smd_go(&r, 0, ND_SMD_OP_INITIATE_SEEK, 0);
+    CHECK_EQ(r.smd.geo_max_cyl, 7, "the seek did not search");
+}
+
 /* With a reformatted track on the pack every sector of a transfer is looked for,
  * one a tick, on to the next head: the bad one is found wherever it is. */
 static void test_field_search_one_a_tick(void)
@@ -2536,6 +2669,8 @@ int main(void)
     test_write_format();
     test_start_in_steps();
     test_device_clear_while_starting();
+    test_break_in_everywhere();
+    test_layout_found_beforehand();
     test_field_search_one_a_tick();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);

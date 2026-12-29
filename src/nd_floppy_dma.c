@@ -75,6 +75,10 @@ enum
  * no sink installed (hal->trace == NULL) this costs one NULL test. */
 #define FTRACE(f_, evt_, a_, b_, c_)     ND_TRACE3((f_)->base.hal, (f_)->base.ctx, (evt_), (a_), (b_), (c_))
 
+/* The disc side keeps the bus side out for a few stores (nd_bus_hal.lock). */
+#define FLP_LOCK(f_)          nd_hal_lock((f_)->base.hal, (f_)->base.ctx)
+#define FLP_UNLOCK(f_, was_)  nd_hal_unlock((f_)->base.hal, (f_)->base.ctx, (was_))
+
 static inline bool bit_set(uint16_t value, unsigned bit)
 {
     return (value & (uint16_t)(1u << bit)) != 0u;
@@ -163,7 +167,27 @@ static uint16_t status_word1(const nd_floppy_dma *f)
 {
     uint16_t s = status_flags(f);
     s |= (uint16_t)((uint16_t)(f->error_code & 0x3Fu) << 9);
+
+    /* The word says how the command ENDED: not busy, ready for transfer. The
+     * register says that later (begin_writeback), so it is not taken from it. */
+    s &= (uint16_t)~(1u << ST_DEVICE_ACTIVE);
+    s |= (uint16_t)(1u << ST_READY_FOR_TRANSFER);
     return s;
+}
+
+/* The disc side reports an error of its command - unless autoload has taken the
+ * card over meanwhile: then the registers speak of the boot. */
+static void command_error(nd_floppy_dma *f, uint8_t code, bool hard)
+{
+    const uint32_t was = FLP_LOCK(f);
+
+    if (!f->boot_active)
+    {
+        f->error_code = code;
+        if (hard)
+            f->hard_error = true;
+    }
+    FLP_UNLOCK(f, was);
 }
 
 /* Re-evaluate the interrupt line: pending = interruptEnabled AND
@@ -278,11 +302,7 @@ static void parse_command_block(nd_floppy_dma *f)
 
     f->status2 = (uint32_t)((uint32_t)f->unit << 8); /* selected unit bits 8-9 */
 
-    /* Command starts clean (a fresh command clears the previous error). */
-    f->error_code          = FLOPPY_ERR_OK;
-    f->hard_error          = false;
-    f->deleted_record      = false;
-    f->retry_on_controller = false;
+    /* The previous command's errors were cleared by the GO (execute_floppy_go). */
 
     /* --- drive attached check (oracle IsDeviceAttached) ---------------- */
     bool attached  = true;
@@ -303,7 +323,7 @@ static void parse_command_block(nd_floppy_dma *f)
     if (!attached)
     {
         /* Not attached -> error 20 oct, ready + interrupt, no data movement. */
-        f->error_code = FLOPPY_ERR_DRIVE_NOT_READY;
+        command_error(f, FLOPPY_ERR_DRIVE_NOT_READY, false);
         begin_writeback(f);
         return;
     }
@@ -318,7 +338,7 @@ static void parse_command_block(nd_floppy_dma *f)
     if (is_write_command && read_only)
     {
         /* Write to a write-protected diskette -> error 16 oct, no data. */
-        f->error_code = FLOPPY_ERR_WRITE_PROTECTED;
+        command_error(f, FLOPPY_ERR_WRITE_PROTECTED, false);
         begin_writeback(f);
         return;
     }
@@ -358,11 +378,11 @@ static void parse_command_block(nd_floppy_dma *f)
 /* Build and DMA-write the 6-word status block (CB+6 .. CB+11). */
 static void begin_writeback(nd_floppy_dma *f)
 {
+    uint32_t was;
+
     /* Command finished: the status word we are about to write says not busy,
      * ready for transfer (matches the oracle's ReadEnd, which sets ready THEN
      * writes status word 1). */
-    f->device_active     = false;
-    f->ready_for_transfer = true;
     f->cb[6]  = status_word1(f);                                 /* FSTA1     */
 
     /* The status REGISTER says so only when the block is in ND memory
@@ -370,8 +390,13 @@ static void begin_writeback(nd_floppy_dma *f)
      * block back, sets RFT" (NDInsight FloppyDMA/07-firmware-internals.md
      * 7.4). In nd100x both happen in one step, here the six words take a bus
      * cycle each, and a program polling bit 3 would read the old block. */
-    f->device_active      = true;
-    f->ready_for_transfer = false;
+    was = FLP_LOCK(f);
+    if (!f->boot_active)
+    {
+        f->device_active      = true;
+        f->ready_for_transfer = false;
+    }
+    FLP_UNLOCK(f, was);
 
     f->cb[7]  = (uint16_t)f->status2;                            /* FSTA2     */
     f->cb[8]  = (uint16_t)((f->mem_addr >> 16) & 0xFFu);         /* LASMH     */
@@ -394,13 +419,13 @@ static void begin_writeback(nd_floppy_dma *f)
 static void floppy_dma_complete(void *requester, nd_dma_request *req)
 {
     nd_floppy_dma *f = (nd_floppy_dma *)requester;
+    uint32_t was;
 
     /* A bus error on any DMA phase is a hard error: abort into the status
      * write-back so the guest sees the failure (rather than hanging). */
     if (req->error && f->phase != FLOPPY_PHASE_WRITEBACK)
     {
-        f->hard_error = true;
-        f->error_code = FLOPPY_ERR_CRC;
+        command_error(f, FLOPPY_ERR_CRC, true);
         begin_writeback(f);
         return;
     }
@@ -448,10 +473,15 @@ static void floppy_dma_complete(void *requester, nd_dma_request *req)
 
     case FLOPPY_PHASE_WRITEBACK:
         /* Status block written: ready for transfer, its interrupt, and idle. */
-        f->device_active      = false;
-        f->ready_for_transfer = true;
-        update_interrupt(f);
+        was = FLP_LOCK(f);
         f->phase = FLOPPY_PHASE_IDLE;
+        if (!f->boot_active)            /* else ready would mean a boot word */
+        {
+            f->device_active      = false;
+            f->ready_for_transfer = true;
+            update_interrupt(f);
+        }
+        FLP_UNLOCK(f, was);
         break;
 
     default:
@@ -475,7 +505,7 @@ static void floppy_storage_complete(void *requester, nd_storage_request *req)
         if (req->error)
         {
             /* Media read fault -> CRC error (oracle: block==null => CRC). */
-            f->error_code = FLOPPY_ERR_CRC;
+            command_error(f, FLOPPY_ERR_CRC, false);
             begin_writeback(f);
             break;
         }
@@ -501,6 +531,17 @@ static void floppy_storage_complete(void *requester, nd_storage_request *req)
          * whatever words did arrive and only fail once nothing at all comes. */
         {
             uint32_t got = 0;
+            const uint32_t was = FLP_LOCK(f);
+
+            /* Boot mode was left (and perhaps entered again) meanwhile: this
+             * chunk is nobody's. */
+            if (f->boot_stale)
+            {
+                f->boot_stale = false;
+                f->phase      = FLOPPY_PHASE_IDLE;
+                FLP_UNLOCK(f, was);
+                break;
+            }
 
             if (!req->error && req->result > 0)
                 got = (uint32_t)req->result / 2u;
@@ -509,6 +550,8 @@ static void floppy_storage_complete(void *requester, nd_storage_request *req)
             {
                 boot_fail(f, req->error ? ND_TRACE_REASON_IO_ERROR
                                         : ND_TRACE_REASON_END_MEDIA);
+                f->phase = FLOPPY_PHASE_IDLE;
+                FLP_UNLOCK(f, was);
                 break;
             }
 
@@ -518,6 +561,7 @@ static void floppy_storage_complete(void *requester, nd_storage_request *req)
             f->phase      = FLOPPY_PHASE_IDLE;
 
             boot_present_word(f);
+            FLP_UNLOCK(f, was);
         }
         break;
 
@@ -526,7 +570,7 @@ static void floppy_storage_complete(void *requester, nd_storage_request *req)
         {
             /* DIVERGENCE: nd100x C reports DRIVE_NOT_READY on a write fault;
              * the C# oracle reports CRC_ERROR. Follow the C# oracle. */
-            f->error_code = FLOPPY_ERR_CRC;
+            command_error(f, FLOPPY_ERR_CRC, false);
             begin_writeback(f);
             break;
         }
@@ -595,7 +639,7 @@ static void boot_fail(nd_floppy_dma *f, uint32_t reason)
     f->boot_active        = false;
     f->boot_ptr           = 0;
     f->boot_words         = 0;
-    f->phase              = FLOPPY_PHASE_IDLE;
+    f->boot_refill        = false;
     f->error_code         = FLOPPY_ERR_NO_BOOTSTRAP; /* oct 50 */
     f->hard_error         = true;
     f->selected_drive     = -1;
@@ -614,26 +658,30 @@ static void boot_present_word(nd_floppy_dma *f)
     update_interrupt(f);
 }
 
-/* Refill block_buf with the next chunk of the boot stream. */
+/* Ask tick() for the next chunk of the boot stream. */
+static void boot_want_read(nd_floppy_dma *f)
+{
+    /* Busy and NOT ready: the microcode simply keeps polling +2 until the
+     * chunk lands. Reaching the media is allowed to take as long as it takes. */
+    f->device_active      = true;
+    f->ready_for_transfer = false;
+    update_interrupt(f);
+    f->boot_refill        = true;
+}
+
+/* Refill block_buf with the next chunk of the boot stream (disc side; autoload
+ * always reads unit 0, see execute_autoload). */
 static void boot_start_read(nd_floppy_dma *f)
 {
     f->sreq.op          = ND_STORAGE_READ_BLOCK;
-    f->sreq.unit        = f->unit;
+    f->sreq.unit        = 0;
     f->sreq.position    = f->boot_pos;
     f->sreq.buffer      = (uint8_t *)f->block_buf;
     f->sreq.byte_count  = FLOPPY_BOOT_CHUNK_WORDS * 2u;
     f->sreq.requester   = f;
     f->sreq.on_complete = floppy_storage_complete;
 
-    /* Busy and NOT ready: the microcode simply keeps polling +2 until the
-     * chunk lands. Reaching the media is allowed to take as long as it takes. */
-    f->device_active      = true;
-    f->ready_for_transfer = false;
-    update_interrupt(f);
-
-    FTRACE(f, ND_TRACE_FLP_BOOT_REFILL, f->boot_pos, FLOPPY_BOOT_CHUNK_WORDS, f->unit);
-
-    f->phase = FLOPPY_PHASE_BOOT_READ;
+    FTRACE(f, ND_TRACE_FLP_BOOT_REFILL, f->boot_pos, FLOPPY_BOOT_CHUNK_WORDS, 0);
     nd_storage_submit(f->store, &f->sreq);
 }
 
@@ -644,7 +692,7 @@ static void execute_autoload(nd_floppy_dma *f)
      * the storage completion will set RFT. */
     FTRACE(f, ND_TRACE_FLP_BOOT_ACTIVATE, f->boot_ptr, f->boot_words, f->boot_active);
 
-    if (f->phase == FLOPPY_PHASE_BOOT_READ)
+    if (f->boot_refill || (f->phase == FLOPPY_PHASE_BOOT_READ && !f->boot_stale))
         return;
 
     if (!f->boot_active)
@@ -658,11 +706,10 @@ static void execute_autoload(nd_floppy_dma *f)
         f->boot_ptr       = 0;
         f->boot_words     = 0;
         f->boot_pos       = 0;
-        f->unit           = 0;
         f->selected_drive = 0;
         f->boot_served    = 0;
 
-        FTRACE(f, ND_TRACE_FLP_BOOT_ENTER, f->unit, 0, 0);
+        FTRACE(f, ND_TRACE_FLP_BOOT_ENTER, 0, 0, 0);
 
         /* Fresh start: clear any error left by an earlier command, so a boot
          * that works does not report a stale code in the status word. */
@@ -675,7 +722,7 @@ static void execute_autoload(nd_floppy_dma *f)
         if (f->store != NULL && f->store->dev != NULL &&
             f->store->dev->info != NULL)
         {
-            if (!f->store->dev->info(f->store->dev->ctx, f->unit,
+            if (!f->store->dev->info(f->store->dev->ctx, 0,
                                      NULL, NULL, &attached))
                 attached = false;
         }
@@ -694,7 +741,7 @@ static void execute_autoload(nd_floppy_dma *f)
     if (f->boot_ptr < f->boot_words)
         boot_present_word(f);      /* still inside the buffered chunk */
     else
-        boot_start_read(f);        /* need the next chunk from the media */
+        boot_want_read(f);         /* need the next chunk from the media */
 }
 
 /* Leave boot mode (device clear, or an ordinary command taking over). */
@@ -708,17 +755,23 @@ static void boot_exit(nd_floppy_dma *f)
     f->boot_active = false;
     f->boot_ptr    = 0;
     f->boot_words  = 0;
+    f->boot_refill = false;
 
-    /* Only drop the phase if it is OURS - never cancel a real command. */
+    /* A read already given to the disc cannot be called back. It keeps the
+     * phase, so that nothing else uses its request and its buffer, and what it
+     * brings is thrown away. (Setting the phase to idle here let the next
+     * command use the request again: refused, and the boot chunk that then
+     * came in was taken for the sectors the command had asked for.) */
     if (f->phase == FLOPPY_PHASE_BOOT_READ)
-        f->phase = FLOPPY_PHASE_IDLE;
+        f->boot_stale = true;
 }
 
-/* GO: latch the command-block pointer and start the FETCH_CB DMA read. */
+/* GO: latch the command-block pointer. tick() starts the FETCH_CB DMA read: the
+ * DMA queue belongs to the disc side. */
 static void execute_floppy_go(nd_floppy_dma *f)
 {
     /* Single-command controller: ignore a new GO while one is in flight. */
-    if (f->phase != FLOPPY_PHASE_IDLE)
+    if (f->go_pending || (f->phase != FLOPPY_PHASE_IDLE && !f->boot_stale))
         return;
 
     f->cb_addr = f->pointer_lo | (f->pointer_hi << 16);
@@ -732,7 +785,12 @@ static void execute_floppy_go(nd_floppy_dma *f)
     f->device_active       = true;
     f->ready_for_transfer  = false;
     update_interrupt(f);
+    f->go_pending          = true;
+}
 
+/* The command block of the GO that waited. */
+static void start_fetch(nd_floppy_dma *f)
+{
     f->dreq.dir         = ND_DMA_FROM_MEMORY;
     f->dreq.mem_addr    = f->cb_addr;
     f->dreq.buffer      = f->cb;
@@ -740,7 +798,6 @@ static void execute_floppy_go(nd_floppy_dma *f)
     f->dreq.requester   = f;
     f->dreq.on_complete = floppy_dma_complete;
 
-    f->phase = FLOPPY_PHASE_FETCH_CB;
     nd_dma_submit(f->dma, &f->dreq);
 }
 
@@ -785,14 +842,42 @@ static void floppy_reset(nd_device *dev)
     f->boot_pos    = 0;
     f->boot_served = 0;
 
+    f->go_pending  = false;
+    f->boot_refill = false;
+    f->boot_stale  = false;
+
     nd_device_clear_interrupt(dev, dev->int_level);
 }
 
 static uint16_t floppy_tick(nd_device *dev)
 {
-    /* All phase progress is driven by the DMA/storage completion callbacks
-     * (fired from their own ticks). The device tick is pure bookkeeping, like
-     * the oracle's FloppyDMA_Tick (TickIODelay + return interruptBits). */
+    /* What a register write has asked for begins here. All other progress is
+     * driven by the DMA/storage completion callbacks (fired from their own
+     * ticks). */
+    nd_floppy_dma  *f     = (nd_floppy_dma *)dev;
+    nd_floppy_phase begin = FLOPPY_PHASE_IDLE;
+    const uint32_t  was   = FLP_LOCK(f);
+
+    if (f->phase == FLOPPY_PHASE_IDLE)
+    {
+        if (f->go_pending)
+        {
+            f->go_pending = false;
+            begin = FLOPPY_PHASE_FETCH_CB;
+        }
+        else if (f->boot_refill)
+        {
+            f->boot_refill = false;
+            begin = FLOPPY_PHASE_BOOT_READ;
+        }
+        f->phase = begin;
+    }
+    FLP_UNLOCK(f, was);
+
+    if (begin == FLOPPY_PHASE_FETCH_CB)
+        start_fetch(f);
+    else if (begin == FLOPPY_PHASE_BOOT_READ)
+        boot_start_read(f);
     return dev->interrupt_bits;
 }
 

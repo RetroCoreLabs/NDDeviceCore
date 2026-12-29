@@ -131,6 +131,8 @@ struct nd_dma_request
  * The engine. One instance per bus (i.e. one per consumer). All the device
  * cores on that bus share it.
  */
+struct nd_dma_local;
+
 typedef struct nd_dma_engine
 {
     const nd_bus_hal *hal;
@@ -139,6 +141,9 @@ typedef struct nd_dma_engine
     nd_dma_request *_head;          /**< FIFO front (the active request)        */
     nd_dma_request *_tail;          /**< FIFO back                              */
     bool            _inflight;      /**< a dma_start is issued, awaiting poll   */
+    bool            _finished;      /**< the head's words are done, not yet told */
+    bool            _failed;        /**< ... it ended on a bus error            */
+    const struct nd_dma_local *_local; /**< our own memory, or NULL             */
 } nd_dma_engine;
 
 /**
@@ -203,6 +208,40 @@ void     nd_dma_media_store(void *requester, nd_dma_request *req, uint32_t index
  *         look at the bus often does nothing more in that round.
  */
 bool nd_dma_engine_tick(nd_dma_engine *e);
+
+/**
+ * The bus master finished a word: take it and start the next one, at once.
+ *
+ * OPTIONAL. For a consumer whose bus master interrupts when a word is done
+ * (the RP2350): called from that interrupt, the words of a transfer follow each
+ * other whatever the thread that ticks the engine is doing. It never calls
+ * on_complete - after the last word the next nd_dma_engine_tick() does, in the
+ * thread of the devices' own work. The per-word fetch and store do run here.
+ *
+ * @return true if a request has finished and waits for that tick.
+ */
+bool nd_dma_engine_word(nd_dma_engine *e);
+
+/**
+ * Memory that this card itself is (a memory card emulated beside the disc
+ * controllers). A card cannot be master and slave of one bus cycle, so such
+ * words never go on the bus: the engine reads and writes them here. Decided
+ * word by word - a transfer may run from one kind of memory into the other.
+ */
+typedef struct nd_dma_local
+{
+    bool     (*claims)(void *ctx, uint32_t address);
+    uint16_t (*read)  (void *ctx, uint32_t address);
+    void     (*write) (void *ctx, uint32_t address, uint16_t data);
+    void      *ctx;
+} nd_dma_local;
+
+/** Set (or with NULL take away) our own memory. *local must stay valid.
+ *  nd_dma_engine_init() starts without. */
+void nd_dma_engine_set_local(nd_dma_engine *e, const nd_dma_local *local);
+
+/** Most words of our own memory that one tick moves. */
+#define ND_DMA_LOCAL_WORDS_PER_TICK 16u
 
 /** True when nothing is active or queued. */
 bool nd_dma_engine_idle(const nd_dma_engine *e);

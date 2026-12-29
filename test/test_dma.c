@@ -309,6 +309,119 @@ static void test_words_as_they_pass(void)
 }
 
 /* Two devices submit at once: prove single-master arbitration + FIFO order. */
+/* The bus master's interrupt takes a word and starts the next: a whole transfer
+ * with no tick at all, and the completion only in the next tick. */
+static void test_words_without_ticks(void)
+{
+    fake_bus bus; nd_dma_engine e; nd_dma_request req;
+    uint16_t buf[32];
+    unsigned i, calls = 0, wrong = 0;
+
+    printf("test_words_without_ticks\n");
+    fake_bus_reset(&bus);
+    nd_dma_engine_init(&e, &FAKE_HAL, &bus);
+    CHECK(!nd_dma_engine_word(&e), "nothing queued");
+    for (i = 0; i < 32u; i++)
+        buf[i] = pat(300u + i);
+    memset(&req, 0, sizeof(req));
+    req.dir = ND_DMA_TO_MEMORY; req.mem_addr = 300; req.buffer = buf; req.word_count = 32;
+    req.on_complete = on_complete;
+    g_order_len = 0;
+    nd_dma_submit(&e, &req);
+    nd_dma_engine_tick(&e);                     /* the first word */
+    while (!nd_dma_engine_word(&e) && calls < 1000u)
+        calls++;
+    for (i = 0; i < 32u; i++)
+        if (bus.ram[300u + i] != pat(300u + i))
+            wrong++;
+    CHECK(wrong == 0u && bus.starts == 32, "all words moved without a tick");
+    CHECK(g_order_len == 0 && !req.done, "not told from the interrupt");
+    CHECK(nd_dma_engine_word(&e) && bus.starts == 32, "nothing more happens there");
+    CHECK(nd_dma_engine_tick(&e) && g_order_len == 1 && req.done && !req.error &&
+          req.words_moved == 32u, "the next tick tells it, once");
+    CHECK(nd_dma_engine_idle(&e), "idle");
+
+    /* A bus error in the interrupt. */
+    bus.force_err_addr = 305;
+    nd_dma_submit(&e, &req);
+    nd_dma_engine_tick(&e);
+    for (calls = 0; !nd_dma_engine_word(&e) && calls < 1000u; calls++) { }
+    CHECK(nd_dma_engine_tick(&e) && req.error && req.words_moved == 5u, "error: told by the tick, 5 words");
+}
+
+/* Our own memory, 01000-01770 (not a whole number of ticks): never a bus cycle for it, and a transfer runs
+ * from bus memory into it and out again. */
+#define OWN_FIRST 01000u
+#define OWN_LAST  01770u
+#define OWN_WORDS (OWN_LAST - OWN_FIRST + 1u)
+static unsigned g_own_outside;      /* asked for a word that is not ours */
+static uint16_t g_own[OWN_LAST - OWN_FIRST + 1u];
+static bool own_claims(void *ctx, uint32_t a) { (void)ctx; return a >= OWN_FIRST && a <= OWN_LAST; }
+static uint16_t own_read(void *ctx, uint32_t a)
+{
+    if (own_claims(ctx, a))
+        return g_own[a - OWN_FIRST];
+    g_own_outside++;
+    return 0;
+}
+static void own_write(void *ctx, uint32_t a, uint16_t d)
+{
+    if (own_claims(ctx, a))
+        g_own[a - OWN_FIRST] = d;
+    else
+        g_own_outside++;
+}
+
+static void test_own_memory(void)
+{
+    static const nd_dma_local own = { own_claims, own_read, own_write, NULL };
+    static uint16_t buf[ND_DMA_MAX_WORDS], back[ND_DMA_MAX_WORDS];
+    static fake_bus bus;
+    nd_dma_engine e; nd_dma_request req;
+    unsigned i, by_irq;
+
+    printf("test_own_memory\n");
+    for (by_irq = 0; by_irq < 2u; by_irq++)
+    {
+        const uint32_t first = OWN_FIRST - 100u;
+        unsigned wrong = 0, guard;
+
+        fake_bus_reset(&bus);
+        memset(g_own, 0, sizeof g_own);
+        nd_dma_engine_init(&e, &FAKE_HAL, &bus);
+        nd_dma_engine_set_local(&e, &own);
+        for (i = 0; i < 700u; i++)
+            buf[i] = pat(i);
+        memset(&req, 0, sizeof(req));
+        req.dir = ND_DMA_TO_MEMORY; req.mem_addr = first; req.buffer = buf; req.word_count = 700;
+        nd_dma_submit(&e, &req);
+        for (guard = 0; !nd_dma_engine_idle(&e) && guard < 100000u; guard++)
+        {
+            unsigned k;
+            for (k = 0; by_irq && k < 2u * DMA_LATENCY + 1u; k++)
+                nd_dma_engine_word(&e);         /* the interrupt never touches own words */
+            nd_dma_engine_tick(&e);
+        }
+        for (i = 0; i < 700u; i++)
+        {
+            const uint32_t a = first + i;
+            if ((own_claims(NULL, a) ? g_own[a - OWN_FIRST] : bus.ram[a]) != pat(i))
+                wrong++;
+            if (own_claims(NULL, a) && bus.ram[a] != 0u)
+                wrong++;
+        }
+        CHECK_EQ(wrong, 0, "each word in the memory that has its address");
+        CHECK_EQ(bus.starts, 700 - OWN_WORDS, "no bus cycle for our own words");
+
+        req.dir = ND_DMA_FROM_MEMORY; req.buffer = back;
+        nd_dma_submit(&e, &req);
+        drain(&e);
+        CHECK(memcmp(buf, back, 700u * 2u) == 0 && req.words_moved == 700u, "and read back");
+        CHECK_EQ(bus.starts, 2 * (700 - OWN_WORDS), "again only the others on the bus");
+        CHECK_EQ(g_own_outside, 0, "and only our own words here");
+    }
+}
+
 static void test_arbitration_two_devices(void)
 {
     fake_bus bus; nd_dma_engine e;
@@ -460,6 +573,8 @@ int main(void)
     test_write_to_memory();
     test_read_from_memory();
     test_words_as_they_pass();
+    test_words_without_ticks();
+    test_own_memory();
     test_arbitration_two_devices();
     test_bus_error_does_not_stall_queue();
     test_zero_word_request();

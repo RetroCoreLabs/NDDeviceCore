@@ -233,6 +233,18 @@ static void smd_select_geometry(nd_smd *s, uint64_t image_bytes)
     if (s->geo_heads != 0u && image_bytes == s->geo_image_bytes)
         return;
 
+    /* The normal way: tick() has found it (smd_look_at_pack). */
+    if (s->unit < ND_SMD_MAX_UNITS && s->pack[s->unit].heads != 0u &&
+        s->pack[s->unit].image_bytes == image_bytes)
+    {
+        s->geo_image_bytes = image_bytes;
+        s->geo_heads   = s->pack[s->unit].heads;
+        s->geo_spt     = s->pack[s->unit].spt;
+        s->geo_max_cyl = s->pack[s->unit].cylinders;
+        s->geo_bps     = ND_SMD_SECTOR_BYTES;
+        return;
+    }
+
     chosen = smd_layout_for_size(image_bytes);
     s->geo_image_bytes = image_bytes;
     s->geo_heads   = chosen->heads;
@@ -264,6 +276,39 @@ static bool smd_unit_attached(nd_smd *s, uint8_t unit)
     if (!smd_unit_info(s, unit, NULL, NULL, &attached))
         return false;
     return attached;
+}
+
+/* The disc side keeps the bus side out for a few stores (nd_bus_hal.lock). */
+#define SMD_LOCK(s_)          nd_hal_lock((s_)->base.hal, (s_)->base.ctx)
+#define SMD_UNLOCK(s_, was_)  nd_hal_unlock((s_)->base.hal, (s_)->base.ctx, (was_))
+
+/* Now and then tick() looks whether a unit has another pack than last time, and
+ * finds its layout: the search takes a few us on the RP2350, too long for the
+ * register write of a seek. A seek right after a mount, before this has come
+ * round, still finds it by itself. */
+static void smd_look_at_pack(nd_smd *s)
+{
+    const smd_geometry *g;
+    uint64_t bytes = 0;
+    bool     attached = false;
+    uint32_t was;
+    uint8_t  u;
+
+    if ((++s->pack_ticks % ND_SMD_PACK_TICKS) != 0u)
+        return;
+    u = (uint8_t)((s->pack_ticks / ND_SMD_PACK_TICKS) % ND_SMD_MAX_UNITS);
+
+    if (!smd_unit_info(s, u, &bytes, NULL, &attached) || !attached ||
+        (s->pack[u].heads != 0u && s->pack[u].image_bytes == bytes))
+        return;
+
+    g   = smd_layout_for_size(bytes);
+    was = SMD_LOCK(s);
+    s->pack[u].image_bytes = bytes;
+    s->pack[u].heads       = (uint16_t)g->heads;
+    s->pack[u].spt         = (uint16_t)g->spt;
+    s->pack[u].cylinders   = (uint16_t)g->cylinders;
+    SMD_UNLOCK(s, was);
 }
 
 /* --- flip-flop / error clearing (oracle ClearFlipFlops / ClearErrors) --- */
@@ -573,6 +618,7 @@ static void smd_dma_complete(void *requester, nd_dma_request *req);
 static void smd_storage_complete(void *requester, nd_storage_request *req);
 static void smd_start_chunk(nd_smd *s);
 static void smd_start_step(nd_smd *s);
+static void smd_take_go(nd_smd *s);
 
 /* A GO has been taken and its operation has not begun yet. */
 static bool smd_is_starting(const nd_smd *s)
@@ -617,13 +663,34 @@ static void smd_end_interrupt(nd_smd *s)
  * 2.5: bit 2 = "Controller active", bit 3 = "Controller finished with a device
  * operation"; an operation that ended in error has still finished, so b3 is set
  * for it too. The error bits set by the caller stay. */
-static void smd_end_now(nd_smd *s)
+static void smd_show_end(nd_smd *s)
 {
     s->active = false;
     s->ready_for_transfer = true;
     smd_clear_flipflops(s);
-    s->phase = ND_SMD_PHASE_IDLE;
     smd_end_interrupt(s);
+}
+
+static void smd_end_now(nd_smd *s)
+{
+    const uint32_t was = SMD_LOCK(s);
+
+    s->phase = ND_SMD_PHASE_IDLE;
+    if (!s->aborted)
+        smd_show_end(s);
+    s->aborted = false;
+    SMD_UNLOCK(s, was);
+}
+
+/* The disc side sets an error bit of the command it is working on - unless a
+ * device clear has ended that command meanwhile. */
+static void smd_flag(nd_smd *s, bool *bit)
+{
+    const uint32_t was = SMD_LOCK(s);
+
+    if (!s->aborted)
+        *bit = true;
+    SMD_UNLOCK(s, was);
 }
 
 /* End the operation LATER, through tick(), once at least ND_SMD_END_DELAY_TICKS
@@ -644,10 +711,16 @@ static void smd_end_later(nd_smd *s)
  * sees how far it got. */
 static void smd_sync_progress(nd_smd *s)
 {
-    s->core_address    = (uint16_t)(s->mem_addr & 0xFFFFu);
-    s->core_address_hi = (uint16_t)((s->mem_addr >> 16) & 0xFFu);
-    s->word_counter    = (uint16_t)(s->words_left & 0xFFFFu);
-    s->word_counter_hi = (uint16_t)((s->words_left >> 16) & 0xFFu);
+    const uint32_t was = SMD_LOCK(s);
+
+    if (!s->aborted)
+    {
+        s->core_address    = (uint16_t)(s->mem_addr & 0xFFFFu);
+        s->core_address_hi = (uint16_t)((s->mem_addr >> 16) & 0xFFu);
+        s->word_counter    = (uint16_t)(s->words_left & 0xFFFFu);
+        s->word_counter_hi = (uint16_t)((s->words_left >> 16) & 0xFFu);
+    }
+    SMD_UNLOCK(s, was);
 }
 
 /* A data transfer (M0-M3) moved its last word. A test-mode M0/M3 ends with
@@ -661,7 +734,7 @@ static void smd_transfer_done(nd_smd *s)
     smd_sync_progress(s);
     if (s->op != ND_SMD_OP_WRITE && (s->long_mode ||
         (s->test_mode && (s->op == ND_SMD_OP_READ || s->op == ND_SMD_OP_COMPARE))))
-        s->crc_error = true;
+        smd_flag(s, &s->crc_error);
     smd_end_later(s);
 }
 
@@ -691,7 +764,7 @@ static void smd_chunk_done(nd_smd *s)
  * none of them set cannot be told apart by the guest. */
 static void smd_media_fault(nd_smd *s)
 {
-    s->abnormal_completion = true;
+    smd_flag(s, &s->abnormal_completion);
     smd_sync_progress(s);
     smd_end_now(s);
 }
@@ -706,7 +779,7 @@ static void smd_stop_at(nd_smd *s, uint32_t at)
     s->mem_addr   += at;
     s->words_left -= at;
     smd_sync_progress(s);
-    s->abnormal_completion = true;
+    smd_flag(s, &s->abnormal_completion);
     smd_end_now(s);
 }
 
@@ -896,7 +969,8 @@ static void smd_start_format_fetch(nd_smd *s)
  * CHS->LBA, address check, write protect, address fields, then the operation -
  * nd100x execute_go, in its order.
  *
- * For a data transfer (M0-M3) tick() takes one step at a time: together they are
+ * For a data transfer (M0-M3) tick() takes one step at a time: it uses the disc
+ * and DMA queues, which belong to the disc side, and together the steps are
  * several us on the RP2350, and a program sees the controller active for longer
  * than that anyway. Every other operation takes its steps right here, as nd100x
  * does: DISC-TEMA reads the status straight after a seek and expects
@@ -916,25 +990,46 @@ static void smd_execute_go(nd_smd *s, uint64_t image_bytes, bool read_only)
      * on everything after it (nd100x execute_go). */
     s->time_out = false;
 
-    s->unit = s->selected_unit;
-    s->op   = s->device_operation;
+    s->go.unit = s->selected_unit;
+    s->go.op   = s->device_operation;
 
     /* CHS latched into the "active" disk fields when GO was written. */
-    s->start_image_bytes = image_bytes;
-    s->start_read_only   = read_only;
-    s->start_sector      = (uint32_t)s->block_address_i & 0xFFu;
-    s->start_head        = ((uint32_t)s->block_address_i >> 8) & 0xFFu;
-    s->start_cylinder    = (uint32_t)s->block_address_ii;
+    s->go.image_bytes = image_bytes;
+    s->go.read_only   = read_only;
+    s->go.sector      = (uint32_t)s->block_address_i & 0xFFu;
+    s->go.head        = ((uint32_t)s->block_address_i >> 8) & 0xFFu;
+    s->go.cylinder    = (uint32_t)s->block_address_ii;
+    s->go.mem_addr    = ((uint32_t)s->core_address_hi << 16) | s->core_address;
+    s->go.words       = ((uint32_t)s->word_counter_hi << 16) | s->word_counter;
+    s->go_pending     = true;
 
-    s->mem_addr   = ((uint32_t)s->core_address_hi << 16) | s->core_address;
-    s->words_left = ((uint32_t)s->word_counter_hi << 16) | s->word_counter;
-    s->test_index = 0;
-    s->end_delay  = ND_SMD_END_DELAY_TICKS;   /* counted from the GO */
-
-    s->phase = ND_SMD_PHASE_START_DISC;
-    if (s->op > ND_SMD_OP_COMPARE)
+    /* Not idle: a device clear has ended a command that the disc side is not
+     * out of yet. tick() takes this one when it is. */
+    if (s->go.op > ND_SMD_OP_COMPARE && s->phase == ND_SMD_PHASE_IDLE)
+    {
+        smd_take_go(s);
         while (smd_is_starting(s))
             smd_start_step(s);
+    }
+}
+
+/* The waiting command becomes the one under way. Only with the phase idle, and
+ * with the bus side kept out. */
+static void smd_take_go(nd_smd *s)
+{
+    s->go_pending        = false;
+    s->unit              = s->go.unit;
+    s->op                = s->go.op;
+    s->start_image_bytes = s->go.image_bytes;
+    s->start_read_only   = s->go.read_only;
+    s->start_sector      = s->go.sector;
+    s->start_head        = s->go.head;
+    s->start_cylinder    = s->go.cylinder;
+    s->mem_addr          = s->go.mem_addr;
+    s->words_left        = s->go.words;
+    s->test_index        = 0;
+    s->end_delay         = ND_SMD_END_DELAY_TICKS;   /* counted from the GO */
+    s->phase             = ND_SMD_PHASE_START_DISC;
 }
 
 /* START_CHECK: is the command possible on this disc? */
@@ -944,6 +1039,7 @@ static void smd_start_check(nd_smd *s)
     uint64_t position, max_position;
     const uint8_t unit_bit = (uint8_t)(1u << s->unit);
     const bool transfer = (s->op <= ND_SMD_OP_COMPARE);
+    uint32_t was;
 
     lba      = smd_chs_to_lba(s, (int)s->start_cylinder, (int)s->start_head,
                               (int)s->start_sector);
@@ -955,7 +1051,11 @@ static void smd_start_check(nd_smd *s)
      * an M6 on a unit whose seek had already completed wipe the very bit it was
      * about to search for. */
     if (transfer)
+    {
+        was = SMD_LOCK(s);
         s->seek_complete_bits &= ~(int32_t)unit_bit;
+        SMD_UNLOCK(s, was);
+    }
 
     /* --- address-mismatch check (oracle ExecuteGO bounds) --------------- *
      * Compare against the geometry's maximum position, and reject a cylinder,
@@ -973,15 +1073,15 @@ static void smd_start_check(nd_smd *s)
          s->start_head >= s->geo_heads ||
          s->start_sector >= s->geo_spt))
     {
-        s->address_mismatch = true;
+        smd_flag(s, &s->address_mismatch);
         /* DISC-TEMA (Read-Seek-Condition test): an illegal block address must
          * also raise seek-error (seek-condition b11) - "address greater than the
          * maximum number of tracks" is a seek-error condition (ND-11.020.01
          * sec.2.3). The manual says only M7 return-to-zero clears it; this
          * model (and nd100x) also clears it on M4 and M6 - see the M7 case. See
          * docs/design/DISC-TEMA-CONFORMANCE.md item 6 in the LOKI repository. */
-        s->seek_error = true;
-        s->abnormal_completion = true;
+        smd_flag(s, &s->seek_error);
+        smd_flag(s, &s->abnormal_completion);
         smd_end_now(s);
         return;
     }
@@ -995,8 +1095,8 @@ static void smd_start_check(nd_smd *s)
     if (s->start_read_only &&
         (s->op == ND_SMD_OP_WRITE || s->op == ND_SMD_OP_WRITE_FORMAT))
     {
-        s->disk_unit_not_ready[s->unit] = true;
-        s->abnormal_completion = true;
+        smd_flag(s, &s->disk_unit_not_ready[s->unit]);
+        smd_flag(s, &s->abnormal_completion);
         smd_end_now(s);
         return;
     }
@@ -1009,7 +1109,11 @@ static void smd_start_check(nd_smd *s)
     /* A transfer operation CONSUMES any outstanding seek: a later M6 with no
      * NEW seek must time out (nd100x, DISC-TEMA section 6). */
     if (transfer)
+    {
+        was = SMD_LOCK(s);
         s->seek_issued_mask &= (uint8_t)~unit_bit;
+        SMD_UNLOCK(s, was);
+    }
 
     /* Every transfer checks the address field of each sector it touches
      * (ND-11.020.01 sec 3.3.1 phase 2). nd100x: DISC-TEMA FUNCTION test 5
@@ -1046,8 +1150,8 @@ static void smd_start_fields(nd_smd *s)
     if (!smd_address_field_found(s, s->unit, s->field_cylinder, s->field_head,
                                  s->field_sector))
     {
-        s->address_mismatch = true;
-        s->abnormal_completion = true;
+        smd_flag(s, &s->address_mismatch);
+        smd_flag(s, &s->abnormal_completion);
         smd_end_later(s);
         return;
     }
@@ -1194,8 +1298,8 @@ static void smd_start_run(nd_smd *s)
         uint32_t fmt_words = 2u * s->geo_spt;
         if (fmt_words == 0u || word_count == 0u || (word_count % fmt_words) != 0u)
         {
-            s->time_out = true;
-            s->abnormal_completion = true;
+            smd_flag(s, &s->time_out);
+            smd_flag(s, &s->abnormal_completion);
             smd_end_now(s);
             break;
         }
@@ -1215,7 +1319,8 @@ static void smd_start_run(nd_smd *s)
             smd_end_later(s);
             break;
         }
-        smd_start_format_fetch(s);
+        /* The DMA queue belongs to the disc side: tick() fetches. */
+        s->phase = ND_SMD_PHASE_START_FORMAT;
         break;
     }
 
@@ -1283,6 +1388,12 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
      * word; the compare phases are never submitted again part way). */
     uint32_t valid = req->error ? req->words_moved : s->chunk_words;
 
+    if (s->aborted)
+    {
+        smd_end_now(s);             /* a device clear ended the command */
+        return;
+    }
+
     switch (s->phase)
     {
     case ND_SMD_PHASE_DMA_COMPARE:
@@ -1299,7 +1410,7 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
         i = (s->mismatch_at < valid) ? s->mismatch_at : valid;
         if (i < valid || req->error)
         {
-            s->comparer_error = true;
+            smd_flag(s, &s->comparer_error);
             smd_stop_at(s, i);
             break;
         }
@@ -1316,8 +1427,8 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
         i = (s->mismatch_at < valid) ? s->mismatch_at : valid;
         if (i < valid || req->error)
         {
-            s->comparer_error = true;
-            s->crc_error = true;
+            smd_flag(s, &s->comparer_error);
+            smd_flag(s, &s->crc_error);
             smd_stop_at(s, i);
             break;
         }
@@ -1411,6 +1522,12 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
 static void smd_storage_complete(void *requester, nd_storage_request *req)
 {
     nd_smd *s = (nd_smd *)requester;
+
+    if (s->aborted)
+    {
+        smd_end_now(s);             /* a device clear ended the command */
+        return;
+    }
 
     switch (s->phase)
     {
@@ -1656,9 +1773,13 @@ static void smd_write_control_word(nd_smd *s, uint16_t value)
         smd_clear_flipflops(s);
         smd_clear_errors(s);
 
-        /* A command still in its START steps has nothing under way: it is gone. */
-        if (smd_is_starting(s))
-            s->phase = ND_SMD_PHASE_IDLE;
+        /* A command not begun is gone. One under way is given up: the disc side
+         * finds out at its next step, and nothing of it shows any more - it must
+         * not end the command given after this clear. A sector or DMA transfer
+         * already started still runs to its end first. */
+        s->go_pending = false;
+        if (s->phase != ND_SMD_PHASE_IDLE)
+            s->aborted = true;
     }
 
     /* No forcing of on-cylinder here (the oracle sets it on every control word,
@@ -1687,7 +1808,7 @@ static void smd_write_control_word(nd_smd *s, uint16_t value)
         {
             s->hw_error2 = true;          /* status bit 7 */
             s->abnormal_completion = true;
-            smd_end_now(s);
+            smd_show_end(s);              /* the phase is the disc side's */
             return;
         }
         s->disk_unit_not_ready[s->selected_unit] = false;
@@ -1758,6 +1879,8 @@ static void smd_reset(nd_device *dev)
     s->block_address_ii = 0;
 
     s->phase = ND_SMD_PHASE_IDLE;
+    s->go_pending = false;
+    s->aborted = false;
     s->unit = 0;
     s->mem_addr = 0;
     s->position = 0;
@@ -1800,12 +1923,15 @@ static void smd_reset(nd_device *dev)
 static uint16_t smd_tick(nd_device *dev)
 {
     nd_smd *s = (nd_smd *)dev;
-    uint32_t u;
+    uint32_t u, was;
+
+    smd_look_at_pack(s);
 
     /* The drives: heads arrive when their seek time has run out (nd100x
      * smd_seek_end / smd_rtz_end, queued at the GO). On cylinder again, and
      * for an initiate seek the unit's seek-complete pulse. No interrupt by
      * itself: a Seek Complete Search (M6) is what turns the pulse into one. */
+    was = SMD_LOCK(s);
     for (u = 0; u < ND_SMD_MAX_UNITS; u++)
     {
         if (s->seek_delay[u] > 0u && --s->seek_delay[u] == 0u)
@@ -1814,6 +1940,17 @@ static uint16_t smd_tick(nd_device *dev)
             if (!s->seek_rtz[u])
                 s->seek_complete_bits |= (int32_t)(1u << u);
         }
+    }
+    if (s->go_pending && s->phase == ND_SMD_PHASE_IDLE)
+        smd_take_go(s);
+    SMD_UNLOCK(s, was);
+
+    /* A device clear, and nothing in the queues to wait for: out at once. (With
+     * something in them the completion callbacks do it.) */
+    if (s->aborted && !s->dreq._queued && !s->sreq._queued)
+    {
+        smd_end_now(s);
+        return dev->interrupt_bits;
     }
 
     /* The controller. DMA and storage phases progress in their engines'
@@ -1832,6 +1969,10 @@ static uint16_t smd_tick(nd_device *dev)
         if (s->fill_at >= end)
             smd_submit_storage(s, ND_STORAGE_WRITE_BLOCK, ND_SMD_PHASE_STORAGE_WRITE);
     }
+
+    /* M5: the checks were made in the write; the DMA starts here. */
+    if (s->phase == ND_SMD_PHASE_START_FORMAT)
+        smd_start_format_fetch(s);
 
     /* A transfer being started: one step a tick (see nd_smd_phase). */
     if (smd_is_starting(s))
@@ -1854,8 +1995,8 @@ static uint16_t smd_tick(nd_device *dev)
         {
             /* The window has gone by with no pulse: controller timeout (b6),
              * an abnormal end (sec 3.7.2, SB6). nd100x smd_timeout_end. */
-            s->time_out = true;
-            s->abnormal_completion = true;
+            smd_flag(s, &s->time_out);
+            smd_flag(s, &s->abnormal_completion);
             smd_end_now(s);
         }
     }
@@ -2028,6 +2169,8 @@ bool nd_smd_init(nd_smd *s,
                  nd_dma_engine *dma,
                  nd_storage_queue *store)
 {
+    uint32_t u;
+
     if (s == NULL || dma == NULL || store == NULL)
         return false;
 
@@ -2094,6 +2237,11 @@ bool nd_smd_init(nd_smd *s,
 
     /* No pack has been formatted yet: the table starts empty. */
     s->format_count = 0;
+
+    /* Nor looked at. A master clear does not change what is mounted. */
+    for (u = 0; u < ND_SMD_MAX_UNITS; u++)
+        s->pack[u].heads = 0;
+    s->pack_ticks = 0;
 
     smd_reset(&s->base);
     return true;

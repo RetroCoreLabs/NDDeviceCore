@@ -143,10 +143,10 @@ static void term_reset(nd_device *dev)
     nd_terminal *t = (nd_terminal *)dev;
 
     /* Abandon any queued / loopback work (a reset drops in-flight bytes). The
-     * one nd_char_request may still be owned by the queue if a GET/PUT was
-     * mid-flight; callers reset only when the seam is idle (as the oracle's
-     * single-threaded model does), so this simply forgets our side. */
-    t->req_busy   = false;
+     * one nd_char_request may still be owned by the queue: a device clear from
+     * the CPU comes at any time. Then we stay busy until it is back, or the next
+     * character would be submitted on it, refused and lost. */
+    t->req_busy   = t->creq._queued;
     t->pending_tx = false;
     t->loop_have  = false;
     t->tx_char    = 0;
@@ -223,13 +223,18 @@ static void term_char_complete(void *requester, nd_char_request *req)
 {
     nd_terminal *t = (nd_terminal *)requester;
 
+    const uint32_t was = nd_hal_lock(t->base.hal, t->base.ctx);
+
     t->req_busy = false;
 
     if (req->op == ND_CHAR_PUT)
     {
         /* Transmit finished. Oracle WriteEnd(): ready-for-transfer <- true,
          * raise level 10 if the transmitter interrupt is enabled. */
-        t->tx_ready = true;
+        /* Not with a new character waiting: a device clear in the middle of
+         * this one made the transmitter ready early, and it was used. */
+        if (!t->pending_tx)
+            t->tx_ready = true;
         term_update_tx_int(t);
     }
     else /* ND_CHAR_GET */
@@ -240,6 +245,7 @@ static void term_char_complete(void *requester, nd_char_request *req)
         if (!req->error && req->have_byte && req->value_in >= 0)
             term_deliver_rx(t, (uint8_t)(req->value_in & 0xFF));
     }
+    nd_hal_unlock(t->base.hal, t->base.ctx, was);
 }
 
 /* Submit one byte op onto the shared seam and mark ourselves busy. */
@@ -264,14 +270,19 @@ static void term_submit(nd_terminal *t, nd_char_op op, uint8_t value)
 static uint16_t term_tick(nd_device *dev)
 {
     nd_terminal *t = (nd_terminal *)dev;
+    uint32_t was;
 
     if (!t->req_busy)
     {
         if (t->pending_tx)
         {
             /* Push the queued transmit byte to the endpoint. */
-            uint8_t c = t->tx_char;
+            uint8_t c;
+
+            was = nd_hal_lock(dev->hal, dev->ctx);
+            c = t->tx_char;
             t->pending_tx = false;
+            nd_hal_unlock(dev->hal, dev->ctx, was);
             term_submit(t, ND_CHAR_PUT, c);
         }
         else if (t->loop_have && !t->rx_ready && t->tx_ready)
@@ -280,9 +291,13 @@ static uint16_t term_tick(nd_device *dev)
              * No backend request is used (the char never leaves the device).
              * Delivered without a receiver-active gate, exactly like the
              * oracle's inputQueue drain, which does not check "active". */
-            uint8_t c = t->loop_char;
-            t->loop_have = false;
-            term_deliver_rx(t, c);
+            was = nd_hal_lock(dev->hal, dev->ctx);
+            if (t->loop_have)           /* not cleared by the CPU just now */
+            {
+                t->loop_have = false;
+                term_deliver_rx(t, t->loop_char);
+            }
+            nd_hal_unlock(dev->hal, dev->ctx, was);
         }
         else if (t->rx_active && !t->rx_ready && t->tx_ready)
         {

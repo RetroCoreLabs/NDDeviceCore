@@ -443,6 +443,39 @@ static void test_device_clear(void)
     CHECK((iox_read(&t, OFF_READ_OUTPUT_STATUS) & TXS_READY) != 0, "tx ready after clear");
 }
 
+/* A device clear while a character is on its way to the line, and at once a new
+ * one: the new one must reach the line, and the transmitter must not say ready
+ * before it has. */
+static void test_device_clear_while_sending(void)
+{
+    fake_backend b; nd_char_dev dev; nd_char_queue q;
+    nd_terminal t;
+    int n, early = 0;
+
+    printf("test_device_clear_while_sending\n");
+    memset(&b, 0, sizeof(b));
+    dev = make_backend(&b);
+    nd_char_queue_init(&q, &dev);
+    nd_terminal_init(&t, 0, NULL, NULL, &q);
+
+    iox_write(&t, OFF_WRITE_DATA, 'A');
+    t.base.vt->tick(&t.base);
+    nd_char_queue_tick(&q);                     /* 'A' is on its way */
+    iox_write(&t, OFF_WRITE_INPUT_CTRL, RXC_DEVICE_CLR);
+    iox_write(&t, OFF_WRITE_DATA, 'B');
+    for (n = 0; n < 50; n++)
+    {
+        if ((iox_read(&t, OFF_READ_OUTPUT_STATUS) & TXS_READY) != 0 &&
+            !(b.tx_len == 2 && b.tx[1] == 'B'))
+            early++;
+        t.base.vt->tick(&t.base);
+        nd_char_queue_tick(&q);
+    }
+    CHECK(b.tx_len == 2 && b.tx[1] == 'B', "the new character reaches the line");
+    CHECK_EQ(early, 0, "ready only after it");
+    CHECK((iox_read(&t, OFF_READ_OUTPUT_STATUS) & TXS_READY) != 0, "and then ready");
+}
+
 int main(void)
 {
     printf("=== NDDeviceCore: TERMINAL ===\n");
@@ -453,6 +486,7 @@ int main(void)
     test_both_interrupts();
     test_loopback();
     test_device_clear();
+    test_device_clear_while_sending();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");
