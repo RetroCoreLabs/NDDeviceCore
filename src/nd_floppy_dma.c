@@ -175,13 +175,20 @@ static uint16_t status_word1(const nd_floppy_dma *f)
     return s;
 }
 
-/* The disc side reports an error of its command - unless autoload has taken the
- * card over meanwhile: then the registers speak of the boot. */
+/* May the disc side show its command in the registers? Not when autoload has
+ * taken the card over meanwhile - they speak of the boot then - nor after a
+ * master clear. Asked with the bus side kept out. */
+static bool may_show(const nd_floppy_dma *f)
+{
+    return !f->boot_active && !f->aborted;
+}
+
+/* The disc side reports an error of its command, if it may. */
 static void command_error(nd_floppy_dma *f, uint8_t code, bool hard)
 {
     const uint32_t was = FLP_LOCK(f);
 
-    if (!f->boot_active)
+    if (may_show(f))
     {
         f->error_code = code;
         if (hard)
@@ -204,6 +211,28 @@ static void update_interrupt(nd_floppy_dma *f)
  * way to or from ND memory (nd_dma_media_fetch / nd_dma_media_store), and in
  * boot_present_word for the autoload. Never a whole block at once: that held
  * the bus loop for longer than the 8 us an ND-100 waits (see nd_dma.h).      */
+
+/* Every DMA of a command goes this way: a master clear stops its words. */
+static void submit_dma(nd_floppy_dma *f, nd_dma_fetch_fn fetch, nd_dma_store_fn store)
+{
+    nd_dma_submit_guarded(f->dma, &f->dreq, fetch, store, &f->aborted);
+}
+
+/* A master clear ended the command under way: the card is free again. The
+ * registers were cleared by the reset and may already hold a new command. */
+static bool ended_by_clear(nd_floppy_dma *f)
+{
+    const uint32_t was = FLP_LOCK(f);
+    const bool     end = f->aborted;
+
+    if (end)
+    {
+        f->aborted = false;
+        f->phase   = FLOPPY_PHASE_IDLE;
+    }
+    FLP_UNLOCK(f, was);
+    return end;
+}
 
 /* The chunk (in words) transferred this block: one ND page at a time. */
 static uint32_t chunk_words(const nd_floppy_dma *f)
@@ -254,7 +283,7 @@ static void start_write_chunk(nd_floppy_dma *f)
     f->dreq.on_complete = floppy_dma_complete;
 
     f->phase = FLOPPY_PHASE_DMA_FROM_MEM;
-    nd_dma_submit_words(f->dma, &f->dreq, NULL, nd_dma_media_store);
+    submit_dma(f, NULL, nd_dma_media_store);
 }
 
 /* Parse the fetched 12-word command block and launch the command. */
@@ -275,10 +304,14 @@ static void parse_command_block(nd_floppy_dma *f)
 
     uint32_t format = (uint32_t)((command_word >> 8) & 0x3u);
     uint32_t bps    = bytes_per_sector(format);
+    uint32_t was;
 
     f->command       = (nd_floppy_function)(command_word & 0x3Fu);
-    f->selected_drive = (int32_t)((command_word >> 6) & 0x3u);
-    f->unit          = (uint8_t)f->selected_drive;
+    f->unit          = (uint8_t)((command_word >> 6) & 0x3u);
+    was = FLP_LOCK(f);
+    if (may_show(f))
+        f->selected_drive = (int32_t)f->unit;
+    FLP_UNLOCK(f, was);
 
     f->mem_addr   = mem_lo | (mem_hi << 16);
     f->position   = (uint64_t)disk_address * bps;
@@ -391,7 +424,7 @@ static void begin_writeback(nd_floppy_dma *f)
      * 7.4). In nd100x both happen in one step, here the six words take a bus
      * cycle each, and a program polling bit 3 would read the old block. */
     was = FLP_LOCK(f);
-    if (!f->boot_active)
+    if (may_show(f))
     {
         f->device_active      = true;
         f->ready_for_transfer = false;
@@ -412,7 +445,7 @@ static void begin_writeback(nd_floppy_dma *f)
     f->dreq.on_complete = floppy_dma_complete;
 
     f->phase = FLOPPY_PHASE_WRITEBACK;
-    nd_dma_submit(f->dma, &f->dreq);
+    submit_dma(f, NULL, NULL);
 }
 
 /* A DMA request completed. Advance the phase machine. */
@@ -420,6 +453,9 @@ static void floppy_dma_complete(void *requester, nd_dma_request *req)
 {
     nd_floppy_dma *f = (nd_floppy_dma *)requester;
     uint32_t was;
+
+    if (ended_by_clear(f))
+        return;
 
     /* A bus error on any DMA phase is a hard error: abort into the status
      * write-back so the guest sees the failure (rather than hanging). */
@@ -475,7 +511,7 @@ static void floppy_dma_complete(void *requester, nd_dma_request *req)
         /* Status block written: ready for transfer, its interrupt, and idle. */
         was = FLP_LOCK(f);
         f->phase = FLOPPY_PHASE_IDLE;
-        if (!f->boot_active)            /* else ready would mean a boot word */
+        if (may_show(f))                /* else ready would mean a boot word */
         {
             f->device_active      = false;
             f->ready_for_transfer = true;
@@ -499,6 +535,9 @@ static void floppy_storage_complete(void *requester, nd_storage_request *req)
     FTRACE(f, ND_TRACE_STORAGE_DONE, (uint32_t)req->position,
            (uint32_t)req->result, (uint32_t)req->error);
 
+    if (ended_by_clear(f))
+        return;
+
     switch (f->phase)
     {
     case FLOPPY_PHASE_STORAGE_READ:
@@ -521,7 +560,7 @@ static void floppy_storage_complete(void *requester, nd_storage_request *req)
             f->dreq.on_complete = floppy_dma_complete;
 
             f->phase = FLOPPY_PHASE_DMA_TO_MEM;
-            nd_dma_submit_words(f->dma, &f->dreq, nd_dma_media_fetch, NULL);
+            submit_dma(f, nd_dma_media_fetch, NULL);
         }
         break;
 
@@ -771,7 +810,7 @@ static void boot_exit(nd_floppy_dma *f)
 static void execute_floppy_go(nd_floppy_dma *f)
 {
     /* Single-command controller: ignore a new GO while one is in flight. */
-    if (f->go_pending || (f->phase != FLOPPY_PHASE_IDLE && !f->boot_stale))
+    if (f->go_pending || (f->phase != FLOPPY_PHASE_IDLE && !f->boot_stale && !f->aborted))
         return;
 
     f->cb_addr = f->pointer_lo | (f->pointer_hi << 16);
@@ -798,7 +837,7 @@ static void start_fetch(nd_floppy_dma *f)
     f->dreq.requester   = f;
     f->dreq.on_complete = floppy_dma_complete;
 
-    nd_dma_submit(f->dma, &f->dreq);
+    submit_dma(f, NULL, NULL);
 }
 
 /* --- device vtable ----------------------------------------------------- */
@@ -825,13 +864,29 @@ static void floppy_reset(nd_device *dev)
     f->pointer_hi     = 0;
     f->pointer_lo     = 0;
 
-    f->phase      = FLOPPY_PHASE_IDLE;
-    f->cb_addr    = 0;
-    f->mem_addr   = 0;
-    f->position   = 0;
-    f->words_left = 0;
-    f->words_done = 0;
-    f->status2    = 0;
+    /* The working fields belong to the disc side, and a master clear may come in
+     * the middle of its work. A read for the boot stream keeps the phase and is
+     * thrown away when it comes (as in boot_exit); a command is given up and
+     * moves no more words. */
+    if (f->phase == FLOPPY_PHASE_BOOT_READ)
+    {
+        f->boot_stale = true;
+    }
+    else if (f->phase != FLOPPY_PHASE_IDLE)
+    {
+        f->aborted = true;
+    }
+    else
+    {
+        f->boot_stale = false;
+        f->aborted    = false;
+        f->cb_addr    = 0;
+        f->mem_addr   = 0;
+        f->position   = 0;
+        f->words_left = 0;
+        f->words_done = 0;
+        f->status2    = 0;
+    }
 
     /* Autoload byte server (see execute_autoload) is fully off after a master
      * clear - the CPU re-enters it with a control-word bit 2. */
@@ -844,7 +899,6 @@ static void floppy_reset(nd_device *dev)
 
     f->go_pending  = false;
     f->boot_refill = false;
-    f->boot_stale  = false;
 
     nd_device_clear_interrupt(dev, dev->int_level);
 }
@@ -857,6 +911,15 @@ static uint16_t floppy_tick(nd_device *dev)
     nd_floppy_dma  *f     = (nd_floppy_dma *)dev;
     nd_floppy_phase begin = FLOPPY_PHASE_IDLE;
     const uint32_t  was   = FLP_LOCK(f);
+
+    /* Given up by a master clear, and no request left whose completion would say
+     * so (a consumer may empty the queues itself): the card is free now. */
+    if ((f->aborted || f->boot_stale) && !f->dreq._queued && !f->sreq._queued)
+    {
+        f->aborted    = false;
+        f->boot_stale = false;
+        f->phase      = FLOPPY_PHASE_IDLE;
+    }
 
     if (f->phase == FLOPPY_PHASE_IDLE)
     {
@@ -1071,6 +1134,7 @@ bool nd_floppy_dma_init(nd_floppy_dma *f,
     f->dreq._queued = false;
     f->sreq._queued = false;
 
+    f->phase = FLOPPY_PHASE_IDLE;       /* nothing under way for the reset to give up */
     floppy_reset(&f->base);
     return true;
 }

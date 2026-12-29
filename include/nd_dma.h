@@ -125,6 +125,7 @@ struct nd_dma_request
     bool            _queued;        /**< owned by an engine right now           */
     nd_dma_fetch_fn _fetch;         /**< NULL: buffer[index] as it is           */
     nd_dma_store_fn _store;         /**< NULL: buffer[index] as it is           */
+    const volatile bool *_cancel;   /**< NULL, or see nd_dma_submit_guarded     */
 };
 
 /**
@@ -168,6 +169,21 @@ bool nd_dma_submit(nd_dma_engine *e, nd_dma_request *req);
  */
 bool nd_dma_submit_words(nd_dma_engine *e, nd_dma_request *req,
                          nd_dma_fetch_fn fetch, nd_dma_store_fn store);
+
+/**
+ * As nd_dma_submit_words, for a transfer that can be called off. As long as
+ * *cancel is true no word of the request is started: it ends with an error, and
+ * on_complete is told as for any other. The word already on the bus is the bus
+ * master's to finish or to drop.
+ *
+ * WHY a flag and not a call: a master clear comes on the bus side, at any point
+ * of the device's work - also just before the device submits its next request.
+ * The device sets its flag in reset(); whatever it submits for the old command
+ * after that moves nothing either.
+ */
+bool nd_dma_submit_guarded(nd_dma_engine *e, nd_dma_request *req,
+                           nd_dma_fetch_fn fetch, nd_dma_store_fn store,
+                           const volatile bool *cancel);
 
 /**
  * Media byte order. A disk image holds each ND word BIG-ENDIAN: byte[2i] is the

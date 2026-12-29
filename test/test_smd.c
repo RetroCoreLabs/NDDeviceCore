@@ -2549,6 +2549,123 @@ static void test_break_in_everywhere(void)
     CHECK(places > 40u, "there were places to break in");
 }
 
+/* MASTER CLEAR in the middle of a command, at every place where the bus side may
+ * come in - and it is cleared there, the bus waits for nothing. From then on the
+ * registers are those of a card just switched on, whatever the old command still
+ * has in the queues, and not one more of its words is started on the bus. Alone,
+ * and with a new command given at once. */
+static bool     g_clr_go;
+static uint16_t g_clr_ram[RAM_WORDS];
+static uint16_t g_clr_reg[6];
+static uint32_t g_clr_flight;           /* the word on the bus at the clear */
+
+static void registers(rig *r, uint16_t *v)
+{
+    v[0] = r->smd.core_address;  v[1] = r->smd.word_counter;
+    v[2] = rreg(r, R_STATUS);    v[3] = rreg(r, R_SEEK);
+    v[4] = rreg(r, R_READ_BLOCK); v[5] = r->dev->interrupt_bits;
+}
+
+static void clear_in(void)
+{
+    if (g_brk_seen++ != g_brk_at)
+        return;
+    g_brk->dev->vt->reset(g_brk->dev);
+    memcpy(g_clr_ram, g_brk->bus.ram, sizeof g_clr_ram);
+    g_clr_flight = g_brk->bus.pending ? g_brk->bus.addr : 0xFFFFFFFFu;
+    registers(g_brk, g_clr_reg);
+    if (g_clr_go)
+    {
+        smd_program(g_brk, 0, 5000, 0, 0, 2, 512);
+        smd_go(g_brk, 0, ND_SMD_OP_READ, CW_INT_EN);
+    }
+}
+
+static void test_master_clear_everywhere(void)
+{
+    static const nd_smd_op first[] = { ND_SMD_OP_READ, ND_SMD_OP_WRITE, ND_SMD_OP_READ_PARITY,
+                                       ND_SMD_OP_COMPARE, ND_SMD_OP_WRITE_FORMAT };
+    static rig r;
+    uint16_t   fresh[6];
+    unsigned   i, places = 0;
+    printf("test_master_clear_everywhere\n");
+
+    rig_init(&r, 0);
+    registers(&r, fresh);
+    for (i = 0; i < 2u * sizeof(first) / sizeof(first[0]); i++)
+    {
+        const nd_smd_op op = first[i / 2u];
+
+        g_clr_go = (i & 1u) != 0u;
+        for (g_brk_at = 0; ; g_brk_at++)
+        {
+            uint16_t after[6];
+            unsigned w, late = 0, wrong = 0;
+            char     msg[96];
+
+            rig_init(&r, 0);
+            for (w = 0; w < 1024u; w++)
+                r.store.media[0][2u * 1024u + w] = (uint8_t)(w * 7u + 3u);
+            for (w = 0; w < 4096u; w++)         /* what the first command reads: not zero */
+                r.store.media[0][4u * 1024u + w] = 0x5Au;
+            for (w = 0; w < 18u; w++)
+            {
+                r.bus.ram[100u + 2u * w]      = 0;
+                r.bus.ram[100u + 2u * w + 1u] = (uint16_t)w;
+            }
+            smd_program(&r, 0, 100, 0, 0, 4, op == ND_SMD_OP_WRITE_FORMAT ? 36 : 1536);
+            smd_go(&r, 0, op, CW_INT_EN);
+            g_brk      = &r;
+            g_brk_seen = 0;
+            g_bus_hook = clear_in;
+            rig_run(&r);
+            g_bus_hook = NULL;
+            if (g_brk_seen <= g_brk_at)
+                break;
+            places++;
+
+            for (w = 0; w < RAM_WORDS; w++)
+            {
+                const bool new_data = g_clr_go && w >= 5000u && w < 5512u;
+
+                if (!new_data && w != g_clr_flight && r.bus.ram[w] != g_clr_ram[w])
+                    late++;
+                if (new_data && r.bus.ram[w] != (uint16_t)(((uint8_t)(2u * (w - 5000u) * 7u + 3u) << 8) |
+                                                           (uint8_t)((2u * (w - 5000u) + 1u) * 7u + 3u)))
+                    wrong++;
+            }
+            snprintf(msg, sizeof msg, "M%u cleared at place %u%s", (unsigned)op, g_brk_at,
+                     g_clr_go ? ", new command" : "");
+            CHECK(memcmp(g_clr_reg, fresh, sizeof fresh) == 0, msg);
+            CHECK(late == 0u && wrong == 0u && nd_smd_idle(&r.smd), msg);
+            if (g_clr_go)
+            {
+                const uint16_t st = rreg(&r, R_STATUS);
+                CHECK((st & (ST_ACTIVE | ST_READY | ST_INCL_OR | ST_ABNORMAL)) == ST_READY &&
+                      r.smd.core_address == 5512u && r.smd.word_counter == 0u &&
+                      r.dev->interrupt_bits == (1u << 11), msg);
+            }
+            else
+            {
+                registers(&r, after);
+                CHECK(memcmp(after, fresh, sizeof fresh) == 0, msg);
+            }
+        }
+    }
+    /* Right after the GO, before the disc side has seen it. */
+    rig_init(&r, 0);
+    smd_program(&r, 0, 100, 0, 0, 4, 512);
+    smd_go(&r, 0, ND_SMD_OP_READ, CW_INT_EN);
+    r.dev->vt->reset(r.dev);
+    rig_run(&r);
+    registers(&r, g_clr_reg);
+    CHECK(memcmp(g_clr_reg, fresh, sizeof fresh) == 0, "a GO not yet begun is gone");
+    CHECK_EQ(r.bus.dma_starts, 0, "... and moves nothing");
+
+    printf("  %u places\n", places);
+    CHECK(places > 80u, "there were places to clear at");
+}
+
 /* The layout is found when a pack is mounted, and the seek uses what was found. */
 static void test_layout_found_beforehand(void)
 {
@@ -2670,6 +2787,7 @@ int main(void)
     test_start_in_steps();
     test_device_clear_while_starting();
     test_break_in_everywhere();
+    test_master_clear_everywhere();
     test_layout_found_beforehand();
     test_field_search_one_a_tick();
 

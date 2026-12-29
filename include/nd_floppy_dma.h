@@ -211,6 +211,8 @@ typedef struct nd_floppy_dma
     bool     go_pending;          /**< a GO waits, cb_addr is its block      */
     bool     boot_refill;         /**< autoload waits for its next chunk     */
     bool     boot_stale;          /**< the chunk being read is not wanted    */
+    volatile bool aborted;        /**< master clear: the command under way ends,
+                                   *   moves no more words and shows nowhere  */
 
     /* --- buffers -------------------------------------------------------- */
     uint16_t cb[12];              /**< command-block fetch + status scratch  */

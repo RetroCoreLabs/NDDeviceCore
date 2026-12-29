@@ -679,6 +679,7 @@ static void smd_end_now(nd_smd *s)
     if (!s->aborted)
         smd_show_end(s);
     s->aborted = false;
+    s->no_dma  = false;
     SMD_UNLOCK(s, was);
 }
 
@@ -801,7 +802,7 @@ static bool smd_skip_failed_word(nd_smd *s, const nd_dma_request *req,
     s->dreq.buffer     = base + s->chunk_offset;
     s->dreq.word_count = s->chunk_words - s->chunk_offset;
     /* The same per-word work goes on from the word after the lost one. */
-    nd_dma_submit_words(s->dma, &s->dreq, s->dreq._fetch, s->dreq._store);
+    nd_dma_submit_guarded(s->dma, &s->dreq, s->dreq._fetch, s->dreq._store, &s->no_dma);
     return true;
 }
 
@@ -902,7 +903,7 @@ static void smd_submit_dma(nd_smd *s, nd_dma_dir dir, uint16_t *buffer,
     s->ecc_reg      = 0;
     s->ecc_words    = 0;
     s->phase = phase;
-    nd_dma_submit_words(s->dma, &s->dreq, fetch, store);
+    nd_dma_submit_guarded(s->dma, &s->dreq, fetch, store, &s->no_dma);
 }
 
 static void smd_submit_storage(nd_smd *s, nd_storage_op op, nd_smd_phase phase)
@@ -1836,6 +1837,42 @@ static void smd_write_control_word(nd_smd *s, uint16_t value)
 
 /* --- device vtable ----------------------------------------------------- */
 
+/* No command: the working fields as at power-up. */
+static void smd_forget_command(nd_smd *s)
+{
+    s->phase = ND_SMD_PHASE_IDLE;
+    s->op = ND_SMD_OP_READ;
+    s->aborted = false;
+    s->no_dma = false;
+    s->unit = 0;
+    s->mem_addr = 0;
+    s->position = 0;
+    s->words_left = 0;
+    s->chunk_words = 0;
+    s->chunk_sectors = 0;
+    s->long_mode = false;
+    s->test_index = 0;
+    s->end_delay = 0;
+    s->start_image_bytes = 0;
+    s->start_read_only = false;
+    s->start_cylinder = 0;
+    s->start_head = 0;
+    s->start_sector = 0;
+    s->field_cylinder = 0;
+    s->field_head = 0;
+    s->field_sector = 0;
+    s->field_count = 0;
+    s->search_ticks = 0;
+    s->fmt_tracks_left = 0;
+    s->fmt_cylinder = 0;
+    s->fmt_head = 0;
+    s->geo_image_bytes = 0;
+    s->geo_heads = 0;      /* 0: none chosen yet */
+    s->geo_spt = 0;
+    s->geo_max_cyl = 0;
+    s->geo_bps = ND_SMD_SECTOR_BYTES;
+}
+
 static void smd_reset(nd_device *dev)
 {
     nd_smd *s = (nd_smd *)dev;
@@ -1866,7 +1903,6 @@ static void smd_reset(nd_device *dev)
     s->seek_issued_mask   = 0;
 
     s->device_operation = ND_SMD_OP_READ;
-    s->op               = ND_SMD_OP_READ;
 
     s->core_address = 0;
     s->core_address_hi = 0;
@@ -1878,36 +1914,21 @@ static void smd_reset(nd_device *dev)
     s->block_address_i = 0;
     s->block_address_ii = 0;
 
-    s->phase = ND_SMD_PHASE_IDLE;
     s->go_pending = false;
-    s->aborted = false;
-    s->unit = 0;
-    s->mem_addr = 0;
-    s->position = 0;
-    s->words_left = 0;
-    s->chunk_words = 0;
-    s->chunk_sectors = 0;
-    s->long_mode = false;
-    s->test_index = 0;
-    s->end_delay = 0;
-    s->start_image_bytes = 0;
-    s->start_read_only = false;
-    s->start_cylinder = 0;
-    s->start_head = 0;
-    s->start_sector = 0;
-    s->field_cylinder = 0;
-    s->field_head = 0;
-    s->field_sector = 0;
-    s->field_count = 0;
-    s->search_ticks = 0;
-    s->fmt_tracks_left = 0;
-    s->fmt_cylinder = 0;
-    s->fmt_head = 0;
-    s->geo_image_bytes = 0;
-    s->geo_heads = 0;      /* 0: none chosen yet */
-    s->geo_spt = 0;
-    s->geo_max_cyl = 0;
-    s->geo_bps = ND_SMD_SECTOR_BYTES;
+
+    /* The fields below belong to the disc side, and a master clear may come in
+     * the middle of its work. A command under way is given up, as at a device
+     * clear, and here it moves no more words either: after a master clear nothing
+     * of the old command may reach ND memory. */
+    if (s->phase != ND_SMD_PHASE_IDLE)
+    {
+        s->aborted = true;
+        s->no_dma  = true;
+    }
+    else
+    {
+        smd_forget_command(s);
+    }
 
     /* The Write Format table is NOT cleared: it stands for the address fields
      * on the packs, which a master clear does not touch (cleared in
@@ -2243,6 +2264,7 @@ bool nd_smd_init(nd_smd *s,
         s->pack[u].heads = 0;
     s->pack_ticks = 0;
 
+    s->phase = ND_SMD_PHASE_IDLE;       /* nothing under way for the reset to give up */
     smd_reset(&s->base);
     return true;
 }

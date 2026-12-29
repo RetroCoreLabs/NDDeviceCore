@@ -390,6 +390,7 @@ typedef struct nd_smd
     bool          go_pending;     /**< a GO waits: 'go' is the command          */
     volatile bool aborted;        /**< device clear: the command under way ends *
                                    *   without showing in any register         */
+    volatile bool no_dma;         /**< master clear: ... and moves no more words */
     struct
     {
         nd_smd_op op;

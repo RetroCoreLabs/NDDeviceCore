@@ -1111,6 +1111,121 @@ static void test_bus_side_in_between(void)
     CHECK(places >= 4u, "there were places to break in");
 }
 
+/* MASTER CLEAR at every place where the bus side may come in, in a read, a write
+ * and the autoload: cleared there, the registers stay those of a card just
+ * switched on, and no more words of the old command are started. Alone, and with
+ * a new command or a new autoload at once. */
+static unsigned g_clr_then;             /* 0 nothing, 1 a command, 2 autoload */
+static uint16_t g_clr_ram[RAM_WORDS];
+static uint16_t g_clr_reg[3];
+static uint32_t g_clr_flight;
+
+static void registers(rig *r, uint16_t *v)
+{
+    v[0] = rreg(r, R_STATUS1); v[1] = rreg(r, R_STATUS2); v[2] = r->dev->interrupt_bits;
+}
+
+static void clear_in(void)
+{
+    if (g_brk_seen++ != g_brk_at)
+        return;
+    g_brk->dev->vt->reset(g_brk->dev);
+    memcpy(g_clr_ram, g_brk->bus.ram, sizeof g_clr_ram);
+    g_clr_flight = g_brk->bus.pending ? g_brk->bus.addr : 0xFFFFFFFFu;
+    registers(g_brk, g_clr_reg);
+    if (g_clr_then == 1u)
+        program_go(g_brk, 200, CW_INT_ENABLE);
+    else if (g_clr_then == 2u)
+        wreg(g_brk, R_CONTROL, CW_AUTOLOAD);
+}
+
+static uint16_t clr_word(unsigned byte)     /* the media word at this byte */
+{
+    return (uint16_t)(((uint8_t)(byte * 5u + (byte >> 9) + 1u) << 8) |
+                      (uint8_t)((byte + 1u) * 5u + ((byte + 1u) >> 9) + 1u));
+}
+
+static void test_master_clear_everywhere(void)
+{
+    static rig r;
+    uint16_t   fresh[3];
+    unsigned   i, places = 0;
+
+    printf("test_master_clear_everywhere\n");
+    rig_init(&r, 0);
+    registers(&r, fresh);
+    for (i = 0; i < 9u; i++)
+    {
+        const unsigned first = i / 3u;          /* read, write, autoload */
+
+        g_clr_then = i % 3u;
+        for (g_brk_at = 0; ; g_brk_at++)
+        {
+            uint16_t after[3];
+            unsigned w, late = 0, wrong = 0;
+            char     msg[96];
+
+            rig_init(&r, 0);
+            for (w = 0; w < 4096u; w++)
+                r.store.media[0][w] = (uint8_t)(w * 5u + (w >> 9) + 1u);
+            put_command_block(&r, 100, first == 1u ? FLOPPY_FUNC_WRITE_DATA : FLOPPY_FUNC_READ_DATA,
+                              0, 0, 4, 2000, 1500);
+            put_command_block(&r, 200, FLOPPY_FUNC_READ_DATA, 0, 0, 1, 4000, 512);
+            if (first == 2u)
+                wreg(&r, R_CONTROL, CW_AUTOLOAD);
+            else
+                program_go(&r, 100, CW_INT_ENABLE);
+            g_brk = &r; g_brk_seen = 0;
+            g_bus_hook = clear_in;
+            rig_run(&r);
+            g_bus_hook = NULL;
+            if (g_brk_seen <= g_brk_at)
+                break;
+            places++;
+
+            for (w = 0; w < RAM_WORDS; w++)
+            {
+                const bool data   = g_clr_then == 1u && w >= 4000u && w < 4512u;
+                const bool status = g_clr_then == 1u && w >= 206u && w < 212u;
+
+                if (!data && !status && w != g_clr_flight && r.bus.ram[w] != g_clr_ram[w])
+                    late++;
+                if (data && r.bus.ram[w] != clr_word(512u + 2u * (w - 4000u)))
+                    wrong++;
+            }
+            snprintf(msg, sizeof msg, "case %u cleared at place %u", i, g_brk_at);
+            CHECK(memcmp(g_clr_reg, fresh, sizeof fresh) == 0, msg);
+            CHECK(late == 0u && wrong == 0u && nd_floppy_dma_idle(&r.flp), msg);
+            registers(&r, after);
+            if (g_clr_then == 0u)
+                CHECK(memcmp(after, fresh, sizeof fresh) == 0, msg);
+            else if (g_clr_then == 1u)
+                CHECK((after[0] & 034u) == 010u && after[2] == (1u << 11), msg);
+            else
+                CHECK((after[0] & 030u) == 010u && rreg(&r, R_READDATA) == clr_word(0), msg);
+        }
+    }
+    /* Right after the start, before the disc side has seen it. */
+    for (i = 0; i < 2u; i++)
+    {
+        rig_init(&r, 0);
+        put_command_block(&r, 100, FLOPPY_FUNC_READ_DATA, 0, 0, 0, 2000, 512);
+        if (i == 0u)
+            program_go(&r, 100, CW_INT_ENABLE);
+        else
+            wreg(&r, R_CONTROL, CW_AUTOLOAD);
+        r.dev->vt->reset(r.dev);
+        r.dev->vt->tick(r.dev);
+        CHECK(nd_floppy_dma_idle(&r.flp) && !r.flp.dreq._queued && !r.flp.sreq._queued,
+              "a command not yet begun is gone");
+        registers(&r, g_clr_reg);
+        CHECK(memcmp(g_clr_reg, fresh, sizeof fresh) == 0, "... and shows nowhere");
+    }
+
+    printf("  %u places\n", places);
+    CHECK(places > 100u, "there were places to clear at");
+}
+
 int main(void)
 {
     printf("=== NDDeviceCore: FLOPPY DMA (3112) ===\n");
@@ -1134,6 +1249,7 @@ int main(void)
     test_autoload_device_clear_exits();
     test_trace_seam();
     test_bus_side_in_between();
+    test_master_clear_everywhere();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     printf("TB_RESULT: %s\n", (g_failures == 0) ? "PASS" : "FAIL");

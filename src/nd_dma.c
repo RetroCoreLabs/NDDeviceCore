@@ -62,6 +62,13 @@ bool nd_dma_submit(nd_dma_engine *e, nd_dma_request *req)
 bool nd_dma_submit_words(nd_dma_engine *e, nd_dma_request *req,
                          nd_dma_fetch_fn fetch, nd_dma_store_fn store)
 {
+    return nd_dma_submit_guarded(e, req, fetch, store, NULL);
+}
+
+bool nd_dma_submit_guarded(nd_dma_engine *e, nd_dma_request *req,
+                           nd_dma_fetch_fn fetch, nd_dma_store_fn store,
+                           const volatile bool *cancel)
+{
     uint32_t was;
 
     if (e == NULL || req == NULL)
@@ -86,6 +93,7 @@ bool nd_dma_submit_words(nd_dma_engine *e, nd_dma_request *req,
     req->_queued = true;
     req->_fetch  = fetch;
     req->_store  = store;
+    req->_cancel = cancel;
     req->done    = false;
     req->error   = false;
 
@@ -98,6 +106,19 @@ bool nd_dma_submit_words(nd_dma_engine *e, nd_dma_request *req,
     e->_tail = req;
     nd_hal_unlock(e->hal, e->ctx, was);
 
+    return true;
+}
+
+/* The device has called its request off: it ends here, before its next word.
+ * Not while a word is on the bus, that one is taken first. */
+static bool called_off(nd_dma_engine *e)
+{
+    const nd_dma_request *req = e->_head;
+
+    if (e->_finished || req->_cancel == NULL || !*req->_cancel)
+        return false;
+    e->_failed   = true;
+    e->_finished = true;
     return true;
 }
 
@@ -128,8 +149,11 @@ static void local_words(nd_dma_engine *e)
         {
             data = (req->_fetch != NULL) ? req->_fetch(req->requester, req, i) : req->buffer[i];
             was  = nd_hal_lock(e->hal, e->ctx);
-            e->_local->write(e->_local->ctx, addr, data);
+            if (!called_off(e))
+                e->_local->write(e->_local->ctx, addr, data);
             nd_hal_unlock(e->hal, e->ctx, was);
+            if (e->_finished)
+                return;
         }
         else
         {
@@ -154,7 +178,7 @@ static void start_word(nd_dma_engine *e)
     uint16_t wdata = 0u;
     bool     is_write;
 
-    if (req == NULL || e->_inflight || e->_finished || next_is_local(e))
+    if (req == NULL || e->_inflight || e->_finished || called_off(e) || next_is_local(e))
         return;                       /* our own memory: local_words() */
 
     /* On a memory write we present the buffer word; on a read the master
@@ -231,7 +255,7 @@ bool nd_dma_engine_tick(nd_dma_engine *e)
                                              * route an ordered completion      */
     else if (e->_inflight)
         (void)take_word(e);
-    else if (!e->_finished && next_is_local(e))
+    else if (!e->_finished && !called_off(e) && next_is_local(e))
     {
         nd_hal_unlock(e->hal, e->ctx, was);
         local_words(e);
