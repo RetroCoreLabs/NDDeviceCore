@@ -29,6 +29,7 @@
 
 #include "nd_floppy_dma.h"
 #include "nd_trace.h"
+#include "nd_scsi_start_program.h"
 
 /* The shared code has no string.h (tools/check-layering.sh). */
 static void copy_bytes(void *to, const void *from, uint32_t n)
@@ -262,6 +263,7 @@ static void begin_writeback(nd_floppy_dma *f);
 static void run_test(nd_floppy_dma *f);
 static void test_field(nd_floppy_dma *f);
 static void test_moved(nd_floppy_dma *f, bool error);
+static void scsi_start_moved(nd_floppy_dma *f, bool error);
 static void boot_fail(nd_floppy_dma *f, uint32_t reason);
 static void boot_present_word(nd_floppy_dma *f);
 
@@ -1008,6 +1010,11 @@ static void floppy_dma_complete(void *requester, nd_dma_request *req)
         test_moved(f, req->error);
         break;
 
+    case FLOPPY_PHASE_SCSI_PROGRAM:
+    case FLOPPY_PHASE_SCSI_JUMP:
+        scsi_start_moved(f, req->error);
+        break;
+
     case FLOPPY_PHASE_WRITEBACK:
         /* Status block written: ready for transfer, its interrupt, and idle. */
         was = FLP_LOCK(f);
@@ -1163,8 +1170,9 @@ static void floppy_storage_complete(void *requester, nd_storage_request *req)
  * If RFT never sets, the CPU hangs forever with no message. So every activate
  * must eventually set RFT, including at end of media (see boot_fail).
  *
- * `21560&` (load code bit 13 = 1) is the SEPARATE mass-storage DMA loader and
- * is NOT implemented here.                                                   */
+ * `21560&` (load code bit 13 = 1) is the SEPARATE mass-storage loader. On the
+ * card with SCSI it starts from a SCSI disc, see "start from a SCSI disc" below.
+ * What the plain 3112 does with it (ROM 34300G, 1C05H) is NOT implemented.    */
 
 /* End autoload with the classic failure end state: error 50 oct (no
  * bootstrap), hard error, RFT set so the polling microcode is released rather
@@ -1238,6 +1246,7 @@ static void execute_autoload(nd_floppy_dma *f)
 
     if (f->boot_refill || (f->phase == FLOPPY_PHASE_BOOT_READ && !f->boot_stale))
         return;
+    f->look_pending = false;            /* the later control word counts */
 
     if (!f->boot_active)
     {
@@ -1326,6 +1335,7 @@ static bool command_begins(nd_floppy_dma *f)
     f->device_active       = true;
     f->ready_for_transfer  = false;
     f->watchdog            = false;     /* it takes the card out of test 1 */
+    f->look_pending        = false;     /* the later control word counts */
     update_interrupt(f);
     return true;
 }
@@ -1355,6 +1365,85 @@ static void start_fetch(nd_floppy_dma *f)
     f->dreq.on_complete = floppy_dma_complete;
 
     submit_dma(f, NULL, NULL);
+}
+
+/* --- start from a SCSI disc ---------------------------------------------- *
+ *
+ * The ND-100 knows nothing of SCSI. Its microcode (MASS, the same for every disc)
+ * writes 0 to +1 twice, 0 to +3, 2000 octal to +7, 4 to +5, waits until bit 2 of
+ * +4 is gone, does it all again if there was an error, and starts at address 0.
+ *
+ * On the card (3207, floppy interface, sheets 6-9) every write to +3 takes "ready"
+ * away, and that interrupts the Z80. Its program (ROM 45900E, 02ABH) finds no
+ * command in the control word, then 0 in port 51H and 4 in port 52H: the two halves
+ * of the 2000 written to +7. That is the sign. It puts the start program into ND
+ * memory at 6000 and a jump to it at 0 (15B6H), and is ready. The 4 in +5 is read
+ * and not used. Any other value in +7: ready again, and nothing else (031DH). */
+
+#define SCSI_START_POINTER 02000u
+
+/* Control word without a command. The registers are read later, by tick(): the
+ * ND-100 has not written +7 yet. */
+static void execute_look(nd_floppy_dma *f)
+{
+    boot_exit(f);
+    if (!command_begins(f))
+        return;
+    f->look_from    = nd_hal_now(f->base.hal, f->base.ctx, &f->calls);
+    f->look_pending = true;
+}
+
+ND_UNLOCKED_LOOK static bool look_due(const nd_floppy_dma *f)
+{
+    return nd_hal_now(f->base.hal, f->base.ctx, &f->calls) - f->look_from >= FLOPPY_LOOK_TICKS;
+}
+
+static void submit_start(nd_floppy_dma *f, uint32_t address, uint16_t *words, uint32_t count)
+{
+    f->dreq.dir         = ND_DMA_TO_MEMORY;
+    f->dreq.mem_addr    = address;
+    f->dreq.buffer      = words;
+    f->dreq.word_count  = count;
+    f->dreq.requester   = f;
+    f->dreq.on_complete = floppy_dma_complete;
+    submit_dma(f, NULL, NULL);
+}
+
+static void start_scsi_program(nd_floppy_dma *f)
+{
+    copy_bytes(f->block_buf, SCSI_START_PROGRAM, sizeof(SCSI_START_PROGRAM));
+    submit_start(f, SCSI_START_ADDRESS, f->block_buf, SCSI_START_WORDS);
+}
+
+/* One of the two transfers is done. An error is kept for the end, and does not
+ * keep the second from being tried (056AH-0576H). */
+static void scsi_start_moved(nd_floppy_dma *f, bool error)
+{
+    uint32_t was;
+
+    if (error)
+        command_error(f, FLOPPY_ERR_BUS_DATA);
+    if (f->phase == FLOPPY_PHASE_SCSI_PROGRAM)
+    {
+        f->phase = FLOPPY_PHASE_SCSI_JUMP;
+        copy_bytes(f->cb, SCSI_START_JUMP, sizeof(SCSI_START_JUMP));
+        submit_start(f, 0u, f->cb, 2u);
+        return;
+    }
+    was = FLP_LOCK(f);
+    f->phase = FLOPPY_PHASE_IDLE;
+    if (f->aborted)
+    {
+        f->aborted = false;             /* cleared meanwhile: it shows nowhere */
+    }
+    else if (may_show(f))
+    {
+        f->data_out           = status_word1(f);        /* 0673H-067BH */
+        f->device_active      = false;
+        f->ready_for_transfer = true;
+        update_interrupt(f);
+    }
+    FLP_UNLOCK(f, was);
 }
 
 /* --- test mode ----------------------------------------------------------- *
@@ -1758,6 +1847,7 @@ static void floppy_reset(nd_device *dev)
     f->go_pending   = false;
     f->boot_refill  = false;
     f->test_pending = false;
+    f->look_pending = false;
     f->watchdog     = false;
     f->staged       = false;
     f->z80_sp       = 0;
@@ -1809,6 +1899,20 @@ static uint16_t floppy_tick(nd_device *dev)
             f->test_pending = false;
             begin = FLOPPY_PHASE_TEST_STAGE;
         }
+        else if (f->look_pending && look_due(f))
+        {
+            f->look_pending = false;
+            if (f->pointer_lo == SCSI_START_POINTER)
+            {
+                begin = FLOPPY_PHASE_SCSI_PROGRAM;
+            }
+            else
+            {
+                f->device_active      = false;
+                f->ready_for_transfer = true;
+                update_interrupt(f);
+            }
+        }
         f->phase = begin;
     }
     FLP_UNLOCK(f, was);
@@ -1819,6 +1923,8 @@ static uint16_t floppy_tick(nd_device *dev)
         boot_start_read(f);
     else if (begin == FLOPPY_PHASE_TEST_STAGE)
         start_test(f);
+    else if (begin == FLOPPY_PHASE_SCSI_PROGRAM)
+        start_scsi_program(f);
     return nd_look_16(&dev->interrupt_bits);
 }
 
@@ -1828,7 +1934,7 @@ ND_UNLOCKED_LOOK bool nd_floppy_dma_has_work(const nd_floppy_dma *f)
         return false;
     if (f->phase == FLOPPY_PHASE_IDLE)
         return f->go_pending || f->boot_refill || f->test_pending ||
-               (f->watchdog && watchdog_ends(f));
+               (f->watchdog && watchdog_ends(f)) || (f->look_pending && look_due(f));
     return (f->aborted || f->boot_stale) && !f->dreq._queued && !f->sreq._queued;
 }
 
@@ -1906,6 +2012,7 @@ static void floppy_write(nd_device *dev, uint32_t address, uint16_t value)
                 f->aborted = true;
             f->go_pending          = false;
             f->test_pending        = false;
+            f->look_pending        = false;
             f->watchdog            = false;
             f->error_code          = FLOPPY_ERR_OK;
             f->hard_error          = false;
@@ -1945,6 +2052,14 @@ static void floppy_write(nd_device *dev, uint32_t address, uint16_t value)
                 boot_exit(f);
                 execute_floppy_go(f, value);
             }
+        }
+        else if (f->scsi && !bit_set(value, CTL_DEVICE_CLEAR) &&
+                 !bit_set(value, CTL_TEST_MODE) && !f->int_enabled)
+        {
+            /* What port 50H tests at 02C7H: no command, no test, and the
+             * interrupt off (1D pin 15). With the interrupt on the real card is
+             * not ready for the same 85 us; that is not modelled. */
+            execute_look(f);
         }
         break;
 
@@ -2002,6 +2117,12 @@ void nd_floppy_dma_new_diskette(nd_floppy_dma *f, uint8_t unit)
     FLP_UNLOCK(f, was);
 }
 
+void nd_floppy_dma_set_scsi(nd_floppy_dma *f, bool scsi)
+{
+    if (f != NULL)
+        f->scsi = scsi;
+}
+
 bool nd_floppy_dma_init(nd_floppy_dma *f,
                         uint8_t thumbwheel,
                         const nd_bus_hal *hal,
@@ -2054,6 +2175,7 @@ bool nd_floppy_dma_init(nd_floppy_dma *f,
     fill_bytes(f->last_status, 0, sizeof(f->last_status));
     f->calls = 0;
     f->unit  = 0;
+    f->scsi  = false;
 
     f->phase = FLOPPY_PHASE_IDLE;       /* nothing under way for the reset to give up */
     floppy_reset(&f->base);

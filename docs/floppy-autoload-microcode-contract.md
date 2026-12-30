@@ -135,8 +135,9 @@ diskettes: sector 0 of `runSim/FLOPPY.IMG` and of
 Flagged honestly rather than papered over:
 
 1. the exact off-by-one of the **first data-word store address**;
-2. the **branch polarity of the MASS-path status polls** (only affects `21560&`, which we
-   are not implementing yet).
+2. the **branch polarity of the MASS-path status polls** (only affects `21560&`; on the card
+   with SCSI that is implemented in `nd_floppy_dma.c`, "start from a SCSI disc", and SINTRAN
+   starts that way in the emulator nd100x).
 
 ## 8. Fixtures
 

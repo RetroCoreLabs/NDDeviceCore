@@ -155,7 +155,9 @@ typedef enum
     FLOPPY_PHASE_TEST_STAGE,     /**< test: the boot block into the card's RAM */
     FLOPPY_PHASE_TEST_FIELD,     /**< test 13/14: fetching the 3-word field  */
     FLOPPY_PHASE_TEST_TO_MEM,    /**< test: card RAM -> ND memory            */
-    FLOPPY_PHASE_TEST_FROM_MEM   /**< test: ND memory -> card RAM            */
+    FLOPPY_PHASE_TEST_FROM_MEM,  /**< test: ND memory -> card RAM            */
+    FLOPPY_PHASE_SCSI_PROGRAM,   /**< SCSI start: the program into ND memory */
+    FLOPPY_PHASE_SCSI_JUMP       /**< SCSI start: the jump at address 0      */
 } nd_floppy_phase;
 
 /**
@@ -189,6 +191,12 @@ typedef enum
 /** Tracks on both sides together. Each may be formatted by itself, with another
  *  sector size or density; that too is only kept while the card has power. */
 #define FLOPPY_TRACKS           154u
+
+/** From a control word until the card's program has read the pointer registers:
+ *  339 clocks of its 4 MHz Z80 (ROM 45900E, 02ABH to the IN at 02D0H, with the
+ *  interrupt), 85 us. In ticks of nd_bus_hal.ticks. */
+#define FLOPPY_LOOK_TICKS       45u
+
 typedef struct
 {
     uint8_t error;   /**< 005, 006, 007 or 017 (deleted record); 0 = free */
@@ -284,6 +292,12 @@ typedef struct nd_floppy_dma
                                        nd_floppy_dma_new_diskette()          */
     uint8_t  z80_ram[FLOPPY_Z80_RAM_SIZE];
 
+    /* --- start from a SCSI disc (nd_floppy_dma_set_scsi) ---------------- */
+    bool     scsi;                /**< this is the floppy half of a SCSI card */
+    bool     look_pending;        /**< a control word without a command: the card
+                                   *   has yet to look at the pointer registers */
+    uint64_t look_from;           /**< since then                            */
+
     /* --- bus side -> disc side ------------------------------------------ *
      * A register write may come in an interrupt, in the middle of the disc
      * side's work (nd_bus_hal.lock): it never touches a queue or a running
@@ -311,7 +325,7 @@ bool nd_floppy_dma_has_work(const nd_floppy_dma *f);
 static inline bool nd_floppy_dma_idle(const nd_floppy_dma *f)
 {
     return f->phase == FLOPPY_PHASE_IDLE && !f->go_pending && !f->boot_refill &&
-           !f->test_pending;
+           !f->test_pending && !f->look_pending;
 }
 
 /**
@@ -333,6 +347,15 @@ bool nd_floppy_dma_init(nd_floppy_dma *f,
                         void *ctx,
                         nd_dma_engine *dma,
                         nd_storage_queue *store);
+
+/**
+ * This controller is the floppy half of ND's card with SCSI and floppy (3201),
+ * and the SCSI half has thumbwheel 0 (144300). Then it answers the ND-100's start
+ * command for SCSI (21560&, or the switch in position 9): it puts ND's start
+ * program into ND memory, which reads the SCSI disc. No diskette is needed, and
+ * 1560& still starts from one. Off after init; call it before the bus is running.
+ */
+void nd_floppy_dma_set_scsi(nd_floppy_dma *f, bool scsi);
 
 /** Convenience: the nd_device view of this core. */
 static inline nd_device *nd_floppy_dma_device(nd_floppy_dma *f)

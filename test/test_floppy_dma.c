@@ -1598,6 +1598,180 @@ static void test_clear_in_tests(void)
     CHECK(places > 40u, "there were places to clear at");
 }
 
+/* START FROM A SCSI DISC (21560&, switch position 9): the ND-100's microcode does
+ * these steps for any disc (nd-120-delilah-K.uc, MASS), and what it finds in memory
+ * afterwards must be ND's start program, as ROM 45900E of the card 3201 has it. */
+
+static void mass_load_steps(rig *r, unsigned gap)
+{
+    static const uint8_t  REG[5]   = {1, 1, 3, 7, 5};
+    static const uint16_t VALUE[5] = {0, 0, 0, 02000, 4};
+    unsigned i, t;
+
+    for (i = 0; i < 5u; i++)
+    {
+        wreg(r, REG[i], VALUE[i]);
+        for (t = 0; t < gap; t++)       /* the disc side runs in between */
+            r->dev->vt->tick(r->dev);
+    }
+}
+
+/* The microcode's wait: until bit 2 of +4 is gone. */
+static uint16_t mass_load_wait(rig *r)
+{
+    unsigned guard;
+
+    for (guard = 0; (rreg(r, R_STATUS2) & 004u) != 0u && guard < 100000u; guard++)
+    {
+        r->dev->vt->tick(r->dev);
+        nd_dma_engine_tick(&r->eng);
+        nd_storage_queue_tick(&r->queue);
+    }
+    return rreg(r, R_STATUS2);
+}
+
+/* Sum and place of all words: any wrong, missing or swapped word shows. */
+static uint32_t words_sum(const uint16_t *w, unsigned n)
+{
+    uint32_t a = 1, b = 0;
+    unsigned i;
+
+    for (i = 0; i < n; i++)
+    {
+        a = (a + w[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return (b << 16) | a;
+}
+
+/* Of the 596 words at 15DFH in the ROM file itself, worked out apart from the table. */
+#define START_SUM 0x6531C3D5u
+
+static void test_scsi_start(void)
+{
+    static rig r;
+    unsigned   i, gap, other, places = 0;
+    uint16_t   st;
+    char       msg[64];
+
+    printf("test_scsi_start\n");
+    for (gap = 0; gap < 9u; gap += 4u)
+    {
+        rig_init(&r, 0);
+        nd_floppy_dma_set_scsi(&r.flp, true);
+        r.store.attached[0] = false;            /* it asks for no diskette */
+        for (i = 0; i < RAM_WORDS; i++)
+            r.bus.ram[i] = 0xDEAD;
+        mass_load_steps(&r, gap);
+        CHECK_EQ(rreg(&r, R_STATUS2) & 014u, 004u, "busy, not ready");
+        CHECK_EQ(r.bus.ram[0], 0xDEAD, "nothing yet");
+        st = mass_load_wait(&r);
+        CHECK_EQ(st & 0234u, 010u, "ready, and no error");
+        CHECK_EQ(r.dev->interrupt_bits, 0, "no interrupt");
+        CHECK_EQ(r.bus.ram[0], 0125001, "a jump through the next word");
+        CHECK_EQ(r.bus.ram[1], 0006035, "... to the program's start");
+        CHECK_EQ(r.bus.ram[06014], 0144300, "the SCSI controller's address");
+        CHECK_EQ(words_sum(&r.bus.ram[06000], 596), START_SUM, "the whole program, as in the ROM");
+        for (i = 2, other = 0; i < RAM_WORDS; i++)
+            other += (i < 06000u || i >= 06000u + 596u) && r.bus.ram[i] != 0xDEAD;
+        CHECK_EQ(other, 0, "and nothing else");
+    }
+
+    /* The card looks at +7 only after a while; too late is no start command. */
+    rig_init(&r, 0);
+    nd_floppy_dma_set_scsi(&r.flp, true);
+    mass_load_steps(&r, FLOPPY_LOOK_TICKS + 1u);
+    rig_run(&r);
+    CHECK(r.bus.ram[0] == 0u && (rreg(&r, R_STATUS1) & 034u) == 010u, "+7 written too late");
+
+    /* Another value in +7: ready again, nothing moved. The next one works. */
+    wreg(&r, R_PTR_LO, 02001);
+    wreg(&r, R_CONTROL, 0);
+    CHECK_EQ(rreg(&r, R_STATUS1) & 034u, 004u, "every control word takes ready away");
+    rig_run(&r);
+    CHECK(r.bus.ram[0] == 0u && (rreg(&r, R_STATUS1) & 034u) == 010u, "not the start command");
+    mass_load_steps(&r, 0);
+    rig_run(&r);
+    CHECK_EQ(r.bus.ram[0], 0125001, "the start command after it");
+
+    /* A device clear before the card has looked: it forgets the start. */
+    r.bus.ram[0] = 0;
+    mass_load_steps(&r, 0);
+    wreg(&r, R_CONTROL, CW_DEV_CLEAR);
+    rig_run(&r);
+    CHECK_EQ(r.bus.ram[0], 0, "cleared before it looked: no start program");
+
+    /* Interrupt on, or a card without SCSI: never a start program. */
+    wreg(&r, R_PTR_LO, 02000);
+    r.bus.ram[0] = 0;
+    wreg(&r, R_CONTROL, CW_INT_ENABLE);
+    rig_run(&r);
+    CHECK_EQ(r.bus.ram[0], 0, "interrupt on: no start");
+    rig_init(&r, 0);
+    wreg(&r, R_CONTROL, CW_DEV_CLEAR);
+    mass_load_steps(&r, 0);
+    CHECK_EQ(rreg(&r, R_STATUS1) & 034u, 010u, "without SCSI: as before");
+    rig_run(&r);
+    CHECK_EQ(r.bus.ram[0], 0, "without SCSI: no start program");
+
+    /* No memory at 6000 or at 0: error 42, and the other part is there. */
+    for (i = 0; i < 2u; i++)
+    {
+        rig_init(&r, 0);
+        nd_floppy_dma_set_scsi(&r.flp, true);
+        r.bus.bad_from = (i == 0u) ? 06000u : 1u;
+        r.bus.bad_to   = (i == 0u) ? 07777u : 1u;
+        mass_load_steps(&r, 0);
+        st = mass_load_wait(&r);
+        CHECK_EQ(st & 034u, 030u, "ready, with an error");
+        CHECK_EQ(rreg(&r, R_READDATA) >> 9, 042, "error 42");
+        CHECK_EQ(r.bus.ram[(i == 0u) ? 0u : 06014u], (i == 0u) ? 0125001 : 0144300, "the other part");
+    }
+
+    /* A command right behind it wins, and 1560& still starts from a diskette. */
+    rig_init(&r, 0);
+    nd_floppy_dma_set_scsi(&r.flp, true);
+    r.store.media[0][0] = 0x12; r.store.media[0][1] = 0x34;
+    put_command_block(&r, 100, FLOPPY_FUNC_READ_DATA, 0, 0, 0, 2000, 512);
+    wreg(&r, R_CONTROL, 0);
+    program_go(&r, 100, CW_INT_ENABLE);
+    rig_run(&r);
+    CHECK(r.bus.ram[2000] == 0x1234 && r.bus.ram[0] == 0u, "a command after an empty control word");
+    r.dev->vt->reset(r.dev);
+    CHECK_EQ(boot_get_byte(&r, 0377), 0x34, "1560& reads the diskette");
+    mass_load_steps(&r, 0);
+    CHECK_EQ(mass_load_wait(&r) & 034u, 010u, "from 1560& to 21560&");
+    CHECK_EQ(r.bus.ram[0], 0125001, "... has the start program");
+    CHECK_EQ(boot_get_byte(&r, 0377), 0x34, "and back again");
+
+    /* Master clear at every place. */
+    for (g_brk_at = 0; ; g_brk_at++)
+    {
+        unsigned late = 0;
+
+        rig_init(&r, 0);
+        nd_floppy_dma_set_scsi(&r.flp, true);
+        g_brk = &r; g_brk_seen = 0; g_clr_then = 0;
+        g_bus_hook = clear_in;
+        mass_load_steps(&r, 0);
+        rig_run(&r);
+        g_bus_hook = NULL;
+        if (g_brk_seen <= g_brk_at)
+            break;
+        places++;
+        for (i = 0; i < RAM_WORDS; i++)
+            late += i != g_clr_flight && r.bus.ram[i] != g_clr_ram[i];
+        snprintf(msg, sizeof msg, "start cleared at place %u", g_brk_at);
+        CHECK(late == 0u && nd_floppy_dma_idle(&r.flp) && !r.flp.aborted, msg);
+        CHECK_EQ(rreg(&r, R_STATUS1), g_clr_reg[0], msg);
+        mass_load_steps(&r, 0);
+        rig_run(&r);
+        CHECK_EQ(words_sum(&r.bus.ram[06000], 596), START_SUM, msg);
+    }
+    printf("  %u places\n", places);
+    CHECK(places > 40u, "there were places to clear at");
+}
+
 /* Every test, or with an argument one part of them: "clear" the master clear at
  * every place (seconds), "rest" all others. CTest runs the parts side by side. */
 int main(int argc, char **argv)
@@ -1636,6 +1810,7 @@ int main(int argc, char **argv)
         test_autoload_device_clear_exits();
         test_trace_seam();
         test_bus_side_in_between();
+        test_scsi_start();
     }
 
     printf("%d checks, %d failures\n", g_checks, g_failures);

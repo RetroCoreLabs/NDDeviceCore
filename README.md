@@ -92,6 +92,10 @@ Consumers do **not** need this CMake file — the nd-120 harness just adds the
 | Winchester disk (3041/3038) | implemented | 500-507 (thumbwheel 0)<br>510-517 (thumbwheel 1) | 01 / 05 | 11 | yes |
 | SCSI (NCR 5386), with discs and a Tandberg TDC 3600 tape drive | implemented | 144300 (thumbwheel 0), +100 for each next | 140440-140443 | 11 | yes |
 
+With `nd_floppy_dma_set_scsi()` the floppy controller is the floppy half of ND's card
+with SCSI and floppy (3201) and starts the ND-100 from a SCSI disc (`21560&`): it puts
+ND's start program, taken from that card's ROM, into ND memory. The disc has SCSI ID 0.
+
 The tape drive keeps its cartridge as a `.tap` image, the format of the SIMH
 emulator. The discs' blocks are 1024 bytes, as SINTRAN has them.
 
