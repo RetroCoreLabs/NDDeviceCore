@@ -17,7 +17,8 @@ static uint8_t sense_key(void)
     const result r = command(DISC_ID, cdb, 6, 0x800, 4);
 
     CHECK(r.ok && r.status == 0 && r.left == 0, "request sense");
-    CHECK(mem_byte(0x800, 0) == 0x70, "extended sense");
+    /* Bit 7 is on when the block number in bytes 3 to 6 is valid. */
+    CHECK((mem_byte(0x800, 0) & 0x7F) == 0x70, "extended sense");
     return mem_byte(0x800, 2);
 }
 
@@ -80,7 +81,17 @@ static void test_registers(void)
 
 static void test_chip(void)
 {
+    uint32_t i;
+
     power_on();
+    /* SCSI-TV adaptor test 1 writes the control register and reads it back,
+     * bits 3 and 4 (which only the 5386 has) with the others. */
+    for (i = 0; i < 0x20; i++)
+    {
+        wr(NCR(ND_NCR_CONTROL, 1), (uint16_t)i);
+        CHECK(rd(NCR(ND_NCR_CONTROL, 0)) == i, "control register %02x", (unsigned)i);
+    }
+    wr(NCR(ND_NCR_CONTROL, 1), 0);
     /* Data turnaround: the driver's own check at start (command 013, data 376). */
     wr(NCR(ND_NCR_COMMAND, 1), 013);
     CHECK(!(rd(RSTAU) & ND_SCSI_STAT_NCR_INT), "waits for its byte");
@@ -269,6 +280,96 @@ static void test_blocks(void)
     r = command(DISC_ID, cdb, 10, 0x2000, 3072);
     CHECK(r.ok && r.status == 2 && sense_key() == 3, "a read that fails is told");
     g_io_error = false;
+}
+
+/** VERIFY, alone and with data to compare (SCSI-TV device test 14). */
+static void test_verify(void)
+{
+    static const uint8_t request[6] = {0x03, 0, 0, 0, 0xFF, 0};
+    uint8_t cdb[10] = {0x2A, 0, 0, 0, 1, 0x20, 0, 0, 2, 0};
+    result r;
+    uint32_t i;
+
+    power_on();
+    for (i = 0; i < 1024; i++)
+    {
+        g_mem[0x2000 + i] = (uint16_t)(i * 40503u);
+    }
+    r = command(DISC_ID, cdb, 10, 0x2000, 2048);
+    CHECK(r.ok && r.status == 0, "two blocks written");
+
+    cdb[0] = 0x2F;
+    cdb[1] = 0x02;
+    r = command(DISC_ID, cdb, 10, 0x2000, 2048);
+    CHECK(r.ok && r.status == 0 && r.left == 0, "the same data: %d %02x %u", r.ok, r.status,
+          (unsigned)r.left);
+    g_mem[0x2000 + 1023] ^= 1u;         /* the very last byte */
+    r = command(DISC_ID, cdb, 10, 0x2000, 2048);
+    CHECK(r.ok && r.status == 2, "one bit differs");
+    r = command(DISC_ID, request, 6, 0x800, 255);
+    CHECK(r.ok && r.status == 0 && r.left == 255 - 18, "all 18 sense bytes: %u",
+          (unsigned)r.left);
+    CHECK(mem_byte(0x800, 0) == 0xF0 && mem_byte(0x800, 2) == 0x0E, "miscompare");
+    CHECK(mem_byte(0x800, 5) == 0x01 && mem_byte(0x800, 6) == 0x21, "in the second block");
+    CHECK(mem_byte(0x800, 7) == 10 && mem_byte(0x800, 12) == 0x1D, "code 1D");
+    g_mem[0x2000 + 1023] ^= 1u;
+    r = command(DISC_ID, cdb, 10, 0x2000, 2048);
+    CHECK(r.ok && r.status == 0, "the disc was not changed");
+
+    /* Without data: the drive reads the blocks itself. */
+    cdb[1] = 0;
+    g_io_position = 0;
+    r = command(DISC_ID, cdb, 10, 0x2000, 0);
+    CHECK(r.ok && r.status == 0 && g_io_position == 0x121u * 1024u, "both blocks were read");
+    g_io_error = true;
+    r = command(DISC_ID, cdb, 10, 0x2000, 0);
+    CHECK(r.ok && r.status == 2, "a bad block is found");
+    g_io_error = false;
+    r = command(DISC_ID, request, 6, 0x800, 18);
+    CHECK(r.ok && r.left == 0 && mem_byte(0x800, 0) == 0xF0 && mem_byte(0x800, 2) == 3 &&
+              mem_byte(0x800, 6) == 0x20, "and named: %02x %02x %02x", mem_byte(0x800, 0),
+          mem_byte(0x800, 2), mem_byte(0x800, 6));
+    cdb[3] = 1;
+    cdb[4] = 0xF9;                      /* 1F920 = one behind the last block */
+    r = command(DISC_ID, cdb, 10, 0x2000, 0);
+    CHECK(r.ok && r.status == 2 && sense_key() == 5, "behind the end");
+}
+
+/** REASSIGN BLOCKS, as DISK-MM's REASSIGN sends it. */
+static void test_reassign(void)
+{
+    static const uint8_t cdb[6] = {0x07, 0, 0, 0, 0, 0};
+    result r;
+
+    power_on();
+    g_mem[0x2000] = 0;
+    g_mem[0x2001] = 8;                  /* two block numbers */
+    g_mem[0x2002] = 0;
+    g_mem[0x2003] = 500;
+    g_mem[0x2004] = 1;
+    g_mem[0x2005] = 0xF91F;             /* the last block */
+    g_image[500 % KEPT_BLOCKS * 1024u] = 0x5A;
+    r = command(DISC_ID, cdb, 6, 0x2000, 12);
+    CHECK(r.ok && r.status == 0 && r.left == 0, "two blocks: %d %02x %u", r.ok, r.status,
+          (unsigned)r.left);
+    CHECK(g_image[500 % KEPT_BLOCKS * 1024u] == 0x5A, "the data stays");
+    g_mem[0x2005] = 0xF920;
+    r = command(DISC_ID, cdb, 6, 0x2000, 12);
+    CHECK(r.ok && r.status == 2 && g_disc.sense[2] == 5 && g_disc.sense[6] == 0x20,
+          "no such block");
+    g_mem[0x2001] = 0;
+    r = command(DISC_ID, cdb, 6, 0x2000, 4);
+    CHECK(r.ok && r.status == 0 && r.left == 0, "none at all");
+    g_mem[0x2001] = 6;
+    r = command(DISC_ID, cdb, 6, 0x2000, 10);
+    CHECK(r.ok && r.status == 2 && r.left == 6 && sense_key() == 5, "half a number");
+    g_mem[0x2001] = 0xFFFC;
+    r = command(DISC_ID, cdb, 6, 0x2000, 4);
+    CHECK(r.ok && r.status == 2 && sense_key() == 5, "more than the drive takes");
+    g_read_only = true;
+    r = command(DISC_ID, cdb, 6, 0x2000, 4);
+    CHECK(r.ok && r.status == 2 && sense_key() == 7, "write protected");
+    g_read_only = false;
 }
 
 /** SCSI-TV device test 4: READ BUFFER tells the size, then patterns. */
@@ -536,6 +637,8 @@ int main(void)
     test_select();
     test_answers();
     test_blocks();
+    test_verify();
+    test_reassign();
     test_buffer();
     /* The same with the words moving before the card is activated: some of them,
      * most of them, all of them. */
@@ -543,6 +646,7 @@ int main(void)
     {
         test_answers();
         test_blocks();
+        test_verify();
         test_buffer();
     }
     g_before_activate = 0;

@@ -314,7 +314,13 @@ void nd_ncr5386_write(nd_ncr5386 *c, uint8_t reg, uint8_t value)
         }
         break;
     case ND_NCR_CONTROL:
-        c->control = value & 7u;
+        /* The 5386's own bits are kept as well: ND's SCSI-TV reads them back.
+         *   Bit 3, Valid Phase Enable: "an interrupt for phase changes only when
+         *   REQ becomes active" (NCR SCSI Engineering Notebook Rev 2, item 2).
+         *   step_transfer() works that way with the bit off too: the only
+         *   difference is that the interrupt comes with REQ and not before it.
+         *   Bit 4: "reserved for synchronized operation" (User's Guide). */
+        c->control = value & 0x1Fu;
         break;
     case ND_NCR_DEST_ID:
         c->dest_id = value & 7u;

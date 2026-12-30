@@ -4,8 +4,8 @@
 ** Written from NCR's own documents:                                     **
 **   - "NCR 5385E SCSI Protocol Controller Data Sheet", May 1985 (DS)    **
 **   - "NCR 5385E/5386 SCSI Protocol Controller User's Guide", May 1985  **
-** The 5386 is the 5385E with a few additions (pass parity, valid phase  **
-** enable) that ND's card does not use.                                  **
+**   - "NCR SCSI Engineering Notebook", Rev 2, October 1985: what the    **
+**     5386 has that the 5385E has not                                   **
 **                                                                       **
 ** Initiator only. The ND card is always the one that selects, so the    **
 ** target commands (Send, Receive) are never valid, and the chip answers **

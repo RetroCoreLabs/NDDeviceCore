@@ -52,9 +52,13 @@ typedef enum nd_scsi_disc_work
     ND_SCSI_DISC_REPLY,         /**< a short answer; then GOOD                */
     ND_SCSI_DISC_READ,          /**< a block has been sent                    */
     ND_SCSI_DISC_WRITE,         /**< a block has come                         */
+    ND_SCSI_DISC_VERIFY,        /**< a block is read, and goes nowhere        */
+    ND_SCSI_DISC_COMPARE,       /**< a block has come; the disc's is next     */
     ND_SCSI_DISC_BUFFER_OUT,    /**< READ BUFFER: header sent, now the data   */
     ND_SCSI_DISC_BUFFER_IN,     /**< WRITE BUFFER: header came, now the data  */
     ND_SCSI_DISC_MODE_LIST,     /**< the MODE SELECT list has come            */
+    ND_SCSI_DISC_REASSIGN_HEAD, /**< REASSIGN BLOCKS: how many blocks         */
+    ND_SCSI_DISC_REASSIGN_LIST, /**< and their numbers                        */
     ND_SCSI_DISC_FORMAT         /**< the defect list header has come          */
 } nd_scsi_disc_work;
 

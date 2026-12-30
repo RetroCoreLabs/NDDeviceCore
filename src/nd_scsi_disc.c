@@ -14,6 +14,7 @@
 #define SC_TEST_UNIT_READY    0x00u
 #define SC_REQUEST_SENSE      0x03u
 #define SC_FORMAT_UNIT        0x04u
+#define SC_REASSIGN_BLOCKS    0x07u
 #define SC_READ_6             0x08u
 #define SC_WRITE_6            0x0Au
 #define SC_SEEK_6             0x0Bu
@@ -38,9 +39,11 @@
 #define SK_ILLEGAL_REQUEST 0x05u
 #define SK_UNIT_ATTENTION  0x06u
 #define SK_DATA_PROTECT    0x07u
+#define SK_MISCOMPARE      0x0Eu
 #define ASC_NOT_READY      0x04u
 #define ASC_WRITE_ERROR    0x0Cu
 #define ASC_READ_ERROR     0x11u
+#define ASC_MISCOMPARE     0x1Du
 #define ASC_BAD_COMMAND    0x20u
 #define ASC_BAD_BLOCK      0x21u
 #define ASC_BAD_FIELD      0x24u
@@ -49,7 +52,7 @@
 #define ASC_POWER_ON       0x29u
 
 #define INQUIRY_BYTES        56u
-#define REQUEST_SENSE_BYTES  4u
+#define SHORT_SENSE_BYTES    4u
 #define BUFFER_HEADER_BYTES  4u
 #define DEFECT_HEADER_BYTES  4u
 #define LAST_LBA             (ND_SCSI_DISC_BLOCKS - 1u)
@@ -77,6 +80,16 @@ static void finish(nd_scsi_disc *d, uint8_t status)
 static void check(nd_scsi_disc *d, uint8_t key, uint8_t code)
 {
     set_sense(d, key, code);
+    finish(d, ND_SCSI_CHECK_CONDITION);
+}
+
+/** An error in one block: the sense data names it (byte 0 bit 7 = "valid", and
+ *  the block number in bytes 3 to 6). */
+static void check_block(nd_scsi_disc *d, uint8_t key, uint8_t code)
+{
+    set_sense(d, key, code);
+    d->sense[0] |= 0x80u;
+    put_32(&d->sense[3], d->lba);
     finish(d, ND_SCSI_CHECK_CONDITION);
 }
 
@@ -113,6 +126,23 @@ static bool ready(nd_scsi_disc *d)
     return false;
 }
 
+/** The disc is there and may be written. */
+static bool writable(nd_scsi_disc *d)
+{
+    bool read_only;
+
+    if (!ready(d))
+    {
+        return false;
+    }
+    (void)media(d, &read_only);
+    if (read_only)
+    {
+        check(d, SK_DATA_PROTECT, ASC_WRITE_PROTECT);
+    }
+    return !read_only;
+}
+
 /* ---- blocks ------------------------------------------------------------- */
 
 static void storage_done(void *requester, nd_storage_request *req);
@@ -132,8 +162,8 @@ static void start_block(nd_scsi_disc *d, nd_storage_op op)
     if (!nd_storage_submit(d->storage, r))
     {
         d->request_runs = false;
-        check(d, SK_MEDIUM_ERROR,
-              op == ND_STORAGE_READ_BLOCK ? ASC_READ_ERROR : ASC_WRITE_ERROR);
+        check_block(d, SK_MEDIUM_ERROR,
+                    op == ND_STORAGE_READ_BLOCK ? ASC_READ_ERROR : ASC_WRITE_ERROR);
     }
 }
 
@@ -157,6 +187,45 @@ static void next_write(nd_scsi_disc *d)
     nd_scsi_target_receive(&d->target, d->sector, ND_SCSI_DISC_BLOCK_BYTES);
 }
 
+static void next_verify(nd_scsi_disc *d)
+{
+    if (d->blocks_left == 0)
+    {
+        finish(d, ND_SCSI_GOOD);
+    }
+    else if (d->work == ND_SCSI_DISC_COMPARE)
+    {
+        /* Into the drive's own buffer: the sector buffer is for the disc's side
+         * of the comparison. WRITE BUFFER's data is gone then, as on a drive
+         * whose buffer all data passes through. */
+        nd_scsi_target_receive(&d->target, d->buffer, ND_SCSI_DISC_BLOCK_BYTES);
+    }
+    else
+    {
+        start_block(d, ND_STORAGE_READ_BLOCK);
+    }
+}
+
+/** A block of the disc is in for VERIFY. @return false if it is not the block
+ *  the card sent; the command is over then. */
+static bool block_verified(nd_scsi_disc *d)
+{
+    uint32_t i;
+
+    if (d->work == ND_SCSI_DISC_COMPARE)
+    {
+        for (i = 0; i < ND_SCSI_DISC_BLOCK_BYTES; i++)
+        {
+            if (d->sector[i] != d->buffer[i])
+            {
+                check_block(d, SK_MISCOMPARE, ASC_MISCOMPARE);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static void run_command(nd_scsi_disc *d);
 
 static void storage_done(void *requester, nd_storage_request *req)
@@ -178,8 +247,12 @@ static void storage_done(void *requester, nd_storage_request *req)
     }
     if (req->error)
     {
-        check(d, SK_MEDIUM_ERROR,
-              d->work == ND_SCSI_DISC_READ ? ASC_READ_ERROR : ASC_WRITE_ERROR);
+        check_block(d, SK_MEDIUM_ERROR,
+                    d->work == ND_SCSI_DISC_WRITE ? ASC_WRITE_ERROR : ASC_READ_ERROR);
+        return;
+    }
+    if (!block_verified(d))
+    {
         return;
     }
     d->lba++;
@@ -188,14 +261,20 @@ static void storage_done(void *requester, nd_storage_request *req)
     {
         nd_scsi_target_send(&d->target, d->sector, ND_SCSI_DISC_BLOCK_BYTES);
     }
+    else if (d->work != ND_SCSI_DISC_WRITE)
+    {
+        next_verify(d);
+    }
     else
     {
         next_write(d);
     }
 }
 
-static void command_blocks(nd_scsi_disc *d, bool write)
+/** Every command that goes through blocks, one after the other. */
+static void command_blocks(nd_scsi_disc *d, nd_scsi_disc_work work)
 {
+    const bool write = work == ND_SCSI_DISC_WRITE;
     const uint8_t *cdb = d->target.cdb;
     bool read_only;
 
@@ -224,14 +303,18 @@ static void command_blocks(nd_scsi_disc *d, bool write)
         check(d, SK_DATA_PROTECT, ASC_WRITE_PROTECT);
         return;
     }
-    d->work = write ? ND_SCSI_DISC_WRITE : ND_SCSI_DISC_READ;
+    d->work = work;
     if (write)
     {
         next_write(d);
     }
-    else
+    else if (work == ND_SCSI_DISC_READ)
     {
         next_read(d);
+    }
+    else
+    {
+        next_verify(d);
     }
 }
 
@@ -474,6 +557,49 @@ static void format_done(nd_scsi_disc *d)
     finish(d, ND_SCSI_GOOD);
 }
 
+/**
+ * REASSIGN BLOCKS, the header is in: two bytes of nothing, then the length of
+ * the block numbers that follow, four bytes each.
+ */
+static void reassign_list(nd_scsi_disc *d)
+{
+    d->rest = get_16(&d->list[2]);
+    if (d->rest % 4u != 0 || d->rest > sizeof d->list)
+    {
+        check(d, SK_ILLEGAL_REQUEST, ASC_BAD_FIELD);
+        return;
+    }
+    if (d->rest == 0)
+    {
+        finish(d, ND_SCSI_GOOD);
+        return;
+    }
+    d->work = ND_SCSI_DISC_REASSIGN_LIST;
+    nd_scsi_target_receive(&d->target, d->list, d->rest);
+}
+
+/**
+ * REASSIGN BLOCKS, the numbers are in. The drive gives each block a new place on
+ * the platters; its number stays. An image has no bad places and only one place
+ * for each number, so no block moves, and each keeps its data (the standard
+ * lets the drive choose what the block holds afterwards).
+ */
+static void reassign_done(nd_scsi_disc *d)
+{
+    uint32_t at;
+
+    for (at = 0; at < d->rest; at += 4u)
+    {
+        d->lba = get_32(&d->list[at]);
+        if (d->lba > LAST_LBA)
+        {
+            check_block(d, SK_ILLEGAL_REQUEST, ASC_BAD_BLOCK);
+            return;
+        }
+    }
+    finish(d, ND_SCSI_GOOD);
+}
+
 static void run_command(nd_scsi_disc *d)
 {
     const uint8_t *cdb = d->target.cdb;
@@ -499,10 +625,11 @@ static void run_command(nd_scsi_disc *d)
         finish(d, ND_SCSI_GOOD);
         break;
     case SC_REQUEST_SENSE:
-        /* Four bytes, not the eighteen of extended sense: what SINTRAN is known
-         * to mount with. */
-        copy_bytes(d->list, d->sense, REQUEST_SENSE_BYTES);
-        reply(d, REQUEST_SENSE_BYTES);
+        /* All eighteen, as a real drive sent them to SINTRAN, or as many as the
+         * card has room for. No room given means four bytes: the rule of the
+         * first SCSI standard, X3.131-1986. */
+        copy_bytes(d->list, d->sense, ND_SCSI_SENSE_BYTES);
+        reply(d, cdb[4] ? smaller(ND_SCSI_SENSE_BYTES, cdb[4]) : SHORT_SENSE_BYTES);
         break;
     case SC_INQUIRY:
         command_inquiry(d);
@@ -514,11 +641,11 @@ static void run_command(nd_scsi_disc *d)
         break;
     case SC_READ_6:
     case SC_READ_10:
-        command_blocks(d, false);
+        command_blocks(d, ND_SCSI_DISC_READ);
         break;
     case SC_WRITE_6:
     case SC_WRITE_10:
-        command_blocks(d, true);
+        command_blocks(d, ND_SCSI_DISC_WRITE);
         break;
     case SC_SEEK_6:
         if (!ready(d))
@@ -533,14 +660,8 @@ static void run_command(nd_scsi_disc *d)
         finish(d, ND_SCSI_GOOD);
         break;
     case SC_VERIFY_10:
-        if (cdb[1] & 0x02u)             /* compare with data sent: not there */
-        {
-            check(d, SK_ILLEGAL_REQUEST, ASC_BAD_COMMAND);
-        }
-        else if (ready(d))
-        {
-            finish(d, ND_SCSI_GOOD);
-        }
+        /* Bit 1, "byte check": the card sends the data the disc should have. */
+        command_blocks(d, (cdb[1] & 0x02u) ? ND_SCSI_DISC_COMPARE : ND_SCSI_DISC_VERIFY);
         break;
     case SC_INIT_DRIVE_PARAMS:          /* eight bytes, for older controllers */
         d->work = ND_SCSI_DISC_REPLY;
@@ -561,6 +682,14 @@ static void run_command(nd_scsi_disc *d)
         d->work = ND_SCSI_DISC_FORMAT;
         nd_scsi_target_receive(&d->target, d->list,
                                (cdb[1] & 0x10u) ? DEFECT_HEADER_BYTES : 0u);
+        break;
+    case SC_REASSIGN_BLOCKS:
+        if (!writable(d))
+        {
+            break;
+        }
+        d->work = ND_SCSI_DISC_REASSIGN_HEAD;
+        nd_scsi_target_receive(&d->target, d->list, DEFECT_HEADER_BYTES);
         break;
     case SC_RECEIVE_DIAGNOSTIC:
     case SC_SEND_DIAGNOSTIC:
@@ -603,6 +732,10 @@ static void on_next(void *owner)
     case ND_SCSI_DISC_WRITE:
         start_block(d, ND_STORAGE_WRITE_BLOCK);
         break;
+    case ND_SCSI_DISC_COMPARE:
+        start_block(d, ND_STORAGE_READ_BLOCK);
+        break;
+    case ND_SCSI_DISC_VERIFY:           /* has no data phase */
     case ND_SCSI_DISC_BUFFER_OUT:
     case ND_SCSI_DISC_BUFFER_IN:
         rest = d->rest;
@@ -623,6 +756,12 @@ static void on_next(void *owner)
     case ND_SCSI_DISC_MODE_LIST:
         apply_mode_list(d);
         finish(d, ND_SCSI_GOOD);
+        break;
+    case ND_SCSI_DISC_REASSIGN_HEAD:
+        reassign_list(d);
+        break;
+    case ND_SCSI_DISC_REASSIGN_LIST:
+        reassign_done(d);
         break;
     case ND_SCSI_DISC_FORMAT:
         format_done(d);
