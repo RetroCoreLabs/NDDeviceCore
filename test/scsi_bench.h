@@ -87,6 +87,25 @@ static uint64_t ticks(void *ctx)
     return g_now;
 }
 
+/** Called each time the card lets go of its lock: what the bus side can see. */
+static void (*g_on_unlock)(void);
+
+static uint32_t lock(void *ctx)
+{
+    (void)ctx;
+    return 0;
+}
+
+static void unlock(void *ctx, uint32_t was)
+{
+    (void)ctx;
+    (void)was;
+    if (g_on_unlock)
+    {
+        g_on_unlock();
+    }
+}
+
 /* ---- the image: each request takes some rounds --------------------------- */
 
 #define IMAGE_BYTES (ND_SCSI_DISC_BLOCKS * ND_SCSI_DISC_BLOCK_BYTES)
@@ -170,7 +189,8 @@ static bool io_info(void *ctx, uint8_t unit, uint64_t *size, bool *ro, bool *att
 }
 
 static const nd_bus_hal     HAL = {.dma_start = mem_start, .dma_poll = mem_poll,
-                                   .dma_busy = mem_busy, .ticks = ticks};
+                                   .dma_busy = mem_busy, .ticks = ticks,
+                                   .lock = lock, .unlock = unlock};
 static const nd_storage_dev DEV = {io_start, io_poll, io_busy, io_info, NULL};
 
 static nd_dma_engine    g_dma;

@@ -270,6 +270,46 @@ static bool step_locked(nd_scsi_target *t, nd_scsi_target_event *event)
     nd_scsi_bus *b = t->bus;
     const uint8_t in = b->ctrl_i;
 
+    /* The information phases, one REQ/ACK handshake at a time. Looked at first:
+     * a byte of a block comes here twice. Outside those phases neither of the
+     * two flags is on. */
+    if (t->req_on)
+    {
+        if (!(in & ND_SCSI_ACK))
+        {
+            return false;
+        }
+        if (t->state == ND_SCSI_T_DATA_IN)
+        {
+            b->data_t = 0;
+            t->position++;
+        }
+        else if (phase_of(t->state) & ND_SCSI_IO)
+        {
+            b->data_t = 0;
+        }
+        else
+        {
+            byte_taken(t, b->data_i);
+        }
+        nd_scsi_target_req_off(t);
+        return true;
+    }
+    if (t->ack_wait)
+    {
+        if (in & ND_SCSI_ACK)
+        {
+            return false;
+        }
+        t->ack_wait = false;
+        if (t->state != ND_SCSI_T_DATA_IN && t->state != ND_SCSI_T_DATA_OUT)
+        {
+            *event = byte_over(t);
+            return true;
+        }
+        /* In a data phase the next REQ comes as soon as ACK is off. */
+    }
+
     switch (t->state)
     {
     case ND_SCSI_T_FREE:
@@ -309,44 +349,6 @@ static bool step_locked(nd_scsi_target *t, nd_scsi_target_event *event)
         break;
     }
 
-    /* The information phases, one REQ/ACK handshake at a time. */
-    if (t->req_on)
-    {
-        if (!(in & ND_SCSI_ACK))
-        {
-            return false;
-        }
-        if (phase_of(t->state) & ND_SCSI_IO)
-        {
-            b->data_t = 0;
-            if (t->state == ND_SCSI_T_DATA_IN)
-            {
-                t->position++;
-            }
-        }
-        else
-        {
-            byte_taken(t, b->data_i);
-        }
-        b->ctrl_t &= (uint8_t)~ND_SCSI_REQ;
-        t->req_on = false;
-        t->ack_wait = true;
-        return true;
-    }
-    if (t->ack_wait)
-    {
-        if (in & ND_SCSI_ACK)
-        {
-            return false;
-        }
-        t->ack_wait = false;
-        *event = byte_over(t);
-        if (t->state != ND_SCSI_T_DATA_IN && t->state != ND_SCSI_T_DATA_OUT)
-        {
-            return true;
-        }
-        /* In a data phase the next REQ comes as soon as ACK is off. */
-    }
     if (t->state == ND_SCSI_T_DATA_IN || t->state == ND_SCSI_T_DATA_OUT)
     {
         if (t->position >= t->length)
@@ -381,8 +383,7 @@ static bool step_locked(nd_scsi_target *t, nd_scsi_target_event *event)
     {
         b->data_t = MSG_COMMAND_COMPLETE;
     }
-    b->ctrl_t = (uint8_t)(ND_SCSI_BSY | ND_SCSI_REQ | phase_of(t->state));
-    t->req_on = true;
+    nd_scsi_target_req_on(t, phase_of(t->state));
     return true;
 }
 

@@ -144,6 +144,38 @@ void    nd_ncr5386_dma_give(nd_ncr5386 *c, uint8_t value);
 /** Bytes the running transfer still wants over DMA (0 = none runs). */
 uint32_t nd_ncr5386_dma_left(const nd_ncr5386 *c);
 
+/* The chip's half of one byte's REQ/ACK handshake, line by line. Used by
+ * nd_ncr5386_step(), which finds out each time what comes next, and by the card
+ * in the middle of a block, where it is known (nd_scsi.c, data_bytes). */
+
+/** In: the byte on the lines goes into the data register. */
+static inline void nd_ncr5386_latch(nd_ncr5386 *c)
+{
+    c->data = c->bus->data_t;
+    c->data_full = true;
+}
+
+/** Out: the byte in the data register goes on the lines. */
+static inline void nd_ncr5386_put(nd_ncr5386 *c)
+{
+    c->bus->data_i = c->data;
+}
+
+static inline void nd_ncr5386_ack_on(nd_ncr5386 *c)
+{
+    c->bus->ctrl_i |= ND_SCSI_ACK;
+}
+
+static inline void nd_ncr5386_ack_off(nd_ncr5386 *c)
+{
+    c->bus->ctrl_i &= (uint8_t)~ND_SCSI_ACK;
+    c->bus->data_i = 0;
+}
+
+/** Bytes, but for the last, of a DMA Transfer Info that is running and has REQ
+ *  for its next byte. 0: nothing of the kind, or something else to look at. */
+uint32_t nd_ncr5386_bytes_ahead(const nd_ncr5386 *c);
+
 /**
  * One move of the sequencer.
  * @param now the time in HAL ticks, for the select timeout

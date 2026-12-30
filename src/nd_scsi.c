@@ -16,13 +16,26 @@
 
 #define MAR_MASK 0x00FFFFFFu
 
-/** Moves of chip and drives in one go, under one lock: the bus side of the card
- *  waits for as long. Two moves are one byte. Measured on LOKI at 150 MHz:
- *  1.9 us a move. Four of them held the lock for 8.1 us, a whole ND-100 bus
- *  cycle; two hold it for at most 4.9 us. */
-#define MOVES_PER_TURN 2u
-/** Goes in one tick(), before other controllers get their turn. */
-#define TURNS_PER_TICK 128u
+/* How much is done under one lock: the bus side of the card waits for as long,
+ * and an ND-100 bus cycle is 8 us. Longest wait measured on LOKI at 150 MHz,
+ * reading a disc: 1 move and 6 bytes 3.9 us, 1 and 8 4.7 us, 2 moves and 4 to
+ * 8 bytes 5.0 to 5.4 us. */
+
+/** Moves of chip and drives: commands, status, and the first and last byte of a
+ *  block. */
+#ifndef MOVES_PER_TURN                   /* the test sets its own */
+#define MOVES_PER_TURN 1u
+#endif
+/** Bytes in the middle of a block (data_bytes). 183 KB/s on LOKI, against 82
+ *  when each byte was two moves. */
+#ifndef BYTES_PER_TURN
+#define BYTES_PER_TURN 6u
+#endif
+/** Turns in one tick(), before other controllers get theirs. LOKI gives disc
+ *  work 600 us of every millisecond: a tick has to fit in that several times. */
+#ifndef TURNS_PER_TICK
+#define TURNS_PER_TICK 32u
+#endif
 /** The clock is only for waits of tenths of milliseconds and more: not read every time. */
 #define TURNS_PER_CLOCK 16u
 
@@ -50,11 +63,17 @@ static nd_scsi *self_of(nd_device *d)
  */
 static void update(nd_scsi *s)
 {
+    bool wanted;
+
     if (s->bus.rst || (nd_ncr5386_int(&s->chip) && !s->chip.hold_end))
     {
         s->busy = false;
     }
-    nd_device_set_interrupt(&s->base, s->int_enabled && !s->busy);
+    wanted = s->int_enabled && !s->busy;
+    if (wanted != (((s->base.interrupt_bits >> SCSI_LEVEL) & 1u) != 0u))
+    {
+        nd_device_set_interrupt(&s->base, wanted);
+    }
 }
 
 static uint16_t status_word(const nd_scsi *s)
@@ -354,6 +373,45 @@ static void start_dma(nd_scsi *s, nd_dma_dir dir, uint32_t count)
     s->dma_runs = nd_dma_submit_guarded(s->dma, r, NULL, NULL, &s->dma_drop);
 }
 
+/** The card takes a byte from the chip: the first of a word is the high one. */
+static void card_takes(nd_scsi *s)
+{
+    const uint8_t byte = s->chip.data;
+
+    s->chip.data_full = false;
+    if (!s->low_byte)
+    {
+        s->data = (uint16_t)((s->data & 0x00FFu) | ((uint32_t)byte << 8));
+        s->low_byte = true;
+    }
+    else
+    {
+        s->data = (uint16_t)((s->data & 0xFF00u) | byte);
+        s->low_byte = false;
+        s->words[s->words_have++] = s->data;
+        s->chip.hold_end = true;
+    }
+}
+
+/** The card gives the chip its next byte. */
+static void card_gives(nd_scsi *s)
+{
+    if (!s->low_byte)
+    {
+        s->data = s->words[s->words_at];
+        s->mar = (s->mar + 1u) & MAR_MASK;
+        s->low_byte = true;
+        s->chip.data = (uint8_t)(s->data >> 8);
+    }
+    else
+    {
+        s->words_at++;
+        s->low_byte = false;
+        s->chip.data = (uint8_t)s->data;
+    }
+    s->chip.data_full = true;
+}
+
 /**
  * Moves one byte between chip and card, or starts the memory side. Under the
  * lock. @return true if something changed
@@ -368,26 +426,16 @@ static bool pump(nd_scsi *s)
     {
         return false;
     }
-    wants = (s->control & ND_SCSI_CTRL_DMA) && nd_ncr5386_dreq(c) &&
+    /* DREQ to memory is a full data register, from memory an empty one: that is
+     * quick to see, and rules out every other call. */
+    wants = (s->control & ND_SCSI_CTRL_DMA) && c->data_full == to_memory && nd_ncr5386_dreq(c) &&
             nd_ncr5386_dreq_in(c) == to_memory;
 
     if (to_memory)
     {
         if (wants && s->words_have < ND_SCSI_DMA_WORDS)
         {
-            const uint8_t byte = nd_ncr5386_dma_take(c);
-            if (!s->low_byte)
-            {
-                s->data = (uint16_t)((s->data & 0x00FFu) | ((uint32_t)byte << 8));
-                s->low_byte = true;
-            }
-            else
-            {
-                s->data = (uint16_t)((s->data & 0xFF00u) | byte);
-                s->low_byte = false;
-                s->words[s->words_have++] = s->data;
-                c->hold_end = true;
-            }
+            card_takes(s);
             return true;
         }
         /* The buffer is full, or no more will come: the chip wants to tell the
@@ -407,19 +455,7 @@ static bool pump(nd_scsi *s)
     }
     if (s->words_at < s->words_have)
     {
-        if (!s->low_byte)
-        {
-            s->data = s->words[s->words_at];
-            s->mar = (s->mar + 1u) & MAR_MASK;
-            s->low_byte = true;
-            nd_ncr5386_dma_give(c, (uint8_t)(s->data >> 8));
-        }
-        else
-        {
-            s->words_at++;
-            s->low_byte = false;
-            nd_ncr5386_dma_give(c, (uint8_t)s->data);
-        }
+        card_gives(s);
         return true;
     }
     /* No further than the transfer goes: what lies behind may not be memory. */
@@ -428,6 +464,75 @@ static bool pump(nd_scsi *s)
         s->words_have = 0;
         s->words_at = 0;
         start_dma(s, ND_DMA_FROM_MEMORY, left < ND_SCSI_DMA_WORDS ? left : ND_SCSI_DMA_WORDS);
+    }
+    return true;
+}
+
+/**
+ * Bytes in the middle of a block, under the lock. move() finds out twice for
+ * every byte what comes next, and that took LOKI longer than the SD card. Here
+ * it is known: neither side changes phase, stops, or runs out before the last
+ * of these bytes, and nobody else can touch a line while the lock is held. The
+ * lines go through the same four changes for each byte, with the same work
+ * between them and in the same order as in move(). The first and the last byte
+ * of anything are move()'s.
+ * @return true if any byte was moved
+ */
+static bool data_bytes(nd_scsi *s)
+{
+    nd_ncr5386 *c = &s->chip;
+    nd_scsi_target *t = s->active;
+    const bool in = (c->phase & ND_SCSI_IO) != 0;
+    uint32_t n = nd_ncr5386_bytes_ahead(c);
+    uint32_t room;
+
+    if (n == 0 || !t || s->dma_runs || s->dma_error || !(s->control & ND_SCSI_CTRL_DMA) ||
+        ((s->control & ND_SCSI_CTRL_TO_MEMORY) != 0) != in)
+    {
+        return false;
+    }
+    room = nd_scsi_target_bytes_ahead(t);
+    n = room < n ? room : n;
+    /* In: not the byte that fills the buffer. Out: as many as are there. */
+    room = in ? 2u * (ND_SCSI_DMA_WORDS - s->words_have) : 2u * (s->words_have - s->words_at);
+    room -= (s->low_byte && room > 0) ? 1u : 0u;
+    room -= (in && room > 0) ? 1u : 0u;
+    n = room < n ? room : n;
+    n = BYTES_PER_TURN < n ? BYTES_PER_TURN : n;
+    if (n == 0)
+    {
+        return false;
+    }
+
+    for (room = n; room > 0; room--)
+    {
+        if (in)
+        {
+            nd_ncr5386_latch(c);
+            c->count--;
+            nd_ncr5386_ack_on(c);
+            card_takes(s);
+            s->bus.data_t = 0;
+            t->position++;
+            nd_scsi_target_req_off(t);
+            nd_ncr5386_ack_off(c);
+            t->ack_wait = false;
+            s->bus.data_t = t->buffer[t->position];
+            nd_scsi_target_req_on(t, ND_SCSI_DATA_IN);
+        }
+        else
+        {
+            nd_ncr5386_put(c);
+            c->data_full = false;
+            c->count--;
+            nd_ncr5386_ack_on(c);
+            card_gives(s);
+            t->buffer[t->position++] = s->bus.data_i;
+            nd_scsi_target_req_off(t);
+            nd_ncr5386_ack_off(c);
+            t->ack_wait = false;
+            nd_scsi_target_req_on(t, ND_SCSI_DATA_OUT);
+        }
     }
     return true;
 }
@@ -503,8 +608,9 @@ static uint16_t scsi_tick(nd_device *self)
         reset = s->bus.rst_seen;
         s->bus.rst_seen = false;
         t = NULL;
-        changed = false;
-        for (m = 0; m < MOVES_PER_TURN && !reset && event == ND_SCSI_EVENT_NONE; m++)
+        changed = !reset && data_bytes(s);
+        for (m = changed ? MOVES_PER_TURN : 0; m < MOVES_PER_TURN && !reset &&
+             event == ND_SCSI_EVENT_NONE; m++)
         {
             if (!move(s, now, &event))
             {
@@ -512,6 +618,11 @@ static uint16_t scsi_tick(nd_device *self)
             }
             changed = true;
             t = s->active;
+            /* A block's bytes begin here: the next turn starts with them. */
+            if (event == ND_SCSI_EVENT_NONE && nd_ncr5386_bytes_ahead(&s->chip) > 0)
+            {
+                break;
+            }
         }
         update(s);
         interrupts = self->interrupt_bits;

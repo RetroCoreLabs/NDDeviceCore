@@ -132,6 +132,32 @@ typedef enum nd_scsi_target_event
  *  @return true if something changed */
 bool nd_scsi_target_move(nd_scsi_target *t, nd_scsi_target_event *event);
 
+/* The drive's half of one byte's REQ/ACK handshake, line by line. Used by
+ * nd_scsi_target_move() and by the card in the middle of a block (nd_scsi.c,
+ * data_bytes). */
+
+/** ACK is on: the drive takes its REQ away and waits for ACK to go off. */
+static inline void nd_scsi_target_req_off(nd_scsi_target *t)
+{
+    t->bus->ctrl_t &= (uint8_t)~ND_SCSI_REQ;
+    t->req_on = false;
+    t->ack_wait = true;
+}
+
+/** The phase lines and REQ. */
+static inline void nd_scsi_target_req_on(nd_scsi_target *t, uint8_t phase)
+{
+    t->bus->ctrl_t = (uint8_t)(ND_SCSI_BSY | ND_SCSI_REQ | phase);
+    t->req_on = true;
+}
+
+/** Bytes, but for the last, of the data phase whose REQ is on. 0: no such. */
+static inline uint32_t nd_scsi_target_bytes_ahead(const nd_scsi_target *t)
+{
+    return ((t->state == ND_SCSI_T_DATA_IN || t->state == ND_SCSI_T_DATA_OUT) && t->req_on &&
+            t->position < t->length) ? t->length - t->position - 1u : 0u;
+}
+
 /** Calls the drive's function for `event`. Not under the lock: it may take long. */
 void nd_scsi_target_tell(nd_scsi_target *t, nd_scsi_target_event event);
 

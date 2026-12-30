@@ -42,6 +42,14 @@
  * that a target that is just answering is still heard (DS 5.5.7, tTOD). */
 #define SELECT_ABORT_TICKS 53u
 
+/* Kept out of the way of a running transfer, where every step counts: a byte
+ * that nd_scsi.c's data_bytes() does not take goes through here twice. */
+#if defined(__GNUC__) || defined(__clang__)
+#define SELDOM __attribute__((noinline))
+#else
+#define SELDOM
+#endif
+
 static uint8_t code_of(const nd_ncr5386 *c)
 {
     return c->command & ND_NCR_CMD_CODE;
@@ -388,7 +396,7 @@ void nd_ncr5386_dma_give(nd_ncr5386 *c, uint8_t value)
 
 /** Ends a transfer or a connection with an interrupt - but not before the card
  *  has the last bytes in memory. @return true if it did. */
-static bool end_with(nd_ncr5386 *c, uint8_t bits, nd_ncr_state next)
+static SELDOM bool end_with(nd_ncr5386 *c, uint8_t bits, nd_ncr_state next)
 {
     if (is_dma(c) && c->state == ND_NCR_TRANSFER &&
         (c->hold_end || ((c->phase & ND_SCSI_IO) && nd_ncr5386_dreq(c))))
@@ -403,7 +411,7 @@ static bool end_with(nd_ncr5386 *c, uint8_t bits, nd_ncr_state next)
 }
 
 /** The target let go of BSY while we were connected. */
-static bool step_disconnected(nd_ncr5386 *c)
+static SELDOM bool step_disconnected(nd_ncr5386 *c)
 {
     if (!end_with(c, ND_NCR_INT_DISCONNECTED, ND_NCR_IDLE))
     {
@@ -436,8 +444,7 @@ static bool step_transfer(nd_ncr5386 *c, uint8_t lines)
         {
             return false;
         }
-        b->ctrl_i &= (uint8_t)~ND_SCSI_ACK;
-        b->data_i = 0;
+        nd_ncr5386_ack_off(c);
         return true;
     }
 
@@ -462,11 +469,10 @@ static bool step_transfer(nd_ncr5386 *c, uint8_t lines)
             {
                 return false;       /* nobody has taken the last byte yet */
             }
-            c->data = b->data_t;
-            c->data_full = true;
+            nd_ncr5386_latch(c);
         }
         count_byte(c);
-        b->ctrl_i |= ND_SCSI_ACK;
+        nd_ncr5386_ack_on(c);
         if (c->phase == ND_SCSI_MSG_IN && transfer_done(c))
         {
             /* ACK stays on, so that the program can Set ATN before the target
@@ -485,14 +491,38 @@ static bool step_transfer(nd_ncr5386 *c, uint8_t lines)
         c->data_full = false;
         c->pad_loaded = pad;        /* Transfer Pad sends this one every time */
     }
-    b->data_i = c->data;
+    nd_ncr5386_put(c);
     count_byte(c);
     if (c->phase == ND_SCSI_MSG_OUT && transfer_done(c))
     {
         b->ctrl_i &= (uint8_t)~ND_SCSI_ATN;     /* before ACK of the last byte */
     }
-    b->ctrl_i |= ND_SCSI_ACK;
+    nd_ncr5386_ack_on(c);
     return true;
+}
+
+uint32_t nd_ncr5386_bytes_ahead(const nd_ncr5386 *c)
+{
+    const nd_scsi_bus *b = c->bus;
+
+    if (c->state != ND_NCR_TRANSFER || c->command != (CMD_TRANSFER_INFO | ND_NCR_CMD_DMA) ||
+        c->disabled || c->interrupt || !c->initiator || c->message_in || c->pad_loaded ||
+        c->end_waits || c->count == 0)
+    {
+        return 0;
+    }
+    /* Our side pulls nothing (no ACK, no ATN), and the drive asks for a byte of
+     * the phase the transfer began in. */
+    if (b->rst || b->ctrl_i != 0 || b->ctrl_t != (ND_SCSI_BSY | ND_SCSI_REQ | c->phase))
+    {
+        return 0;
+    }
+    /* In: the data register is free. Out: it holds the byte. */
+    if (c->data_full == ((c->phase & ND_SCSI_IO) != 0))
+    {
+        return 0;
+    }
+    return c->count - 1u;
 }
 
 static bool step_select_wait(nd_ncr5386 *c, uint8_t lines, uint64_t now)
@@ -541,27 +571,10 @@ static bool step_select_wait(nd_ncr5386 *c, uint8_t lines, uint64_t now)
     return false;
 }
 
-bool nd_ncr5386_step(nd_ncr5386 *c, uint64_t now)
+/** Every state but a transfer. */
+static SELDOM bool step_other(nd_ncr5386 *c, uint8_t lines, uint64_t now)
 {
     nd_scsi_bus *b = c->bus;
-    const uint8_t lines = nd_scsi_lines(b);
-
-    if (c->disabled)
-    {
-        return false;
-    }
-
-    /* Every event waits until the last interrupt has been read ("after the
-     * interrupt status has been read, another interrupt may occur", DS 5.5.7). */
-    if (c->interrupt)
-    {
-        return false;
-    }
-
-    if (c->initiator && !(lines & ND_SCSI_BSY))
-    {
-        return step_disconnected(c);
-    }
 
     switch (c->state)
     {
@@ -606,9 +619,6 @@ bool nd_ncr5386_step(nd_ncr5386 *c, uint64_t now)
         }
         return false;
 
-    case ND_NCR_TRANSFER:
-        return step_transfer(c, lines);
-
     case ND_NCR_IDLE:
         if (c->pause_asked)         /* Pause with nothing to abort */
         {
@@ -618,8 +628,30 @@ bool nd_ncr5386_step(nd_ncr5386 *c, uint64_t now)
         }
         return false;
 
+    case ND_NCR_TRANSFER:           /* step_transfer() */
     case ND_NCR_DIAGNOSTIC:
     default:
         return false;
     }
+}
+
+bool nd_ncr5386_step(nd_ncr5386 *c, uint64_t now)
+{
+    const uint8_t lines = nd_scsi_lines(c->bus);
+
+    /* Every event waits until the last interrupt has been read ("after the
+     * interrupt status has been read, another interrupt may occur", DS 5.5.7). */
+    if (c->disabled || c->interrupt)
+    {
+        return false;
+    }
+    if (c->initiator && !(lines & ND_SCSI_BSY))
+    {
+        return step_disconnected(c);
+    }
+    if (c->state == ND_NCR_TRANSFER)
+    {
+        return step_transfer(c, lines);
+    }
+    return step_other(c, lines, now);
 }

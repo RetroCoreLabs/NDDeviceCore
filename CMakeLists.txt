@@ -95,6 +95,11 @@ if(NDDEVICECORE_BUILD_TESTS)
     target_link_libraries(test_scsi PRIVATE nddevicecore)
     add_test(NAME scsi COMMAND test_scsi)
 
+    # Compiles nd_scsi.c itself, with its own steps per lock.
+    add_executable(test_scsi_bytes test/test_scsi_bytes.c)
+    target_link_libraries(test_scsi_bytes PRIVATE nddevicecore)
+    add_test(NAME scsi_bytes COMMAND test_scsi_bytes)
+
     add_executable(test_scsi_tape test/test_scsi_tape.c)
     target_link_libraries(test_scsi_tape PRIVATE nddevicecore)
     add_test(NAME scsi_tape COMMAND test_scsi_tape)
