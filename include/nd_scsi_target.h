@@ -96,6 +96,8 @@ struct nd_scsi_target
     uint8_t  status;
 };
 
+/** Power on: a drive with this SCSI ID. ops and owner are what the bus side calls
+ *  when a command has come (nd_scsi_target_ops). */
 void nd_scsi_target_init(nd_scsi_target *t, nd_scsi_bus *bus, uint8_t id,
                          const nd_bus_hal *hal, void *hal_ctx,
                          const nd_scsi_target_ops *ops, void *owner);

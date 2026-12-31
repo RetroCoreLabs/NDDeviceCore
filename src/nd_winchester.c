@@ -641,7 +641,7 @@ static void wd_store_track_format(nd_winchester *w, uint8_t unit,
         if (w->format_count[unit] >= ND_WD_MAX_FORMATTED_TRACKS)
         {
             /* No room: the fields are NOT kept (see ND_WD_MAX_FORMATTED_TRACKS
-             * and the open item in HANDOFF.md). Say so on the trace. */
+             * and WD-T2 in docs/limitations.md). Say so on the trace. */
             ND_TRACE3(w->base.hal, w->base.ctx, ND_TRACE_WD_FORMAT_FULL,
                       unit, cylinder, head);
             return;
@@ -1508,7 +1508,7 @@ static void wd_write_control_word(nd_winchester *w, uint16_t value)
      * sec 4.1 condition is re-evaluated. This is what makes TPE CONFIGURATION
      * find the card. NOTE: done even while an operation is still running,
      * exactly as nd100x does (wd_write, the non-activating path); see the
-     * open item in HANDOFF.md on "active and finished at once".
+     * WD-T4 in docs/limitations.md, "active and finished at once".
      */
     w->ready_for_transfer = true;
     wd_update_interrupt(w);

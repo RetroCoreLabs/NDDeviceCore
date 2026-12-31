@@ -1,132 +1,175 @@
 # NDDeviceCore
 
-Portable C99 emulation cores for Norsk Data ND-100/ND-110/ND-120 bus devices.
+[![build](https://github.com/RetroCoreLabs/NDDeviceCore/actions/workflows/build.yml/badge.svg)](https://github.com/RetroCoreLabs/NDDeviceCore/actions/workflows/build.yml)
+[![docs](https://github.com/RetroCoreLabs/NDDeviceCore/actions/workflows/docs.yml/badge.svg)](https://retrocorelabs.github.io/NDDeviceCore/)
+[![licence](https://img.shields.io/github/license/RetroCoreLabs/NDDeviceCore)](LICENSE)
+![C99](https://img.shields.io/badge/C-99-blue)
 
-Dependency-free by design: the same source compiles into the ND-120 Verilator
-simulation and into RP2350 firmware, so device logic is proven against the real
-CPU RTL before it ever touches hardware.
+**NDDeviceCore is a small C library that emulates the discs, tapes, terminals and other input/output cards of the
+Norsk Data ND-100 minicomputers, for use in simulators and in new hardware.**
 
-## Why this exists
+[Why it exists](#why-it-exists) · [What you can use it for](#what-you-can-use-it-for) · [Devices](#the-devices) · [Status](#status) · [Quick start](#quick-start) · [Building](#building-from-source) · [About the ND-100](#about-the-nd-100) · [Documentation](#documentation)
 
-Emulating an ND bus device on a physical controller card means debugging new
-device logic and a new bus interface *simultaneously*, against a real ND-100,
-with no visibility. That is a bad place to find out your status register has the
-wrong bit layout.
+New here? [Get started](docs/get-started.md) builds the library and runs an example in three commands. The guides and the
+reference for every call are on the [documentation site](https://retrocorelabs.github.io/NDDeviceCore/); the source and the
+issues are on [GitHub](https://github.com/RetroCoreLabs/NDDeviceCore). There is no release to download yet: you
+build the source into your own program.
 
-So the device logic lives here instead, written once, and gets compiled into two
-very different things:
+```c
+nd_tape400_init(&reader, 0, &hal, NULL, &tape);   /* a paper tape reader at IOX 400 */
 
-```
-                 ┌───────────────────────────┐
-                 │  NDDeviceCore  (this repo)│
-                 │  nd_tape400.c  etc.       │
-                 │  no deps, no I/O, no RTOS │
-                 └────────────┬──────────────┘
-                              │  same .c file
-              ┌───────────────┴────────────────┐
-              ▼                                ▼
-   ┌─────────────────────┐          ┌─────────────────────┐
-   │ nd-120 Verilator sim│          │ NDModulE firmware   │
-   │ real ND-120 CPU RTL │          │ RP2350 on a real    │
-   │ make test-tape-core │          │ ND-100 backplane    │
-   └─────────────────────┘          └─────────────────────┘
-     proves the logic                  runs the proven logic
+dev->vt->write(dev, 0403, 04);                    /* the ND-100 asks for the next character */
+dev->vt->tick(dev);
+if (dev->vt->read(dev, 0402) & 010)               /* ready? */
+    putchar(dev->vt->read(dev, 0400));            /* the character */
 ```
 
-The simulation runs the actual ND-120 CPU RTL booting actual SINTRAN. If a core
-boots INSTRUCTION-B there and produces RAM checks byte-identical to the
-equivalent Verilog device core, the logic is right. Only then does it get
-flashed.
+## How this code was written
 
-## The rule
+Most of the code in this repository was written by Ronny Hansen and improved with the help of AI.
+He directs the work, tests it against real hardware and emulators, and is responsible for
+what is in the repository. We say so plainly so you know what you are using.
 
-> Nothing under `src/` or `include/` may include pico-sdk, FreeRTOS, Verilator,
-> or stdio. A core sees `stdint.h`, `stdbool.h`, `stddef.h`, and these headers.
+## Why it exists
 
-This is not style. It is the property that makes the same `.c` compile into both
-targets, which is the only reason the equivalence gate can exist. Break it and
-the firmware loses its proof of correctness.
+A new controller card for a computer from 1979 has two new things in it: the electronics that talk to the bus, and
+the logic of the disc controller it pretends to be. If both are tried for the first time inside the real machine, there
+is no way to see which of them is wrong.
 
-`tools/check-layering.sh` enforces it. Run it in CI and from the nd-120 gate.
+So the logic of the devices is here, by itself. The same `.c` files are built into a simulation of the
+ND-120, where they answer the real processor design and every signal can be seen, and into the card.
 
-## Layout
+```mermaid
+flowchart TD
+    CORE["NDDeviceCore<br/>the logic of the devices, C99"]:::core
+    SIM["nd-120<br/>the ND-120 processor in a simulator"]:::person
+    CARD["LOKI<br/>a card for a real ND-100"]:::media
+    OWN["Your program"]:::person
 
+    CORE -->|"same .c files"| SIM
+    CORE -->|"same .c files"| CARD
+    CORE -->|"same .c files"| OWN
+
+    classDef core fill:#006978,stroke:#80DEEA,color:#fff
+    classDef person fill:#1565C0,stroke:#90CAF9,color:#fff
+    classDef media fill:#7B1FA2,stroke:#CE93D8,color:#fff
 ```
-include/nd_device.h    the device contract (C99 vtable)
-include/nd_bus_hal.h   what a core may call OUT to (irq, dma, ticks)
-include/nd_storage.h   byte/block media backend
-include/nd_tape400.h   TAPE-400 public API
-src/nd_device.c        shared interrupt bookkeeping
-src/nd_tape400.c       papertape reader, device 400 (octal)
-test/                  host unit tests against a fake HAL
-tools/check-layering.sh
-```
 
-A core never learns which consumer it got. Each consumer supplies its own HAL:
+This works because the library needs nothing: no operating system, no C library, no memory allocation, no threads.
 
-| Consumer | HAL lives in |
-|---|---|
-| nd-120 Verilator sim | `simDevices/NDCoreShim.cpp` |
-| NDModulE firmware | `src/hal/rp2350/` |
-| these unit tests | `test/test_tape400.c` |
+## What you can use it for
 
-## Build
+- **Give an emulator ND-100 devices** - discs, diskettes, SCSI, terminals, a printer and an HDLC line behind one
+  simple interface.
+- **Build a card for a real ND-100** - no call waits, so the bus can be answered in time from a microcontroller.
+- **Test ND-100 hardware designs** - connect the devices to a processor design in a simulator.
+- **Read how the cards work** - the registers are described at the top of each file, with the manual they come from.
+
+## The devices
+
+Addresses and ident codes are octal, for the first setting of the card's switch. The other settings are in
+[The devices](docs/devices.md).
+
+| Device | Emulates | IOX | Ident | Level | DMA |
+|---|---|---|---|---|---|
+| Paper tape reader | TAPE-400 | 400-403 | 2 | 12 | no |
+| Terminal | one asynchronous line, 52 to choose from | 300-307 | 1 | 12 in, 10 out | no |
+| Line printer | parallel printer interface | 430-433 | 3 | 10 | no |
+| Floppy | ND 3112 | 1560-1567 | 21 | 11 | yes |
+| SMD disc | ND 3043/3044 and the older ECC card | 1540-1547 | 17 | 11 | yes |
+| Winchester disc | ND 3041 and 3038 | 500-507 | 1 | 11 | yes |
+| SCSI | ND 3201, 3204 and 3207, with discs and a Tandberg TDC 3600 tape drive | from 144300 | 140440 | 11 | yes |
+| HDLC line | ND's HDLC card with DMA | 1640-1657 | 150 | 12 out, 13 in | yes |
+| Memory card | memory with error correction | 100115 | - | - | no |
+
+With the right setting the ND-100 can be started from the paper tape, a diskette or a SCSI disc.
+
+## Status
+
+- No version has been tagged. Use the newest commit on `main`.
+- 21 tests run on every change, on Linux with GCC and Clang, on Windows, and once more with the checks for memory faults
+  and undefined behaviour switched on.
+- In the nd-120 simulator the ND-120 processor starts test programs from the paper tape reader and from a diskette
+  through this library.
+- It has not been used on the bus of a real ND-100 yet.
+
+## Prerequisites
+
+| # | Requirement | Needed for | How to check |
+|---|---|---|---|
+| 1 | A C99 compiler: GCC or Clang | everything | `gcc --version` |
+| 2 | CMake 3.13 or newer | the library as a CMake target, and the tests | `cmake --version` |
+
+## Quick start
 
 ```sh
+git clone https://github.com/RetroCoreLabs/NDDeviceCore.git
+cd NDDeviceCore
 cmake -S . -B build
 cmake --build build
+./build/read_a_tape
+```
+
+It prints `HELLO FROM THE TAPE`. What happens there, and how to connect a disc, is in
+[Get started](docs/get-started.md).
+
+## Building from source
+
+Quick start builds everything. To run the tests:
+
+```sh
 ctest --test-dir build --output-on-failure
 sh tools/check-layering.sh
 ```
 
-Consumers do **not** need this CMake file — the nd-120 harness just adds the
-`.c` files to its own sources and `-I`s `include/`. That is the point.
+`-DNDDEVICECORE_BUILD_TESTS=OFF` leaves out the tests and the example. Your project does not need CMake: compile the
+files in `src/` with `include/` in the include path. A warning is an error in this library.
 
-## Devices
+| Folder | What is in it |
+|---|---|
+| `include/` | the interface: one header for each device and each queue |
+| `src/` | the code |
+| `examples/` | a small program |
+| `test/` | the tests |
 
-| Device | Status | IOX | Ident | Level | DMA |
-|---|---|---|---|---|---|
-| TAPE-400 papertape reader | implemented | 400-403 (thumbwheel 0)<br>404-407 (thumbwheel 1) | 02 / 22 | 12 | no |
-| Floppy DMA (3106/3112) | implemented | 1560-1567 | 021 | 11 | yes |
-| SMD disk | implemented | 1540-1547 | 017 | 11 | yes |
-| Winchester disk (3041/3038) | implemented | 500-507 (thumbwheel 0)<br>510-517 (thumbwheel 1) | 01 / 05 | 11 | yes |
-| SCSI (NCR 5386), with discs and a Tandberg TDC 3600 tape drive | implemented | 144300 (thumbwheel 0), +100 for each next | 140440-140443 | 11 | yes |
+## Current limitations
 
-With `nd_floppy_dma_set_scsi()` the floppy controller is the floppy half of ND's card
-with SCSI and floppy (3201) and starts the ND-100 from a SCSI disc (`21560&`): it puts
-ND's start program, taken from that card's ROM, into ND memory. The disc has SCSI ID 0.
+- **Image files hold data only.** Bad sectors, deleted records and special address fields that a program writes when it
+  formats a disc are kept in memory and are gone after a power-off.
+- **HDLC works with DMA only**, as SINTRAN III uses it. Programs that move one byte at a time do not work.
+- **The streamer tape of the floppy card is not there.** The SCSI tape drive is.
 
-The tape drive keeps its cartridge as a `.tap` image, the format of the SIMH
-emulator. The discs' blocks are 1024 bytes, as SINTRAN has them.
+The whole list is in [What the devices do not do](docs/limitations.md).
 
-## Consumers
+## About the ND-100
 
-- **[NDModulE](https://github.com/RetroCoreLabs/LOKI)** — the RP2350
-  controller card: firmware, KiCad hardware, design docs. Submodules this repo.
-- **[nd-120](https://github.com/RetroCoreLabs/nd-120)** — ND-120 CPU in Verilog.
-  Submodules this repo at `Verilog/ND-BUS-DEVICES/portable` and gates it with
-  `make test-tape-core`.
+The ND-100 is a 16-bit minicomputer from the Norwegian company Norsk Data, introduced in 1979 and followed by the ND-110
+and the ND-120. It ran the operating system SINTRAN III. Its discs, diskette drives, terminals and lines were each served by a
+card on a common bus, and an ND-100 program talks to a card with the instruction IOX. This library is those cards.
+More about the machine is on [NDWiki](https://www.ndwiki.org/wiki/ND-100).
 
-## Fidelity notes
+## Documentation
 
-The cores are ported from, and gated against, two references that were written
-to match each other:
+- [Get started](docs/get-started.md) - build it, run the example, put it in your own program
+- [How it works](docs/how-it-works.md) - the interface, the queues, and what may be called from which thread
+- [The devices](docs/devices.md) - addresses, ident codes and image formats
+- [What the devices do not do](docs/limitations.md) - the known differences from the real cards
+- [How an ND-100 starts from a diskette](docs/floppy-autoload-microcode-contract.md), and [a recorded start](docs/floppy-1560-boot-trace.md)
+- [The HDLC card without the COM5025 chip](docs/hdlc-signals.md)
+- [Reference](https://retrocorelabs.github.io/NDDeviceCore/reference/) - every header, type and function
 
-- `simDevices/NDDevices.cpp` — `class PaperTape` (C++ model)
-- `ND-BUS-DEVICES/TAPE-400/circuit/ND_TAPE_400.v` (RTL)
+## Origins
 
-Where they disagree, the divergence is documented in the source rather than
-silently resolved. Two known cases in TAPE-400:
+Most devices were ported from [nd100x](https://github.com/RetroCoreLabs/nd100x), an ND-100 emulator in C, and compared
+with Norsk Data's manuals. The two projects that use the library are
+[LOKI](https://github.com/RetroCoreLabs/LOKI), the controller card, and
+[nd-120](https://github.com/RetroCoreLabs/nd-120), the ND-120 processor in Verilog.
 
-1. **Device clear rewinds the tape.** The RTL pulses `source_rewind`; the C++
-   model has a comment saying it should and never does. Followed the RTL.
-2. **End of tape.** Both references mask the fetch (`getc(f) & 0377`), turning
-   EOF's `-1` into `0377` and making their own EOF branch dead code — the C++
-   model would hand the CPU an endless stream of `0377`. `nd_storage` reports
-   EOF honestly and the core drops RFT instead. Neither reference reaches this
-   path, and the gate does not exercise it (INSTRUCTION-B.BPUN is fully
-   consumed before EOF), which is how the bug survived.
+## Contributing
+
+See [CONTRIBUTING.md](.github/CONTRIBUTING.md). Security problems go through [SECURITY.md](.github/SECURITY.md), never a
+public issue.
 
 ## Licence
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

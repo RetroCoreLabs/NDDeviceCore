@@ -12,7 +12,7 @@
 ** them: the nd-120 shim printf()s them, the Pico ships them over the      **
 ** core1 -> core0 ring and formats on core 0, the host tests can assert on **
 ** them directly (a trace record is a machine-checkable fact, unlike a     **
-** log line). Same discipline as the debug pipe in NDModulE.               **
+** log line). Same discipline as the debug pipe in LOKI.                   **
 **                                                                        **
 ** Tracing is entirely OPTIONAL: with hal->trace == NULL every ND_TRACE    **
 ** costs one predictable NULL test and nothing else.                       **

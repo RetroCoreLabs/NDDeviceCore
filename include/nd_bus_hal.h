@@ -5,7 +5,7 @@
 ** its own implementation:                                                **
 **                                                                        **
 **   nd-120 sim  -> simDevices/NDCoreShim.cpp   (drives ND120_TOP ports)  **
-**   NDModulE    -> src/hal/{rp2350-card,rig-tang}/  (PIO / pins)         **
+**   LOKI        -> src/hal/{rp2350-card,rig-tang}/  (PIO / pins)         **
 **   unit tests  -> a fake HAL that records calls                         **
 **                                                                        **
 ** A core NEVER learns which one it got. That is the whole point: the     **
@@ -126,11 +126,13 @@ typedef struct nd_bus_hal
     void     (*unlock)(void *ctx, uint32_t was);
 } nd_bus_hal;
 
+/** Take the lock, where there is one. @return what nd_hal_unlock() has to be given */
 static inline uint32_t nd_hal_lock(const nd_bus_hal *hal, void *ctx)
 {
     return (hal != NULL && hal->lock != NULL) ? hal->lock(ctx) : 0u;
 }
 
+/** Give the lock back. */
 static inline void nd_hal_unlock(const nd_bus_hal *hal, void *ctx, uint32_t was)
 {
     if (hal != NULL && hal->unlock != NULL)
@@ -176,16 +178,19 @@ static inline uint32_t nd_ticks_left(uint32_t left, uint32_t n)
 #define ND_UNLOCKED_LOOK
 #endif
 
+/** Look at a flag of the other side without the lock. */
 ND_UNLOCKED_LOOK static inline bool nd_look_flag(const volatile bool *p)
 {
     return *p;
 }
 
+/** Look at a byte of the other side without the lock. */
 ND_UNLOCKED_LOOK static inline uint8_t nd_look_8(const volatile uint8_t *p)
 {
     return *p;
 }
 
+/** Look at a word of the other side without the lock. */
 ND_UNLOCKED_LOOK static inline uint16_t nd_look_16(const volatile uint16_t *p)
 {
     return *p;

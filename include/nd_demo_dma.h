@@ -38,7 +38,7 @@
 **                                                                       **
 ** REGISTER MAP - reads on EVEN offsets, writes on ODD, because ADDRESS  **
 ** PARITY IS THE BUS'S DIRECTION BIT (even = read, odd = write). A       **
-** read/write pair can never share an offset. Corrected 20-JUL-2026: the **
+** read/write pair can never share an offset. Kept as a warning: the      **
 ** original map had "write addr low" at +0 and "write count+GO" at +2,   **
 ** both even, so a real ND-100 could never start this device at all.     **
 **                                                                       **

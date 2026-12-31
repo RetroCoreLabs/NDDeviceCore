@@ -25,7 +25,7 @@ if grep -rEn "$FORBIDDEN" "$ROOT/src" "$ROOT/include"; then
     echo "dependency. src/ and include/ may use stdint.h, stdbool.h and stddef.h"
     echo "only. Move the offending code into the consumer's HAL:"
     echo "  nd-120 sim -> simDevices/NDCoreShim.cpp"
-    echo "  NDModulE   -> src/hal/rp2350/"
+    echo "  LOKI       -> src/hal/"
     echo "LAYERING: FAIL"
     exit 1
 fi

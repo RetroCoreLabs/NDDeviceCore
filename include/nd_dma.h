@@ -80,7 +80,7 @@ typedef void (*nd_dma_complete_fn)(void *requester, nd_dma_request *req);
  * WHY: everything here runs in the loop that answers the ND-100 bus, and the
  * CPU gives up after 8 us. A loop over a whole sector in a completion callback
  * (byte order, compare) held that loop for 21 us (floppy) and 63 us (SMD) on
- * the RP2350, 2026-12-28. One word at a time costs next to nothing, and takes
+ * the RP2350. One word at a time costs next to nothing, and takes
  * no extra ticks.
  *
  * fetch: ND_DMA_TO_MEMORY, gives word 'index' of the request. Words are asked
@@ -220,6 +220,7 @@ static inline uint16_t nd_media_word(const uint16_t *buffer, uint32_t index)
     return (uint16_t)(((uint16_t)b[0] << 8) | b[1]);
 }
 
+/** Put an ND word into a buffer of media bytes, high byte first. */
 static inline void nd_media_set_word(uint16_t *buffer, uint32_t index, uint16_t value)
 {
     uint8_t *b = (uint8_t *)&buffer[index];
@@ -229,6 +230,7 @@ static inline void nd_media_set_word(uint16_t *buffer, uint32_t index, uint16_t 
 
 /** Ready-made fetch and store for a request whose buffer holds media bytes. */
 uint16_t nd_dma_media_fetch(void *requester, const nd_dma_request *req, uint32_t index);
+/** The store that goes with nd_dma_media_fetch(). */
 void     nd_dma_media_store(void *requester, nd_dma_request *req, uint32_t index,
                             uint16_t value);
 

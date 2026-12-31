@@ -194,7 +194,7 @@ typedef enum
  * with realloc, this library never allocates). A format of natural fields
  * frees its entry. A format that would need an entry when the table is full
  * is NOT kept: the core emits ND_TRACE_WD_FORMAT_FULL and the track keeps
- * reading as natural. Listed as an open item in HANDOFF.md.
+ * reading as natural. This is WD-T2 in docs/limitations.md.
  */
 #define ND_WD_MAX_FORMATTED_TRACKS 16u
 

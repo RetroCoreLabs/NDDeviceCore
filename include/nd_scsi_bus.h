@@ -62,6 +62,7 @@ typedef struct nd_scsi_bus
     bool rst_seen;
 } nd_scsi_bus;
 
+/** The control lines as everybody on the bus sees them: what either side pulls. */
 static inline uint8_t nd_scsi_lines(const nd_scsi_bus *b)
 {
     return (uint8_t)(b->ctrl_i | b->ctrl_t);

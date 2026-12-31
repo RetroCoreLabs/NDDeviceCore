@@ -101,6 +101,7 @@ typedef struct nd_tape
     bool               request_runs;
 } nd_tape;
 
+/** Power on, with no cartridge. on_done() is called at the end of each motion. */
 void nd_tape_init(nd_tape *t, nd_storage_queue *storage, uint8_t unit,
                   void (*on_done)(void *owner, nd_tape_result result), void *owner);
 
@@ -123,6 +124,7 @@ void nd_tape_start(nd_tape *t, nd_tape_motion motion, uint32_t count, uint8_t *b
  *  write is finished. on_done() still comes. */
 void nd_tape_stop(nd_tape *t);
 
+/** No motion runs: a new one may be started. */
 static inline bool nd_tape_idle(const nd_tape *t)
 {
     return t->motion == ND_TAPE_IDLE;

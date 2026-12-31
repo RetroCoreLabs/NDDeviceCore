@@ -119,7 +119,9 @@ void nd_ncr5386_init(nd_ncr5386 *c, nd_scsi_bus *bus, uint8_t strap_id);
 /** The reset pin and the Chip Reset command. */
 void nd_ncr5386_reset(nd_ncr5386 *c);
 
+/** Read one of the chip's registers. Some reads change the chip, as on the real one. */
 uint8_t nd_ncr5386_read(nd_ncr5386 *c, uint8_t reg);
+/** Write one of the chip's registers. */
 void    nd_ncr5386_write(nd_ncr5386 *c, uint8_t reg, uint8_t value);
 
 /** The INT pin. */
@@ -139,6 +141,7 @@ static inline bool nd_ncr5386_dreq_in(const nd_ncr5386 *c)
 
 /** DACK with RD or WR: one DMA byte. Only while nd_ncr5386_dreq(). */
 uint8_t nd_ncr5386_dma_take(nd_ncr5386 *c);
+/** One DMA byte to the chip. Only while nd_ncr5386_dreq(). */
 void    nd_ncr5386_dma_give(nd_ncr5386 *c, uint8_t value);
 
 /** Bytes the running transfer still wants over DMA (0 = none runs). */
@@ -161,11 +164,13 @@ static inline void nd_ncr5386_put(nd_ncr5386 *c)
     c->bus->data_i = c->data;
 }
 
+/** ACK on: the byte has been taken, or lies on the lines. */
 static inline void nd_ncr5386_ack_on(nd_ncr5386 *c)
 {
     c->bus->ctrl_i |= ND_SCSI_ACK;
 }
 
+/** ACK off, and the data lines let go: the byte is over. */
 static inline void nd_ncr5386_ack_off(nd_ncr5386 *c)
 {
     c->bus->ctrl_i &= (uint8_t)~ND_SCSI_ACK;

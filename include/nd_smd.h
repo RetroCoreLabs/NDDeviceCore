@@ -154,7 +154,7 @@ extern "C" {
 
 /** Tracks with non-natural address fields (written by M5) the controller can
  *  keep, for all units together. nd100x grows its table without limit; this
- *  library does not allocate. See the SMD open items in HANDOFF.md. */
+ *  library does not allocate. See SMD-T2 in docs/limitations.md. */
 #define ND_SMD_MAX_FORMATTED_TRACKS 16u
 
 /** Words per sector in memory in long mode (ECC control bit 2, ND-11.020.01

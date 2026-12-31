@@ -24,7 +24,7 @@
 ** which this core matches. Where nd100x looks wrong against the manual   **
 ** (ND-11.020.01) the code says "suspected nd100x bug, see nd100x         **
 ** BUGS.md"; "DIVERGENCE:" marks the remaining differences from the C#    **
-** oracle. What is not ported is listed in HANDOFF.md, "Open items", SMD. **
+** oracle. What is not ported is listed in docs/limitations.md, SMD.       **
 **                                                                        **
 ** Ronny Hansen                                                           **
 ***************************************************************************/
@@ -416,7 +416,7 @@ static void smd_set_interrupt(nd_smd *s, bool active)
  * UNION of both (any error indication) so neither reference's "error present"
  * expectation is lost. Data error (b9) is in it as in nd100x (crcError).
  * Bits 11, 12 and 13 are NOT in it, as in nd100x; the manual's sec 3.7.1 has
- * them too - see the SMD open items in HANDOFF.md. Nothing here sets b11. */
+ * them too - see SMD-T5 and SMD-T6 in docs/limitations.md. Nothing here sets b11. */
 static bool smd_inclusive_or(const nd_smd *s)
 {
     return s->illegal_load || s->time_out || s->hw_error2 ||
@@ -639,7 +639,7 @@ static void smd_store_track_format(nd_smd *s, uint8_t unit, uint32_t cylinder,
         if (s->format_count >= ND_SMD_MAX_FORMATTED_TRACKS)
         {
             /* No room: the fields are NOT kept (see
-             * ND_SMD_MAX_FORMATTED_TRACKS and the open item in HANDOFF.md).
+             * ND_SMD_MAX_FORMATTED_TRACKS and SMD-T2 in docs/limitations.md).
              * Say so on the trace. */
             ND_TRACE3(s->base.hal, s->base.ctx, ND_TRACE_SMD_FORMAT_FULL,
                       unit, cylinder, head);
@@ -1413,7 +1413,7 @@ static void smd_start_run(nd_smd *s)
          * DIVERGENCE: the oracle/C reference used to be buggy - it did `break;`
          * with NO completion queued, so a real guest waiting for the interrupt
          * would HANG. nd100x now ends it at once (finish_operation), as this
-         * does. No ECC math is modelled (HANDOFF.md open items). */
+         * does. No ECC math is modelled (SMD-T8 in docs/limitations.md). */
         smd_end_now(s);
         break;
 
@@ -1548,8 +1548,8 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
              * is not seen and is not set here. One thing cannot be matched:
              * nd100x writes the disk only after the whole transfer has come
              * from memory, so a failure writes nothing, while here the blocks
-             * before the failing one are already on the disk (HANDOFF.md, SMD
-             * open items). Suspected nd100x bug, see nd100x BUGS.md:
+             * before the failing one are already on the disk (SMD-T6 in
+             * docs/limitations.md). Suspected nd100x bug, see nd100x BUGS.md:
              * ND-11.020.01 sec 2.5 status bit 11 is "FIFO over/underrun or
              * ND-100 Bus error", and nd100x does not set it. */
             smd_stop_at(s, valid);
@@ -1774,7 +1774,7 @@ static void smd_write_word_counter(nd_smd *s, uint16_t value)
  * the first write - the only one DISC-TEMA and SINTRAN make - go to an unused
  * upper half, so the long bit was never seen. This register used to take two
  * writes here (wc_eccw_ff), as ND_SMD.v in nd-120 still does (s_wc_eccw_ff);
- * that disagreement is an open item in HANDOFF.md. */
+ * that disagreement is SMD-T4 in docs/limitations.md. */
 static void smd_write_ecc_control(nd_smd *s, uint16_t value)
 {
     s->ecc_control = value;

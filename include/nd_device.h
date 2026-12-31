@@ -107,7 +107,9 @@ static inline uint32_t nd_device_register(const nd_device *d, uint32_t address)
  * only those four levels exist on the ND bus, and silently ignoring anything
  * else is the established behaviour the Verilog was matched against.        */
 
+/** Turn an interrupt level (10..13) on. Tells the consumer through irq_set, if there is one. */
 void nd_device_raise_interrupt(nd_device *d, uint16_t level);
+/** Turn an interrupt level (10..13) off. */
 void nd_device_clear_interrupt(nd_device *d, uint16_t level);
 
 /** active ? raise : clear, on the device's own level. */
