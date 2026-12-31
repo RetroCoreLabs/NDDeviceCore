@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+
+{#- The address column of a register table must not be squeezed to one character a line. -#}
+{% block extrahead %}
+  {{ super() }}
+  <style>
+    .md-logo img { border-radius: 4px; }
+    .md-typeset table:not([class]) th { min-width: 4rem; }
+    /* Colours of the theme that are under a contrast of 4.5:1 on their background. */
+    [data-md-color-scheme="slate"] {
+      --md-code-hl-number-color: #f0887c;
+      --md-code-hl-constant-color: #a99bee;
+      --md-code-hl-keyword-color: #7fa8f5;
+    }
+    [data-md-color-scheme="slate"] .md-typeset a,
+    [data-md-color-scheme="slate"] .md-typeset a code { color: #86aaf5; }
+    [data-md-color-scheme="default"] {
+      --md-code-hl-comment-color: #5f5f5f;
+      --md-code-hl-operator-color: #5f5f5f;
+      --md-code-hl-punctuation-color: #5f5f5f;
+    }
+    [data-md-color-scheme="default"] .md-search-result__meta { color: #5f5f5f; }
+    .md-copyright { color: #b8b8b8; }
+    [data-md-color-scheme="slate"] .md-search-result__meta { color: #c3c6cf; }
+    /* Every box in our diagrams has a dark colour of its own and white text; the theme sets its own
+       text colour over that. The texts on the arrows have another colour and are not changed by this. */
+    :root, [data-md-color-scheme] {
+      --md-mermaid-label-fg-color: #ffffff;
+    }
+  </style>
+{% endblock %}

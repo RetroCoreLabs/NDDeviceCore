@@ -1,0 +1,112 @@
+# Documentation site, https://retrocorelabs.github.io/NDDeviceCore/
+#
+# Tool: MkDocs + Material (RetroCore Labs standard, DOCS-SITE.md). The README and docs/ are the
+# guides. The reference is made from the headers in include/ while the site is built, by
+# reference.py; nothing generated is committed.
+#
+# docs_dir is the repository root, so this file sits in a subfolder and the site must be built
+# OUTSIDE the checkout:
+#   mkdocs build --strict -f docs-site/mkdocs.yml -d <folder outside the repository>
+site_name: NDDeviceCore
+site_description: C library that emulates the input/output cards of the Norsk Data ND-100, for simulators and new hardware
+site_url: https://retrocorelabs.github.io/NDDeviceCore/
+repo_url: https://github.com/RetroCoreLabs/NDDeviceCore
+repo_name: RetroCoreLabs/NDDeviceCore
+edit_uri: blob/main/
+
+docs_dir: ..
+
+theme:
+  name: material
+  # Holds the picture of the logo, and a wider table column (overrides/main.html).
+  custom_dir: overrides
+  # The mark of RetroCore Labs, from overrides/assets.
+  logo: assets/RetroCoreLabs.png
+  favicon: assets/RetroCoreLabs.png
+  icon:
+    repo: fontawesome/brands/github
+  palette:
+    - media: "(prefers-color-scheme)"
+      toggle: {icon: material/brightness-auto, name: Switch to light mode}
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle: {icon: material/brightness-7, name: Switch to dark mode}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle: {icon: material/brightness-4, name: Switch to system preference}
+  features:
+    # The headings of the open page stand in the page tree on the left, not in a column of their own.
+    - toc.integrate
+    - navigation.path
+    - navigation.top
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - toc.follow
+    - content.code.copy
+
+plugins:
+  - search
+
+# Link rewriting, GitHub alert boxes, the folded page tree and the old addresses: see hooks.py.
+hooks:
+  - reference.py
+  - hooks.py
+
+copyright: '<a href="https://github.com/RetroCoreLabs/NDDeviceCore">Source, issues and releases on GitHub</a>'
+
+# reference.py adds the reference pages at the end. A page that is missing here stops the build.
+nav:
+  - Home: README.md
+  - Get started: docs/get-started.md
+  - How it works: docs/how-it-works.md
+  - The devices: docs/devices.md
+  - What the devices do not do: docs/limitations.md
+  - Starting from a diskette: docs/floppy-autoload-microcode-contract.md
+  - A recorded floppy start: docs/floppy-1560-boot-trace.md
+  - HDLC without the COM5025 chip: docs/hdlc-signals.md
+  - Contributing: https://github.com/RetroCoreLabs/NDDeviceCore/blob/main/.github/CONTRIBUTING.md
+  - Security: https://github.com/RetroCoreLabs/NDDeviceCore/blob/main/.github/SECURITY.md
+
+markdown_extensions:
+  - toc:
+      permalink: true
+      slugify: !!python/object/apply:pymdownx.slugs.slugify {kwds: {case: lower}}
+  - tables
+  - attr_list
+  - md_in_html
+  - admonition
+  - footnotes
+  - def_list
+  - pymdownx.details
+  # Mermaid diagrams: Material draws a fence of this
+  # class in the browser by itself. No second copy of Mermaid is loaded: with one, every page
+  # with a diagram logged an error.
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.highlight
+  - pymdownx.tabbed
+  - mdx_truly_sane_lists:
+      nested_indent: 2
+
+validation:
+  nav:
+    omitted_files: warn
+    not_found: warn
+  links:
+    not_found: warn
+    absolute_links: warn
+    unrecognized_links: warn
+
+# What is on the site. Links to other files go to GitHub (hooks.py). Not .github: the upload
+# to GitHub Pages leaves a folder of that name out.
+exclude_docs: |
+  /*
+  !/README.md
+  !/docs/
+  !/reference/
+  # the theme's own files and the logo
+  !/assets/
