@@ -309,6 +309,7 @@ typedef struct nd_smd
     bool     address_mismatch;    /**< bit 8  - block address out of bounds   */
     bool     crc_error;           /**< bit 9  - data error (test / long mode) */
     bool     comparer_error;      /**< bit 10 - M3 compare mismatch           */
+    bool     channel_error;       /**< bit 11 - buffer over/underrun, bus error */
     bool     abnormal_completion; /**< bit 12 - an error ended the command    */
     bool     cwr_bit;             /**< bit 15 - register multiplex (latched)  */
 
@@ -384,6 +385,16 @@ typedef struct nd_smd
     uint32_t ecc_words;           /**< long mode: data words shifted into it  */
     bool     long_mode;           /**< this transfer runs in long mode        */
     uint32_t test_index;          /**< test mode: next pattern word number    */
+
+    /* The word buffer between the disc side and the memory, in test mode: there
+     * the disc side is the card's own oscillator and waits for nobody
+     * (smd_buffer_run). */
+    volatile uint32_t buf_mem;    /**< words the memory side has moved (bus side counts) */
+    uint32_t buf_disc;            /**< words the oscillator has moved         */
+    uint32_t buf_total;           /**< words of the transfer; 0 = not looked at */
+    uint32_t buf_rest;            /**< ninths of a word left over             */
+    uint64_t buf_from;            /**< up to when buf_disc is counted         */
+    bool     buf_runs;            /**< the oscillator side has begun          */
     uint64_t calls;               /**< of tick(): the time without a clock (nd_hal_now) */
     uint64_t end_from;            /**< the GO: the drive's time counts from it */
     uint32_t end_delay;           /**< how long the drive takes for the command */

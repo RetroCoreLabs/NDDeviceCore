@@ -835,16 +835,15 @@ static void wd_start_dma_to_mem(nd_winchester *w, nd_wd_phase phase,
 
 /* A failed memory WRITE (M0, test-mode M0): nd100x carries on. wd_execute_go
  * never checks dev_dma_write, so the word is lost, the counters step past it
- * and the transfer runs on; nothing is reported. The engine stops a request at
+ * and the transfer runs on. Status bit 11 tells: ND-11.015.01 sec 3.5, "FIFO
+ * over/under-run or dma channel error". The engine stops a request at
  * the failing word, so the rest of the chunk is submitted again from the word
- * after it. Returns false when the failing word was the last of the chunk.
- * Suspected nd100x bug, see nd100x BUGS.md: ND-11.015.01 sec 3.5 status bit 11
- * is "FIFO over/under-run or dma channel error", and nd100x does not set it
- * for a failed write. */
+ * after it. Returns false when the failing word was the last of the chunk. */
 static bool wd_skip_failed_word(nd_winchester *w, const nd_dma_request *req)
 {
     uint32_t n = chunk_words(w);
 
+    wd_flag(w, &w->dma_channel_error);
     w->chunk_offset += req->words_moved + 1u;
     if (w->chunk_offset >= n)
         return false;

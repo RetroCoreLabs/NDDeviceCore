@@ -1249,10 +1249,9 @@ int main(void)
     }
 
     /* --- 18. DMA bus errors ----------------------------------------------- *
-     * A failed memory WRITE (M0) is not reported, as nd100x (wd_execute_go
-     * never checks dev_dma_write): the word is lost and the transfer runs to
-     * its end. A failed memory READ (M1, M3) is a channel error (b11), as
-     * nd100x sets dmaChannelError when dev_dma_read fails. */
+     * ND-11.015.01 sec 3.5: status bit 11 is "FIFO over/under-run or dma channel
+     * error". A failed memory WRITE (M0) sets it, the word is lost and the
+     * transfer runs to its end. A failed memory READ (M1, M3) sets it too. */
     {
         uint32_t i;
         uint8_t *m;
@@ -1272,8 +1271,8 @@ int main(void)
         rig_run(&r);
 
         st = status(&r);
-        CHECK((st & ST_DMA_ERR) == 0, "M0 failed write: no b11 (nd100x)");
-        CHECK((st & ST_INCL_OR) == 0, "M0 failed write: no error reported");
+        CHECK((st & ST_DMA_ERR) != 0, "M0 failed write: b11");
+        CHECK((st & ST_INCL_OR) != 0, "M0 failed write: and so b4");
         CHECK((st & ST_ACTIVE) == 0, "M0 failed write: the transfer ends");
         CHECK_EQ(r.wd.phase, ND_WD_PHASE_IDLE, "M0 failed write: phase IDLE");
         CHECK_EQ(r.bus.ram[0x0104], 0x1004, "M0 failed write: word before landed");
@@ -1290,8 +1289,8 @@ int main(void)
         wreg(&r, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_ACTIVE));
         rig_run(&r);
         st = status(&r);
-        CHECK((st & (ST_ACTIVE | ST_INCL_OR)) == 0,
-              "M0 failed last word: ends with no error");
+        CHECK((st & (ST_ACTIVE | ST_DMA_ERR)) == ST_DMA_ERR,
+              "M0 failed last word: ends, with b11");
         CHECK_EQ(r.wd.word_counter, 0, "M0 failed last word: word count at zero");
 
         /* Test mode M0: the same, the pattern runs on past the failed word. */
@@ -1302,7 +1301,7 @@ int main(void)
         wreg(&r, R_CONTROL, cw(0, ND_WD_OP_READ, 0, CW_ACTIVE | CW_TEST));
         rig_run(&r);
         st = status(&r);
-        CHECK((st & ST_DMA_ERR) == 0, "test M0 failed write: no b11 (nd100x)");
+        CHECK((st & ST_DMA_ERR) != 0, "test M0 failed write: b11");
         CHECK((st & ST_ACTIVE) == 0, "test M0 failed write: the transfer ends");
         CHECK_EQ(r.bus.ram[0x0102], 0, "test M0 failed write: the failed word is lost");
         CHECK_EQ(r.bus.ram[0x0103], 0125252u, "test M0 failed write: the pattern runs on");

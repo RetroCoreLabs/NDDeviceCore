@@ -78,6 +78,7 @@ enum
     ST_ADDRESS_MISMATCH  = 8,
     ST_DATA_ERROR        = 9,  /* ND-11.020.01 sec 2.5 "Data error" (CRC)     */
     ST_COMPARER_ERROR    = 10,
+    ST_CHANNEL_ERROR     = 11,  /* sec 2.5 "FIFO over/underrun or ND-100 Bus error" */
     ST_ABNORMAL          = 12,  /* ND-11.020.01 sec 3.7.2: any error end      */
     ST_DISK_NOT_READY    = 13,
     ST_ON_CYLINDER       = 14,
@@ -394,6 +395,7 @@ static void smd_clear_errors(nd_smd *s)
     s->illegal_load     = false;
     s->time_out         = false;
     s->comparer_error   = false;
+    s->channel_error    = false;
     s->crc_error        = false;
     s->address_mismatch = false;
     s->seek_error       = false;
@@ -415,13 +417,13 @@ static void smd_set_interrupt(nd_smd *s, bool active)
  * comparerError) - i.e. it includes comparerError but NOT seekError. We take the
  * UNION of both (any error indication) so neither reference's "error present"
  * expectation is lost. Data error (b9) is in it as in nd100x (crcError).
- * Bits 11, 12 and 13 are NOT in it, as in nd100x; the manual's sec 3.7.1 has
- * them too - see SMD-T5 and SMD-T6 in docs/limitations.md. Nothing here sets b11. */
+ * Bit 11 is in it (sec 3.7.1). Bits 12 and 13 are NOT, as in nd100x; sec 3.7.1
+ * has them too - see SMD-T5 in docs/limitations.md. */
 static bool smd_inclusive_or(const nd_smd *s)
 {
     return s->illegal_load || s->time_out || s->hw_error2 ||
            s->address_mismatch || s->crc_error || s->comparer_error ||
-           s->seek_error;
+           s->channel_error || s->seek_error;
 }
 
 /* Build the status register value (read +4, CWR=0). Mirrors the oracle's
@@ -442,6 +444,7 @@ static uint16_t smd_status_word(nd_smd *s)
     if (s->address_mismatch)    v |= (uint16_t)(1u << ST_ADDRESS_MISMATCH);
     if (s->crc_error)           v |= (uint16_t)(1u << ST_DATA_ERROR);
     if (s->comparer_error)      v |= (uint16_t)(1u << ST_COMPARER_ERROR);
+    if (s->channel_error)       v |= (uint16_t)(1u << ST_CHANNEL_ERROR);
     if (s->abnormal_completion) v |= (uint16_t)(1u << ST_ABNORMAL);
 
     /* Disk unit state (bits 13-14). diskUnitNotReady is FORCED 1 when no unit
@@ -856,16 +859,16 @@ static void smd_stop_at(nd_smd *s, uint32_t at)
 }
 
 /* A failed memory WRITE (M0, test-mode M0) or a failed field fetch of M5:
- * nd100x carries on. It never checks dev_dma_write, so the word is lost, the
- * counters step past it and the transfer runs on; M5 takes the field word as 0
- * ("v < 0 ? 0 : v"). Nothing is reported. The engine stops a request at the
- * failing word, so the rest of the block is submitted again from the word
- * after it. Returns false when the failing word was the last of the block.
- * Suspected nd100x bug, see nd100x BUGS.md: ND-11.020.01 sec 2.5 status bit 11
- * is "FIFO over/underrun or ND-100 Bus error", and nd100x never sets it. */
+ * the word is lost, status bit 11 is set (sec 2.5: "FIFO over/underrun or
+ * ND-100 Bus error"), the counters step past it and the transfer runs on: bit 11
+ * is not among the abnormal ends of sec 3.7.2. M5 takes the field word as 0
+ * (nd100x: "v < 0 ? 0 : v"). The engine stops a request at the failing word, so
+ * the rest of the block is submitted again from the word after it. Returns false
+ * when the failing word was the last of the block. */
 static bool smd_skip_failed_word(nd_smd *s, const nd_dma_request *req,
                                  uint16_t *base)
 {
+    smd_flag(s, &s->channel_error);
     s->chunk_offset += req->words_moved + 1u;
     if (s->chunk_offset >= s->chunk_words)
         return false;
@@ -930,11 +933,102 @@ static uint16_t smd_fetch_disk(void *requester, const nd_dma_request *req, uint3
     return smd_disk_word(s, s->chunk_offset + index);
 }
 
+/* --- the word buffer in test mode ---------------------------------------- *
+ * Between the disc and the memory the card has a buffer of 4096 words (card 3044:
+ * four 4K x 4 RAMs, ND-11.020.01 scan p.109). A real disc turns on whatever the
+ * bus does, so a bus that is held for too long makes it run over (read) or empty
+ * (write): status bit 11.
+ *
+ * Here the "disc" is a file, which waits, so with a disc nothing can be lost. In
+ * test mode no disc takes part: the words come from the card's own oscillator
+ * (sec 4.4, 3.3.2), a 74S00 and a 30 ns delay line on card 3043, 66-70 ns a bit.
+ * That goes on whatever the bus does here too, and DISC-TEMA FUNCTION test 5 holds
+ * the bus with IOX 0 until the buffer has run over.
+ *
+ * Without a clock (nd_bus_hal.ticks NULL) there is no time to compare with, and
+ * the buffer is not looked at. */
+#define SMD_BUFFER_WORDS     4096u
+/* 16 bits of 66.7 ns = 1.067 us a word; a tick is 1.896 us: 16/9 words a tick. */
+#define SMD_TEST_WORDS_NUM   16u
+#define SMD_TEST_TICKS_DEN   9u
+
+static void smd_buffer_start(nd_smd *s)
+{
+    s->buf_mem   = 0u;
+    s->buf_disc  = 0u;
+    s->buf_rest  = 0u;
+    s->buf_from  = smd_now(s);
+    /* M0: words come at once. M1, M3: the card fills the buffer first. */
+    s->buf_runs  = (s->op == ND_SMD_OP_READ);
+    s->buf_total = (s->base.hal != NULL && s->base.hal->ticks != NULL &&
+                    s->has_flipflops && s->op != ND_SMD_OP_READ_PARITY)
+                       ? s->words_left : 0u;    /* M2 moves no memory word */
+}
+
+/* What the oscillator has done until now, against what the memory side has. */
+static void smd_buffer_run(nd_smd *s)
+{
+    uint32_t was, mem, left, words;
+    uint64_t now, d;
+
+    if (s->buf_total == 0u)
+        return;
+
+    was = SMD_LOCK(s);              /* both at one moment */
+    mem = s->buf_mem;
+    now = smd_now(s);
+    SMD_UNLOCK(s, was);
+
+    if (!s->buf_runs)
+    {
+        if (mem < SMD_BUFFER_WORDS && mem < s->buf_total)
+        {
+            s->buf_from = now;
+            return;
+        }
+        s->buf_runs = true;
+    }
+
+    d = now - s->buf_from;
+    s->buf_from = now;
+    left = s->buf_total - s->buf_disc;
+    if (d > s->buf_total)           /* long enough for all of them; no overflow below */
+        d = s->buf_total;
+    words       = (uint32_t)d * SMD_TEST_WORDS_NUM + s->buf_rest;
+    s->buf_rest = words % SMD_TEST_TICKS_DEN;
+    words      /= SMD_TEST_TICKS_DEN;
+    s->buf_disc += (words < left) ? words : left;
+
+    if (s->op == ND_SMD_OP_READ)
+    {
+        if (s->buf_disc < mem)
+            s->buf_disc = mem;      /* the memory waits for an empty buffer */
+        else if (s->buf_disc - mem > SMD_BUFFER_WORDS)
+        {
+            smd_flag(s, &s->channel_error);         /* overrun */
+            s->buf_total = 0u;                      /* told once */
+        }
+    }
+    else
+    {
+        if (mem - s->buf_disc <= SMD_BUFFER_WORDS)
+            return;
+        if (s->buf_disc > mem)
+        {
+            smd_flag(s, &s->channel_error);         /* underrun */
+            s->buf_total = 0u;
+        }
+        else
+            s->buf_disc = mem - SMD_BUFFER_WORDS;   /* the memory waits for a full one */
+    }
+}
+
 /* Test mode M0: the pattern generator's word to ND memory. */
 static uint16_t smd_fetch_pattern(void *requester, const nd_dma_request *req, uint32_t index)
 {
     nd_smd *s = (nd_smd *)requester;
     (void)req;
+    s->buf_mem = s->test_index + s->chunk_offset + index + 1u;
     return smd_test_pattern_word(s->test_index + s->chunk_offset + index);
 }
 
@@ -954,8 +1048,19 @@ static void smd_store_compare_pattern(void *requester, nd_dma_request *req,
 {
     nd_smd *s = (nd_smd *)requester;
     (void)req;
+    s->buf_mem = s->test_index + index + 1u;
     if (value != smd_test_pattern_word(s->test_index + index) && index < s->mismatch_at)
         s->mismatch_at = index;
+}
+
+/* Test mode M1: the words are counted and go nowhere. */
+static void smd_store_test(void *requester, nd_dma_request *req, uint32_t index,
+                           uint16_t value)
+{
+    nd_smd *s = (nd_smd *)requester;
+    (void)req;
+    (void)value;
+    s->buf_mem = s->test_index + index + 1u;
 }
 
 static void smd_submit_dma(nd_smd *s, nd_dma_dir dir, uint16_t *buffer,
@@ -1024,7 +1129,7 @@ static void smd_start_chunk(nd_smd *s)
     {
         /* M1: ND memory -> block_buf, then to the disk. */
         smd_submit_dma(s, ND_DMA_FROM_MEMORY, s->block_buf, ND_SMD_PHASE_DMA_FROM_MEM,
-                       NULL, nd_dma_media_store);
+                       NULL, s->cmd_test_mode ? smd_store_test : nd_dma_media_store);
         return;
     }
     /* M0, M2, M3: read the block's sectors from the disk first. */
@@ -1201,6 +1306,9 @@ static void smd_start_check(nd_smd *s)
             s->end_delay = smd_drive_ticks(s, s->start_cylinder, s->start_sector,
                                            (s->words_left + SMD_SECTOR_WORDS - 1u) /
                                                SMD_SECTOR_WORDS);
+        else if (s->words_left * SMD_TEST_TICKS_DEN / SMD_TEST_WORDS_NUM > s->end_delay)
+            /* The oscillator's time for the words (smd_buffer_run). */
+            s->end_delay = s->words_left * SMD_TEST_TICKS_DEN / SMD_TEST_WORDS_NUM;
         was = SMD_LOCK(s);
         s->seek_issued_mask &= (uint8_t)~unit_bit;
         SMD_UNLOCK(s, was);
@@ -1293,6 +1401,8 @@ static void smd_start_run(nd_smd *s)
          *
          * Test mode: M0, M2 and M3 run against the pattern generator, M1 only
          * fetches its words; none of them touches the disc. A zero word count still ends later. */
+        if (s->cmd_test_mode)
+            smd_buffer_start(s);
         if (s->words_left > 0)
             smd_start_chunk(s);
         else
@@ -1477,6 +1587,7 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
         smd_end_now(s);             /* a device clear ended the command */
         return;
     }
+    smd_buffer_run(s);
 
     switch (s->phase)
     {
@@ -1495,6 +1606,8 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
         if (i < valid || req->error)
         {
             smd_flag(s, &s->comparer_error);
+            if (req->error && i == valid)
+                smd_flag(s, &s->channel_error);     /* sec 2.5: a bus error */
             smd_stop_at(s, i);
             break;
         }
@@ -1513,6 +1626,8 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
         {
             smd_flag(s, &s->comparer_error);
             smd_flag(s, &s->crc_error);
+            if (req->error && i == valid)
+                smd_flag(s, &s->channel_error);
             smd_stop_at(s, i);
             break;
         }
@@ -1549,9 +1664,9 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
              * nd100x writes the disk only after the whole transfer has come
              * from memory, so a failure writes nothing, while here the blocks
              * before the failing one are already on the disk (SMD-T6 in
-             * docs/limitations.md). Suspected nd100x bug, see nd100x BUGS.md:
-             * ND-11.020.01 sec 2.5 status bit 11 is "FIFO over/underrun or
-             * ND-100 Bus error", and nd100x does not set it. */
+             * docs/limitations.md). Status bit 11 tells the cause (sec 2.5: "FIFO
+             * over/underrun or ND-100 Bus error"). */
+            smd_flag(s, &s->channel_error);
             smd_stop_at(s, valid);
             break;
         }
@@ -1569,6 +1684,7 @@ static void smd_dma_complete(void *requester, nd_dma_request *req)
              * special pattern used only in test mode" (4.4.1). The words are
              * counted and go nowhere. DISC-TEMA FUNCTION test 5 does this with
              * cylinder 52525B; it went to the disc image until 2026-12-29. */
+            s->test_index += s->chunk_words;
             smd_chunk_done(s);
             break;
         }
@@ -2072,6 +2188,11 @@ static uint16_t smd_tick(nd_device *dev)
         smd_end_now(s);
         return nd_look_16(&dev->interrupt_bits);
     }
+
+    if (s->cmd_test_mode &&
+        (s->phase == ND_SMD_PHASE_TEST_TO_MEM || s->phase == ND_SMD_PHASE_DMA_FROM_MEM ||
+         s->phase == ND_SMD_PHASE_TEST_COMPARE))
+        smd_buffer_run(s);
 
     /* The controller. DMA and storage phases progress in their engines'
      * completion callbacks (fired from their own ticks); this ends a finished

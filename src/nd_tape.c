@@ -408,16 +408,36 @@ static bool write_marks(nd_tape *t, bool *over, nd_tape_result *result)
     return p == GOES_ON;
 }
 
-/** Nothing behind the end of the recorded data can be reached, by this drive
- *  or by the program: the word at the start makes the whole tape blank. The
- *  rest of the file keeps its old bytes. */
+/** The whole tape is written with FF bytes, piece by piece from the start: an
+ *  erased tape holds nothing any more, on the image either. The first piece
+ *  makes it blank for the drive; a stop (reset, abort) leaves the rest as it was.
+ *  Like the real erase this takes as long as writing a whole tape. */
 static bool erase(nd_tape *t, bool *over, nd_tape_result *result)
 {
-    const progress p = write_word(t, 0, END_OF_DATA);
+    uint32_t i;
 
-    *result = p == FAILED ? ND_TAPE_ERROR : ND_TAPE_OK;
-    *over = p != WAITS;
-    return p != WAITS;
+    *result = ND_TAPE_OK;
+    if (t->at >= t->size || (t->stop && t->at > 0))
+    {
+        nd_tape_rewind(t, false);
+        return ended(over);
+    }
+    if (t->at == 0)
+    {
+        for (i = 0; i < ND_TAPE_PIECE_BYTES; i++)
+        {
+            t->piece[i] = 0xFFu;
+        }
+        t->piece_changed = false;       /* what was still to be written is erased too */
+        t->piece_valid = false;
+    }
+    if (request(t, ND_STORAGE_WRITE_BLOCK, (uint32_t)(t->at / ND_TAPE_PIECE_BYTES)) == FAILED)
+    {
+        *result = ND_TAPE_ERROR;
+        return ended(over);
+    }
+    t->at += ND_TAPE_PIECE_BYTES;
+    return false;                       /* request_done() comes back here */
 }
 
 static bool flush(nd_tape *t, bool *over, nd_tape_result *result)

@@ -272,7 +272,16 @@ static void test_cartridge(void)
     g_read_only = false;
     CHECK(test_ready() == 2 && test_ready() == 0, "and back");
     expect(cmd(0x19, 0, 0, 0, 0), 0x05, 0x2002, NONE, "erase, not LONG");
+    memset(&g_cartridge[4096], 0x55, sizeof g_cartridge - 4096);    /* an older recording */
     CHECK(cmd(0x19, 1, 0, 0, 0) == 0 && image_word(0) == 0xFFFFFFFFu, "erase");
+    {
+        size_t i, left = 0;
+        for (i = 0; i < sizeof g_cartridge; i++)
+        {
+            left += g_cartridge[i] != 0xFF;
+        }
+        CHECK(left == 0, "erase: %u old bytes left on the tape", (unsigned)left);
+    }
     expect(read_blocks(1), 0x08, 0x3417, 1, "erased");
     CHECK(cmd(0x1B, 0, 0, 0, 0) == 0, "unload");
     expect(test_ready(), 0x02, 0x0913, NONE, "unloaded");

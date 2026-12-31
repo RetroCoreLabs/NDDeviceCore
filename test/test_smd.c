@@ -354,6 +354,7 @@ enum { R_MEMADDR = 0, R_LOAD_MEM = 1, R_SEEK = 2, R_LOAD_BLOCK = 3,
 #define ST_ONCYL    (1u << 14)
 #define ST_ADDR_MISMATCH (1u << 8)
 #define ST_COMPARE  (1u << 10)
+#define ST_CHANNEL  (1u << 11)
 #define ST_ABNORMAL (1u << 12)
 
 static uint16_t cw(unsigned unit, unsigned opcode, unsigned flags)
@@ -1431,14 +1432,14 @@ static void test_dma_error_isolation(void)
 
     CHECK(!r.smd.active, "DMA bus error clears active (no hang)");
     CHECK_EQ(r.smd.phase, ND_SMD_PHASE_IDLE, "DMA bus error returns to IDLE");
-    /* nd100x never checks dev_dma_write: the word is lost, the transfer runs
-     * on and nothing is reported (suspected nd100x bug, see nd100x BUGS.md;
-     * ND-11.020.01 sec 2.5 status bit 11 "ND-100 Bus error"). */
+    /* ND-11.020.01 sec 2.5: status bit 11 is "FIFO over/underrun or ND-100 Bus
+     * error"; sec 3.7.1 has it in bit 4; sec 3.7.2 does not have it among the
+     * abnormal ends, so the word is lost and the transfer runs on. */
     {
         uint16_t st = rreg(&r, R_STATUS);
-        CHECK(!(st & (1u << 11)), "M0 bus error: no b11 (nd100x)");
-        CHECK(!(st & ST_ABNORMAL), "M0 bus error: no abnormal completion (nd100x)");
-        CHECK(!(st & ST_INCL_OR), "M0 bus error: no error at all (nd100x)");
+        CHECK(st & ST_CHANNEL, "M0 bus error: b11");
+        CHECK(!(st & ST_ABNORMAL), "M0 bus error: no abnormal completion (sec 3.7.2)");
+        CHECK(st & ST_INCL_OR, "M0 bus error: in bit 4 (sec 3.7.1)");
     }
     CHECK_EQ(r.smd.core_address, MEM + WC, "M0 bus error: the counters step past the word");
     CHECK_EQ(r.smd.word_counter, 0, "M0 bus error: the transfer runs to its end");
@@ -1448,7 +1449,7 @@ static void test_dma_error_isolation(void)
              "M0 bus error: no interrupt with only bit 1 set");
     CHECK_EQ(r.bus.ram[MEM + 3u], 0, "the faulting word never reached ND memory");
 
-    /* M1: a failed memory read ends the operation with b12 only, the counters
+    /* M1: a failed memory read ends the operation with b11 and b12, the counters
      * on the failing word (nd100x handle_error(READ_ERROR) + finish_operation;
      * its b13 is overwritten by the status read). */
     rig_init(&r, 0);
@@ -1460,7 +1461,8 @@ static void test_dma_error_isolation(void)
     {
         uint16_t st = rreg(&r, R_STATUS);
         CHECK(st & ST_ABNORMAL, "M1 bus error: abnormal completion b12");
-        CHECK(!(st & (ST_INCL_OR | ST_NOTREADY | (1u << 11))), "M1 bus error: nothing else");
+        CHECK((st & ST_CHANNEL) && (st & ST_INCL_OR), "M1 bus error: b11, and so b4");
+        CHECK(!(st & ST_NOTREADY), "M1 bus error: not b13");
         CHECK(!(st & ST_ACTIVE), "M1 bus error: ended");
     }
     CHECK_EQ(r.smd.core_address, MEM + 5u, "M1 bus error: address on the failing word");
@@ -1480,6 +1482,7 @@ static void test_dma_error_isolation(void)
         uint16_t st = rreg(&r, R_STATUS);
         CHECK(st & ST_COMPARE, "M3 bus error: compare error b10");
         CHECK(st & ST_ABNORMAL, "M3 bus error: abnormal completion b12");
+        CHECK(st & ST_CHANNEL, "M3 bus error: b11");
     }
     CHECK_EQ(r.smd.core_address, MEM + 7u, "M3 bus error: address on the failing word");
 
@@ -1497,7 +1500,8 @@ static void test_dma_error_isolation(void)
     smd_program(&r, 0, MEM, 0, 1, 0, 36);
     smd_go(&r, 0, ND_SMD_OP_WRITE_FORMAT, 0);
     rig_run(&r);
-    CHECK(!(rreg(&r, R_STATUS) & (ST_INCL_OR | ST_ABNORMAL)), "M5 bus error: nothing reported");
+    CHECK((rreg(&r, R_STATUS) & (ST_CHANNEL | ST_ABNORMAL)) == ST_CHANNEL,
+          "M5 bus error: b11, a normal end");
     CHECK_EQ(r.smd.format_count, 1, "M5 bus error: the track is kept (word read as 0)");
     CHECK(r.smd.formats[0].field[1][1] == 0 && r.smd.formats[0].field[2][1] == 0x0102u,
           "M5 bus error: the failing word is 0, the next one is fetched");
@@ -2765,6 +2769,94 @@ static void test_delays_by_the_clock(void)
     CHECK(!r.smd.active && (rreg(&r, R_STATUS) & ST_TIMEOUT), "the window has ended");
 }
 
+/* Test mode, `count` words, the memory moving `words` words in every `ticks` of
+ * the clock. @return the status word when it has ended. */
+static uint16_t run_paced(rig *r, unsigned op, uint32_t count, unsigned words, unsigned ticks)
+{
+    uint32_t guard = 0, i;
+
+    wreg(r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    rig_run(r);
+    smd_program(r, 0, 0, 052525, 0252, 0252, count);
+    smd_go(r, 0, op, CW_TEST);
+    while (r->smd.active && guard++ < 1000000u)
+    {
+        const int before = r->bus.dma_starts;
+        for (i = 0; i < 20u * words && r->bus.dma_starts - before < (int)words; i++)
+        {
+            r->dev->vt->tick(r->dev);
+            nd_dma_engine_tick(&r->eng);
+        }
+        g_clock += ticks;
+    }
+    return rreg(r, R_STATUS);
+}
+
+/* Status bit 11, "FIFO over/underrun" (ND-11.020.01 sec 2.5): in test mode the
+ * card's oscillator moves 16 words in 9 ticks (15 MHz) whatever the bus does, and
+ * the buffer between it and the memory is 4096 words. */
+static void test_buffer_over_and_underrun(void)
+{
+    static const unsigned OPS[3] = { ND_SMD_OP_READ, ND_SMD_OP_WRITE, ND_SMD_OP_COMPARE };
+    static rig        r;
+    static nd_bus_hal hal;
+    unsigned          k;
+    uint16_t          st;
+    printf("test_buffer_over_and_underrun\n");
+
+    hal = FAKE_HAL;
+    hal.ticks = fk_ticks;
+    rig_init(&r, 0);
+    r.smd.base.hal = &hal;
+
+    for (k = 0; k < 3u; k++)
+    {
+        const bool compare = (OPS[k] == ND_SMD_OP_COMPARE);
+        uint32_t   i;
+
+        for (i = 0; i < RAM_WORDS; i++)
+            r.bus.ram[i] = (i & 1u) ? 0125252u : 0052525u;
+
+        /* The bus held by IOX 0: one word in 5 ticks (10 us). */
+        st = run_paced(&r, OPS[k], 8000u, 1u, 5u);
+        CHECK((st & ST_CHANNEL) && (st & ST_INCL_OR), "a held bus: data lost, b11 and b4");
+        CHECK(!(st & (ST_ABNORMAL | ST_ACTIVE)), "it is no abnormal end (sec 3.7.2)");
+        CHECK_EQ(r.smd.core_address, 8000u, "and all words are counted");
+
+        /* The memory keeps up: 2 words a tick. */
+        st = run_paced(&r, OPS[k], 8000u, 2u, 1u);
+        CHECK(!(st & ST_CHANNEL), "a memory that keeps up loses nothing");
+        CHECK(!compare || !(st & ST_COMPARE), "compare: equal");
+
+        /* No longer than the buffer: it all fits. */
+        st = run_paced(&r, OPS[k], 4096u, 1u, 5u);
+        CHECK(!(st & ST_CHANNEL), "4096 words fit in the buffer, however slow the bus");
+    }
+
+    /* The limit: 6000 words are made in 3375 ticks. With 1 word in 2 ticks the
+     * memory has 1687 of them then, 4313 wait; with 2 in 3 it has 2250, 3750 wait. */
+    st = run_paced(&r, ND_SMD_OP_READ, 6000u, 1u, 2u);
+    CHECK(st & ST_CHANNEL, "4313 words waiting: too many");
+    st = run_paced(&r, ND_SMD_OP_READ, 6000u, 2u, 3u);
+    CHECK(!(st & ST_CHANNEL), "3750 words waiting: room for them");
+
+    /* It reports on its own command, and a device clear takes it away. */
+    st = run_paced(&r, ND_SMD_OP_READ, 8000u, 1u, 5u);
+    CHECK(st & ST_CHANNEL, "again");
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    CHECK(!(rreg(&r, R_STATUS) & ST_CHANNEL), "gone with a device clear");
+
+    /* With a disc the data waits for the memory: nothing is lost. */
+    smd_program(&r, 0, 0, 0, 0, 0, 8192u);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    for (k = 0; r.smd.active && k < 200000u; k++)
+    {
+        rig_tick(&r);
+        g_clock += 5u;
+    }
+    CHECK(!(rreg(&r, R_STATUS) & (ST_CHANNEL | ST_ACTIVE)), "a disc: no overrun");
+}
+
 /* How long the drive takes (CDC 976x: 6, 30 and 55 ms, 3600 r/min; nd100x
  * smd_seek_ticks, smd_transfer_ticks). On a 75 MB pack: 823 cylinders, 18 sectors. */
 static void test_drive_times(void)
@@ -2976,6 +3068,7 @@ int main(int argc, char **argv)
         test_device_clear_while_starting();
         test_layout_found_beforehand();
         test_drive_times();
+        test_buffer_over_and_underrun();
         test_delays_by_the_clock();
         test_field_search_one_a_tick();
     }
