@@ -139,8 +139,16 @@ if(NDDEVICECORE_BUILD_TESTS)
     target_link_libraries(test_hdlc PRIVATE nddevicecore)
     add_test(NAME hdlc COMMAND test_hdlc)
 
+    # The program of docs/get-started.md: it must build and print its tape.
+    add_executable(read_a_tape examples/read_a_tape.c)
+    target_link_libraries(read_a_tape PRIVATE nddevicecore)
+    add_test(NAME example_read_a_tape COMMAND read_a_tape)
+    set_tests_properties(example_read_a_tape PROPERTIES
+        PASS_REGULAR_EXPRESSION "HELLO FROM THE TAPE"
+    )
+
     # A test that can pass silently can fail silently (nd-120 convention).
-    set_tests_properties(tape400 demo_dma dma storage char floppy floppy_clear smd smd_places smd_clear scsi scsi_tape winchester terminal lineprinter memcard bus_script hdlc PROPERTIES
+    set_tests_properties(tape400 demo_dma dma storage char floppy floppy_clear smd smd_places smd_clear scsi scsi_bytes scsi_tape winchester terminal lineprinter memcard bus_script hdlc PROPERTIES
         PASS_REGULAR_EXPRESSION "TB_RESULT: PASS"
         FAIL_REGULAR_EXPRESSION "TB_RESULT: FAIL"
     )
