@@ -205,10 +205,7 @@ static void write_control(nd_scsi *s, uint16_t v)
     s->control = v;
     s->int_enabled = (v & ND_SCSI_CTRL_INT_ENABLE) != 0;
     s->busy = activate;
-    if (activate)
-    {
-        s->dma_error = false;
-    }
+    s->dma_error = false;       /* by every control word (drawing 350007 sheet 23: SLOCW~ to 2B) */
     nd_scsi_bus_set_rst(&s->bus, (v & ND_SCSI_CTRL_BUS_RESET) != 0);
 }
 

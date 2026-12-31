@@ -515,6 +515,11 @@ static void test_errors(void)
     CHECK(get_mar() == 0x403, "the address is at the bad word");
     g_bad_address = 0xFFFFFFFFu;
 
+    /* Any control word takes the error away, not only one that starts something
+     * (drawing 350007 sheet 23: SLOCW~ to the clear of flip-flop 2B). */
+    wr(WCONT, 0);
+    CHECK(!(rd(RSTAU) & (ND_SCSI_STAT_ERROR | ND_SCSI_STAT_DMA_ERROR)), "gone with the next control word");
+
     /* Then what the driver does: clear, reset the bus, start again. */
     wr(WCONT, ND_SCSI_CTRL_CLEAR);
     wr(WCONT, ND_SCSI_CTRL_BUS_RESET);
