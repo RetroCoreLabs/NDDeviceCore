@@ -697,7 +697,10 @@ static void start_format(nd_floppy_dma *f, uint16_t format, bool known, uint16_t
 
     if (whole)
     {
+        /* Tracks 0 to 76, also with bit 12 in the control word: that one counts for
+         * the start track and for reads and writes (10D9H-1111H, 0B75H, 0E46H). */
         f->sector     = 0;
+        f->end_sector = 77u * f->sides * f->spt;
         f->words_left = f->end_sector * (f->bps / 2u);
     }
     else

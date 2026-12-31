@@ -1481,6 +1481,14 @@ static void test_format_and_copy(void)
     CHECK_EQ(command(&r, 054 | (1u << 14), 0, 0, 0, 0), 020, "copy to an empty drive");
     r.store.size[0] = 315392;
     CHECK_EQ(command(&r, 041, 0, 0, 0, 0), 0, "format in single density");
+
+    /* SINTRAN has bit 12 (96 TPI, 153 tracks) in every control word. A format does
+     * the 77 tracks all the same (ROM 10D9H-1111H). */
+    memset(g_big[0], 0xA5, 315392);
+    program_go(&r, 100, (uint16_t)(CW_INT_ENABLE | (1u << 12)));
+    rig_run(&r);
+    CHECK_EQ(r.bus.ram[106] >> 9, 0, "format with bit 12 in the control word");
+    CHECK_EQ(g_big[0][315391], 0xE5, "to the last byte");
     CHECK(g_big[0][315391] == 0xE5u && g_big[0][315392] == 0x40u, "E5H, to its end");
 }
 
