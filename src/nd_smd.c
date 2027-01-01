@@ -1205,6 +1205,10 @@ static void smd_execute_go(nd_smd *s, uint64_t image_bytes, bool read_only)
  * with the bus side kept out. */
 static void smd_take_go(nd_smd *s)
 {
+    /* The oscillator of a test mode command stops with its command. One that a
+     * device clear ended half way would count on through this one. */
+    s->buf_total = 0u;
+
     s->go_pending        = false;
     s->unit              = s->go.unit;
     s->op                = s->go.op;
@@ -2082,6 +2086,12 @@ static void smd_forget_command(nd_smd *s)
     s->geo_spt = 0;
     s->geo_max_cyl = 0;
     s->geo_bps = ND_SMD_SECTOR_BYTES;
+    s->buf_mem = 0;
+    s->buf_disc = 0;
+    s->buf_total = 0;      /* 0: no oscillator running (smd_buffer_run) */
+    s->buf_rest = 0;
+    s->buf_from = 0;
+    s->buf_runs = false;
 }
 
 static void smd_reset(nd_device *dev)

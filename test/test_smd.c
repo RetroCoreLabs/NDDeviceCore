@@ -2855,6 +2855,24 @@ static void test_buffer_over_and_underrun(void)
         g_clock += 5u;
     }
     CHECK(!(rreg(&r, R_STATUS) & (ST_CHANNEL | ST_ACTIVE)), "a disc: no overrun");
+
+    /* Nor when a device clear ended a test mode transfer half way before it: the
+     * oscillator stops with the command it belongs to. */
+    smd_program(&r, 0, 0, 052525, 0252, 0252, 8000u);
+    smd_go(&r, 0, ND_SMD_OP_READ, CW_TEST);
+    for (k = 0; k < 200u; k++)
+        rig_tick(&r);
+    CHECK(r.smd.active, "a test mode transfer under way");
+    wreg(&r, R_CONTROL, cw(0, 0, CW_DEVCLEAR));
+    rig_run(&r);
+    smd_program(&r, 0, 0, 0, 0, 0, 8192u);
+    smd_go(&r, 0, ND_SMD_OP_READ, 0);
+    for (k = 0; r.smd.active && k < 200000u; k++)
+    {
+        rig_tick(&r);
+        g_clock += 5u;
+    }
+    CHECK(!(rreg(&r, R_STATUS) & (ST_CHANNEL | ST_ACTIVE)), "a disc after it: no overrun");
 }
 
 /* How long the drive takes (CDC 976x: 6, 30 and 55 ms, 3600 r/min; nd100x
