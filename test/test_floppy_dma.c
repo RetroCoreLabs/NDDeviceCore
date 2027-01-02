@@ -1394,6 +1394,21 @@ static void test_bus_error_in_fetch(void)
     r.bus.bad_from = 100; r.bus.bad_to = 100; r.bus.bad_data = 017;
     CHECK_EQ(command(&r, FLOPPY_FUNC_READ_DATA, 0, 0, 0, 32), 043, "illegal command as it came");
 
+    /* Tests 13 and 14 get their three words the same way (1D9DH): two tries, and
+     * then the words as they came. */
+    rig_init(&r, 0);
+    r.bus.ram[3000] = 3100; r.bus.ram[3001] = 0x2280; r.bus.ram[3002] = 4;
+    r.bus.ram[3100] = 0x4142;
+    r.bus.bad_from = 3000; r.bus.bad_to = 3000; r.bus.bad_times = 1;
+    (void)run_a_test(&r, 13, 3000);
+    CHECK_EQ(run_a_test(&r, 5, 0x2280), 0x41, "test 13, one failure: loaded");
+    r.bus.ram[3100] = 0x5152;
+    r.bus.bad_from = 3002; r.bus.bad_to = 3002; r.bus.bad_times = 0; r.bus.bad_data = 4;
+    r.bus.bad_seen = 0;
+    (void)run_a_test(&r, 13, 3000);
+    CHECK_EQ(r.bus.bad_seen, 2, "test 13: tried twice");
+    CHECK_EQ(run_a_test(&r, 5, 0x2280), 0x51, "test 13: the words as they came");
+
     /* And the next command knows nothing of it. */
     r.bus.bad_from = r.bus.bad_to = 0;
     CHECK_EQ(command(&r, FLOPPY_FUNC_READ_DATA, 0, 0, 0, 32), 0, "the next command");

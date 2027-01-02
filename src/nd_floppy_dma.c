@@ -976,15 +976,19 @@ static void floppy_dma_complete(void *requester, nd_dma_request *req)
      * is in the block is looked at as ever, and an error found there is the one
      * that is told. Else the command ends with 40 before its first block for ND
      * memory (next_block), or when it is carried out if it has none. */
-    if (req->error && f->phase == FLOPPY_PHASE_FETCH_CB)
+    if (req->error &&
+        (f->phase == FLOPPY_PHASE_FETCH_CB || f->phase == FLOPPY_PHASE_TEST_FIELD))
     {
         if (++f->fetch_tries < 2u)
         {
             submit_fetch(f);
             return;
         }
-        f->fetch_failed = true;
-        command_error(f, FLOPPY_ERR_BUS_COMMAND);
+        if (f->phase == FLOPPY_PHASE_FETCH_CB)
+        {
+            f->fetch_failed = true;
+            command_error(f, FLOPPY_ERR_BUS_COMMAND);
+        }
     }
     /* An error on the bus ends the command; the status block then tells the guest
      * (rather than hanging). A test ends as if nothing had been (1D52H, 1D94H). */
@@ -1020,9 +1024,7 @@ static void floppy_dma_complete(void *requester, nd_dma_request *req)
         break;
 
     case FLOPPY_PHASE_TEST_FIELD:
-        if (req->error)
-            fill_bytes(f->cb, 0xFF, sizeof(f->cb));     /* what a bus nobody drives gives */
-        test_field(f);
+        test_field(f);          /* also after an error: the words as they came */
         break;
 
     case FLOPPY_PHASE_TEST_TO_MEM:
@@ -1377,18 +1379,20 @@ static void execute_floppy_go(nd_floppy_dma *f, uint16_t control)
 /* The command block of the GO that waited. */
 static void start_fetch(nd_floppy_dma *f)
 {
-    f->fetch_tries  = 0;
-    f->fetch_failed = false;
+    f->fetch_tries     = 0;
+    f->fetch_failed    = false;
+    f->dreq.mem_addr   = f->cb_addr;
+    f->dreq.word_count = 12u;
     submit_fetch(f);
 }
 
-/* All twelve words (03BAH), also behind one that does not answer. */
+/* The words of a command (03BAH) or of test 13 and 14 (1D9DH), both by 0474H. All
+ * of them, also behind one that does not answer. That one is what the data lines
+ * carried: 0 when nobody drives them, they are low for a 1. */
 static void submit_fetch(nd_floppy_dma *f)
 {
     f->dreq.dir         = ND_DMA_FROM_MEMORY;
-    f->dreq.mem_addr    = f->cb_addr;
     f->dreq.buffer      = f->cb;
-    f->dreq.word_count  = 12u;
     f->dreq.requester   = f;
     f->dreq.on_complete = floppy_dma_complete;
 
@@ -1720,14 +1724,11 @@ static void run_test(nd_floppy_dma *f)
 
     case 13:                            /* 1D9AH: load the RAM from ND memory */
     case 14:                            /* 1DA2H: and back */
-        f->dreq.dir         = ND_DMA_FROM_MEMORY;
-        f->dreq.mem_addr    = f->test_pointer;
-        f->dreq.buffer      = f->cb;
-        f->dreq.word_count  = 3u;
-        f->dreq.requester   = f;
-        f->dreq.on_complete = floppy_dma_complete;
-        f->phase = FLOPPY_PHASE_TEST_FIELD;
-        submit_dma(f, NULL, NULL);
+        f->fetch_tries     = 0;
+        f->dreq.mem_addr   = f->test_pointer;
+        f->dreq.word_count = 3u;
+        f->phase           = FLOPPY_PHASE_TEST_FIELD;
+        submit_fetch(f);
         return;
 
     case 15:                            /* 1DAFH: start a program in the RAM */
