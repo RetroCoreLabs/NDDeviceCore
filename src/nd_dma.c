@@ -67,9 +67,9 @@ bool nd_dma_submit_words(nd_dma_engine *e, nd_dma_request *req,
     return nd_dma_submit_guarded(e, req, fetch, store, NULL);
 }
 
-bool nd_dma_submit_guarded(nd_dma_engine *e, nd_dma_request *req,
-                           nd_dma_fetch_fn fetch, nd_dma_store_fn store,
-                           const volatile bool *cancel)
+static bool submit(nd_dma_engine *e, nd_dma_request *req,
+                   nd_dma_fetch_fn fetch, nd_dma_store_fn store,
+                   const volatile bool *cancel, bool all_words)
 {
     uint32_t was;
 
@@ -96,6 +96,7 @@ bool nd_dma_submit_guarded(nd_dma_engine *e, nd_dma_request *req,
     req->_fetch  = fetch;
     req->_store  = store;
     req->_cancel = cancel;
+    req->_all_words = all_words;
     req->done    = false;
     req->error   = false;
 
@@ -109,6 +110,20 @@ bool nd_dma_submit_guarded(nd_dma_engine *e, nd_dma_request *req,
     nd_hal_unlock(e->hal, e->ctx, was);
 
     return true;
+}
+
+bool nd_dma_submit_guarded(nd_dma_engine *e, nd_dma_request *req,
+                           nd_dma_fetch_fn fetch, nd_dma_store_fn store,
+                           const volatile bool *cancel)
+{
+    return submit(e, req, fetch, store, cancel, false);
+}
+
+bool nd_dma_submit_all_words(nd_dma_engine *e, nd_dma_request *req,
+                             nd_dma_fetch_fn fetch, nd_dma_store_fn store,
+                             const volatile bool *cancel)
+{
+    return submit(e, req, fetch, store, cancel, true);
 }
 
 static void single_done(nd_dma_engine *e, nd_dma_single *s, uint16_t rdata, bool error)
@@ -286,10 +301,14 @@ static bool take_word(nd_dma_engine *e)
     e->_inflight = false;
     if (err)
     {
-        /* Bus error/timeout ends the whole request immediately. */
-        e->_failed   = true;
-        e->_finished = true;
-        return true;
+        /* Bus error/timeout ends the whole request immediately - but for a card
+         * that counts on (nd_dma_submit_all_words). Called off ends that too. */
+        e->_failed = true;
+        if (!req->_all_words || (req->_cancel != NULL && *req->_cancel))
+        {
+            e->_finished = true;
+            return true;
+        }
     }
 
     if (req->dir == ND_DMA_FROM_MEMORY)

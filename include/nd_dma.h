@@ -114,7 +114,7 @@ struct nd_dma_request
     bool error;                     /**< true on a bus error/timeout            */
     /** Words that completed before the request ended. word_count on success;
      *  on a bus error, the index of the word that failed (that word did not
-     *  move). A device whose address counter steps with every word moved -
+     *  move; after nd_dma_submit_all_words it is word_count). A device whose address counter steps with every word moved -
      *  the Winchester compare, for one - reads this to leave its counters at
      *  the failing word, as the card does. */
     uint32_t words_moved;
@@ -126,6 +126,7 @@ struct nd_dma_request
     nd_dma_fetch_fn _fetch;         /**< NULL: buffer[index] as it is           */
     nd_dma_store_fn _store;         /**< NULL: buffer[index] as it is           */
     const volatile bool *_cancel;   /**< NULL, or see nd_dma_submit_guarded     */
+    bool            _all_words;     /**< see nd_dma_submit_all_words            */
 };
 
 /**
@@ -203,6 +204,20 @@ bool nd_dma_submit_words(nd_dma_engine *e, nd_dma_request *req,
 bool nd_dma_submit_guarded(nd_dma_engine *e, nd_dma_request *req,
                            nd_dma_fetch_fn fetch, nd_dma_store_fn store,
                            const volatile bool *cancel);
+
+/**
+ * As nd_dma_submit_guarded, for a card whose DMA chip counts on when a word gets
+ * a bus error: every word of the request has its bus cycle, and error tells at
+ * the end that one or more failed. A word that failed on a bus READ is stored as
+ * the bus master hands it over, with what the data lines carried.
+ *
+ * WHY: the Am9517A of the 3112 floppy card knows nothing of the bus error. That
+ * is a bit beside it, which the card's program looks at when the count is done
+ * (ROM 34300G, 05AAH-05E6H).
+ */
+bool nd_dma_submit_all_words(nd_dma_engine *e, nd_dma_request *req,
+                             nd_dma_fetch_fn fetch, nd_dma_store_fn store,
+                             const volatile bool *cancel);
 
 /**
  * Media byte order. A disk image holds each ND word BIG-ENDIAN: byte[2i] is the

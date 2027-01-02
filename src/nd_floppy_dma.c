@@ -260,6 +260,7 @@ static bool ended_by_clear(nd_floppy_dma *f)
 static void floppy_dma_complete(void *requester, nd_dma_request *req);
 static void floppy_storage_complete(void *requester, nd_storage_request *req);
 static void begin_writeback(nd_floppy_dma *f);
+static void submit_fetch(nd_floppy_dma *f);
 static void run_test(nd_floppy_dma *f);
 static void test_field(nd_floppy_dma *f);
 static void test_moved(nd_floppy_dma *f, bool error);
@@ -558,10 +559,19 @@ static void submit_words(nd_floppy_dma *f, nd_dma_dir dir)
     }
 }
 
+/* Does the command move words to or from ND memory? (04E9H, 04DDH) */
+static bool moves_nd_words(const nd_floppy_dma *f)
+{
+    return f->command == FLOPPY_FUNC_READ_DATA    || f->command == FLOPPY_FUNC_WRITE_DATA ||
+           f->command == FLOPPY_FUNC_READ_DELETED || f->command == FLOPPY_FUNC_WRITE_DELETED;
+}
+
 /* The next block of the command, or its end. */
 static void next_block(nd_floppy_dma *f)
 {
-    if (f->words_left == 0u)
+    if (f->fetch_failed && moves_nd_words(f))
+        begin_writeback(f);             /* 079FH-07AAH: the error from before ends it here */
+    else if (f->words_left == 0u)
         end_of_sectors(f);
     else if (!next_chunk(f))
         begin_writeback(f);
@@ -959,18 +969,25 @@ static void floppy_dma_complete(void *requester, nd_dma_request *req)
     if (ended_by_clear(f))
         return;
 
-    /* An error on the bus ends the command; the status block then tells the guest
-     * (rather than hanging). A test ends as if nothing had been (1D52H, 1D94H). */
+    /* A bus error in the command block: the whole block is tried once more (05EAH,
+     * 05F8H). When that fails too the card takes down error 40 (03C5H) and GOES ON
+     * with the words as they came (03C8H): the report of this error returns to the
+     * program (code 20H at 1EBAH, without the "hard error" bit 80H; 1F87H). What
+     * is in the block is looked at as ever, and an error found there is the one
+     * that is told. Else the command ends with 40 before its first block for ND
+     * memory (next_block), or when it is carried out if it has none. */
     if (req->error && f->phase == FLOPPY_PHASE_FETCH_CB)
     {
-        /* Nothing in the block can be trusted, and the block cannot be written
-         * at an address that does not answer: only the registers can tell. */
-        fill_bytes(f->cb, 0, sizeof(f->cb));
-        f->last_addr = f->remaining = f->status2 = 0;
+        if (++f->fetch_tries < 2u)
+        {
+            submit_fetch(f);
+            return;
+        }
+        f->fetch_failed = true;
         command_error(f, FLOPPY_ERR_BUS_COMMAND);
-        begin_writeback(f);
-        return;
     }
+    /* An error on the bus ends the command; the status block then tells the guest
+     * (rather than hanging). A test ends as if nothing had been (1D52H, 1D94H). */
     if (req->error && (f->phase == FLOPPY_PHASE_DMA_TO_MEM || f->phase == FLOPPY_PHASE_DMA_FROM_MEM ||
                        f->phase == FLOPPY_PHASE_EXT_STATUS))
     {
@@ -1360,6 +1377,14 @@ static void execute_floppy_go(nd_floppy_dma *f, uint16_t control)
 /* The command block of the GO that waited. */
 static void start_fetch(nd_floppy_dma *f)
 {
+    f->fetch_tries  = 0;
+    f->fetch_failed = false;
+    submit_fetch(f);
+}
+
+/* All twelve words (03BAH), also behind one that does not answer. */
+static void submit_fetch(nd_floppy_dma *f)
+{
     f->dreq.dir         = ND_DMA_FROM_MEMORY;
     f->dreq.mem_addr    = f->cb_addr;
     f->dreq.buffer      = f->cb;
@@ -1367,7 +1392,7 @@ static void start_fetch(nd_floppy_dma *f)
     f->dreq.requester   = f;
     f->dreq.on_complete = floppy_dma_complete;
 
-    submit_dma(f, NULL, NULL);
+    nd_dma_submit_all_words(f->dma, &f->dreq, NULL, NULL, &f->aborted);
 }
 
 /* --- start from a SCSI disc ---------------------------------------------- *

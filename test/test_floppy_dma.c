@@ -75,6 +75,9 @@ typedef struct
     uint16_t wdata;
     int      latency;
     uint32_t bad_from, bad_to;  /* no memory answers here (0, 0 = everywhere it does) */
+    unsigned bad_times;         /* so many cycles fail there, 0 = every one */
+    unsigned bad_seen;          /* ... and so many have */
+    uint16_t bad_data;          /* what the data lines carry when memory does not answer */
 
     /* interrupt push instrumentation */
     int      irq_calls;
@@ -104,9 +107,17 @@ static bool fk_dma_poll(void *ctx, uint16_t *out_rdata, bool *out_err)
 
     b->pending = false;
     if (out_err)
-        *out_err = b->bad_from != 0u && b->addr >= b->bad_from && b->addr <= b->bad_to;
-    if (b->bad_from != 0u && b->addr >= b->bad_from && b->addr <= b->bad_to)
+        *out_err = false;
+    if (b->bad_from != 0u && b->addr >= b->bad_from && b->addr <= b->bad_to &&
+        (b->bad_times == 0u || b->bad_seen < b->bad_times))
+    {
+        b->bad_seen++;
+        if (out_err)
+            *out_err = true;
+        if (!b->is_write && out_rdata)
+            *out_rdata = b->bad_data;
         return true;
+    }
 
     if (b->is_write)
     {
@@ -1317,6 +1328,77 @@ static void test_errors_of_commands(void)
     CHECK_EQ(r.bus.ram[106] & 0200u, 0, "no hard error: the status block was written");
 }
 
+/* A word of the command block does not answer. The card's program (ROM 34300G)
+ * tries the transfer twice (05EAH), takes down error 40 (03C5H) and goes on with
+ * the words as they came (03C8H). The command ends when its first block for ND
+ * memory is due (07A0H); one that moves none is carried out. */
+static void test_bus_error_in_fetch(void)
+{
+    static rig r;
+    uint32_t   i, moved;
+
+    printf("test_bus_error_in_fetch\n");
+
+    /* One failure: the second try gets the block, and nobody hears of it. */
+    rig_init(&r, 0);
+    r.store.media[0][0] = 0x12; r.store.media[0][1] = 0x34;
+    r.bus.bad_from = 103; r.bus.bad_to = 103; r.bus.bad_times = 1; r.bus.bad_data = 0x0666;
+    CHECK_EQ(command(&r, FLOPPY_FUNC_READ_DATA, 0, 0, 0, 32), 0, "one failure: no error");
+    CHECK_EQ(r.bus.ram[2000], 0x1234, "one failure: the data is there");
+    CHECK_EQ(r.bus.bad_seen, 1, "one failure: seen");
+
+    /* Two: error 40. The block of a command before must not show. */
+    rig_init(&r, 0);
+    CHECK_EQ(command(&r, FLOPPY_FUNC_READ_DATA, 0, 0, 0, 64), 0, "a good command before");
+    r.bus.bad_from = 101; r.bus.bad_to = 101; r.bus.bad_data = 3;
+    for (i = 0; i < 64u; i++)
+        r.bus.ram[2000 + i] = 0xEEEE;
+    CHECK_EQ(command(&r, FLOPPY_FUNC_READ_DATA, 0, 0, 0, 32), 040, "read: error 40");
+    CHECK_EQ(r.bus.bad_seen, 2, "read: tried twice, not more");
+    CHECK_EQ(r.bus.ram[106] & 0230u, 030, "read: ready and error, no hard error");
+    CHECK_EQ(r.bus.ram[109], 2000, "read: the command's own address");
+    CHECK_EQ(r.bus.ram[110] >> 8, r.bus.ram[104] >> 8, "read: the command's options");
+    CHECK_EQ(r.bus.ram[111], 32, "read: the command's own count");
+    CHECK_EQ(rreg(&r, R_STATUS1) & 0234u, 030, "read: status register the same");
+    for (i = moved = 0; i < 64u; i++)
+        moved += (r.bus.ram[2000 + i] != 0xEEEE);
+    CHECK_EQ(moved, 0, "read: nothing went to ND memory");
+
+    /* The word is what the data lines carried, and those after it do come. */
+    rig_init(&r, 0);
+    r.bus.bad_from = 103; r.bus.bad_to = 103; r.bus.bad_data = 0x0777;
+    CHECK_EQ(command(&r, FLOPPY_FUNC_READ_DATA, 0, 0, 0, 32), 040, "address word: error 40");
+    CHECK_EQ(r.bus.ram[109], 0x0777, "address word: as it came");
+    CHECK_EQ(r.bus.ram[111], 32, "address word: the count behind it is there");
+
+    /* A write must not reach the diskette. */
+    rig_init(&r, 0);
+    memset(r.store.media[0], 0x5A, 512);
+    r.bus.bad_from = 103; r.bus.bad_to = 103; r.bus.bad_data = 2000;
+    CHECK_EQ(command(&r, FLOPPY_FUNC_WRITE_DATA, 0, 0, 0, 32), 040, "write: error 40");
+    for (i = moved = 0; i < 512u; i++)
+        moved += (r.store.media[0][i] != 0x5A);
+    CHECK_EQ(moved, 0, "write: the diskette is as it was");
+
+    /* No ND memory in it: it is carried out, and ends with 40 all the same. */
+    rig_init(&r, 0);
+    memset(r.store.media[0], 0x5A, 512);
+    r.bus.bad_from = 103; r.bus.bad_to = 103;
+    CHECK_EQ(command(&r, FLOPPY_FUNC_FORMAT_TRACK, 0, 0, 0, 32), 040, "format track: error 40");
+    for (i = moved = 0; i < 512u; i++)
+        moved += (r.store.media[0][i] != 0x5A);
+    CHECK_EQ(moved, 512, "format track: done");
+
+    /* An error found later is the one that is told. */
+    rig_init(&r, 0);
+    r.bus.bad_from = 100; r.bus.bad_to = 100; r.bus.bad_data = 017;
+    CHECK_EQ(command(&r, FLOPPY_FUNC_READ_DATA, 0, 0, 0, 32), 043, "illegal command as it came");
+
+    /* And the next command knows nothing of it. */
+    r.bus.bad_from = r.bus.bad_to = 0;
+    CHECK_EQ(command(&r, FLOPPY_FUNC_READ_DATA, 0, 0, 0, 32), 0, "the next command");
+}
+
 static void test_extended_status(void)
 {
     static rig r;
@@ -1800,7 +1882,8 @@ int main(int argc, char **argv)
         test_drive_not_attached();
         test_illegal_command_completes();
         test_errors_of_commands();
-        test_extended_status();
+        test_bus_error_in_fetch();
+    test_extended_status();
         test_formats();
         test_deleted_and_bad();
         test_format_and_copy();

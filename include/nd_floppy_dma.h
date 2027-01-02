@@ -308,6 +308,11 @@ typedef struct nd_floppy_dma
     volatile bool aborted;        /**< master clear: the command under way ends,
                                    *   moves no more words and shows nowhere  */
 
+    /* --- the command block's own transfer ------------------------------- */
+    uint8_t  fetch_tries;         /**< failed so many times (05EAH: two)     */
+    bool     fetch_failed;        /**< error 40: the command ends when its
+                                   *   first block for ND memory is due      */
+
     /* --- buffers -------------------------------------------------------- */
     uint16_t cb[12];              /**< command-block fetch + status scratch  */
     uint16_t block_buf[ND_DMA_MAX_WORDS]; /**< the ONE block data buffer    */
